@@ -1,0 +1,179 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+	"quick2api/internal/models"
+	"quick2api/internal/quick"
+)
+
+var errBodyTooLarge = errors.New("request body too large")
+
+func readBody(r *http.Request, maxBody int64) ([]byte, error) {
+	if maxBody <= 0 {
+		maxBody = 64 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil {
+		return nil, errors.New("failed to read request body")
+	}
+	if int64(len(body)) > maxBody {
+		return nil, fmt.Errorf("%w: exceeds %d MB limit", errBodyTooLarge, maxBody>>20)
+	}
+	return body, nil
+}
+
+func decodeJSONBody(r *http.Request, maxBody int64, dst any) error {
+	body, err := readBody(r, maxBody)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("malformed JSON request body: %w", err)
+	}
+	return nil
+}
+
+func writeBodyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "invalid_request_error", err.Error())
+		return
+	}
+	writeOpenAIError(w, http.StatusBadRequest, "invalid_json", "invalid_request_error", err.Error())
+}
+
+// startTurn picks the conversation's account and opens or resumes its session.
+// A recently used account for the same history prefix is preferred while it
+// remains available. On failure it returns the account that failed, so the
+// caller can rotate away from it.
+func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+	prefix := request.Messages
+	if len(prefix) > 0 {
+		prefix = prefix[:len(prefix)-1]
+	}
+	if len(prefix) > 0 {
+		stickyKey := chat.Key("", target.AgentMode, request.System, prefix)
+		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] {
+			if acct, err := s.store.EnsureAvailable(ctx, accountID); err == nil {
+				return s.turnWithRefresh(ctx, acct, target, request, true, rl)
+			}
+		}
+	}
+
+	acct, err := s.store.PickAccountExcluding(ctx, exclude)
+	if err != nil {
+		return auth.Account{}, nil, err
+	}
+	return s.turnWithRefresh(ctx, acct, target, request, false, rl)
+}
+
+// turnWithRefresh retries once after a rejected token.
+func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target models.ResolvedTarget, request chat.Request, sticky bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+	req := requestID(ctx)
+	for range 2 {
+		events, route, err := s.manager.Turn(ctx, acct, quick.TurnRequest{
+			RequestID:      req,
+			AgentMode:      target.AgentMode,
+			ThinkingEffort: target.ThinkingEffort,
+			SurfaceType:    s.cfg.DefaultSurface,
+			System:         request.System,
+			Messages:       request.Messages,
+			Tools:          request.Tools,
+			Images:         request.Images,
+		})
+		rl.attempt(acct.ID, sticky, route)
+		if err == nil {
+			return acct, events, nil
+		}
+		rl.attemptFailed(err)
+		var authErr *quick.AuthError
+		if errors.As(err, &authErr) {
+			log.Printf("[chat] auth error on account=%s req=%s; forcing refresh", acct.ID, req)
+			s.manager.InvalidateConn(acct.ID)
+			refreshed, refreshErr := s.store.EnsureFresh(ctx, acct.ID, true)
+			if refreshErr != nil {
+				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
+				return acct, nil, refreshErr
+			}
+			acct = refreshed
+			continue
+		}
+		return acct, nil, err
+	}
+	return acct, nil, &quick.AuthError{Status: http.StatusUnauthorized, Msg: "Quick cloud rejected the refreshed token"}
+}
+
+// rotatable reports a session-setup failure tied to the account or its
+// connection, which another account may not hit. Caller mistakes and a
+// departed client are not.
+func rotatable(err error) bool {
+	var invalid *quick.InvalidRequestError
+	var overflow *quick.ContextOverflowError
+	return !errors.As(err, &invalid) && !errors.As(err, &overflow) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// transient reports a session-setup failure worth one more try on the same
+// account.
+func transient(err error) bool {
+	var upstream *quick.UpstreamError
+	return errors.As(err, &upstream) && upstream.Retryable
+}
+
+// coolDownAfter applies the account cooldown a rate-limit or quota failure
+// calls for, so concurrent requests stop picking the account.
+func (s *Server) coolDownAfter(acct auth.Account, err error, req string) {
+	var upstream *quick.UpstreamError
+	if errors.As(err, &upstream) && (upstream.Kind == "rate_limited" || upstream.Kind == "usage_blocked") {
+		s.applyQuotaOrRateCooldown(acct, upstream.Kind, upstream.Msg, req)
+	}
+}
+
+type requestIDKey struct{}
+
+// withRequestID carries the gateway's request ID to the turn, so runtime log
+// lines can name the request they belong to.
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+func requestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// classifyStartError maps a session-setup failure to the HTTP status and
+// error code returned to the client.
+func classifyStartError(err error) (int, string) {
+	var overflow *quick.ContextOverflowError
+	var invalid *quick.InvalidRequestError
+	var authErr *quick.AuthError
+	var upstream *quick.UpstreamError
+	switch {
+	case errors.As(err, &overflow):
+		return http.StatusBadRequest, "context_length_exceeded"
+	case errors.As(err, &invalid):
+		return http.StatusBadRequest, "invalid_request"
+	case errors.As(err, &authErr):
+		// The client's key is fine; Quick rejected the account's token.
+		return http.StatusBadGateway, "upstream_auth_error"
+	case errors.As(err, &upstream) && (upstream.Kind == "rate_limited" || upstream.Kind == "usage_blocked"):
+		return http.StatusTooManyRequests, "rate_limit_exceeded"
+	case errors.As(err, &upstream) && upstream.Code == "stream_idle_timeout",
+		errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "stream_idle_timeout"
+	case strings.Contains(strings.ToLower(err.Error()), "cooldown"):
+		return http.StatusTooManyRequests, "rate_limit_exceeded"
+	}
+	return http.StatusBadGateway, "upstream_error"
+}

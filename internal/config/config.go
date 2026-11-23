@@ -1,0 +1,300 @@
+package config
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"os"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// AdminUsername is the fixed administrator login name for the embedded web console.
+const AdminUsername = "root"
+
+// Config holds runtime settings for quick2api, read from a YAML file.
+type Config struct {
+	ListenAddrs           []string `yaml:"listen_addrs"`
+	APIKeys               []string `yaml:"api_keys"`
+	AdminPassword         string   `yaml:"admin_password"`
+	AccountsFile          string   `yaml:"accounts_file"`
+	ProxyURL              string   `yaml:"proxy_url"`
+	DefaultSurface        string   `yaml:"default_surface"`
+	DeleteSession         *bool    `yaml:"delete_session"`
+	RequestTimeoutSec     int      `yaml:"request_timeout_sec"`
+	StreamIdleTimeoutSec  int      `yaml:"stream_idle_timeout_sec"`
+	SSEKeepAliveSec       int      `yaml:"sse_keepalive_sec"`
+	MaxBodyMB             int      `yaml:"max_body_mb"`
+	RefreshLeadSec        int      `yaml:"refresh_lead_sec"`
+	MaxConcurrentTurn     int      `yaml:"max_concurrent_turns"`
+	SessionTTLSec         int      `yaml:"session_ttl_sec"`
+	MaxSessionsPerAccount int      `yaml:"max_sessions_per_account"`
+	RequestLog            *bool    `yaml:"request_log"`
+	RequestLogDir         string   `yaml:"request_log_dir"`
+	LogRetentionDays      int      `yaml:"log_retention_days"`
+	// RequestLogContent records conversation text next to the metadata log:
+	// "off", "errors" (only failed requests) or "all".
+	RequestLogContent     string `yaml:"request_log_content"`
+	RequestLogContentDays int    `yaml:"request_log_content_days"`
+	Debug                 bool   `yaml:"debug"`
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// Default returns safe loopback-only defaults.
+func Default() Config {
+	return Config{
+		ListenAddrs:           []string{"127.0.0.1:18082"},
+		AccountsFile:          "accounts.json",
+		DefaultSurface:        "QUICK_WORK_DESKTOP_WINDOWS",
+		DeleteSession:         boolPtr(true),
+		RequestTimeoutSec:     600,
+		StreamIdleTimeoutSec:  120,
+		SSEKeepAliveSec:       15,
+		MaxBodyMB:             64,
+		RefreshLeadSec:        600,
+		MaxConcurrentTurn:     8,
+		SessionTTLSec:         600,
+		MaxSessionsPerAccount: 4,
+		RequestLog:            boolPtr(true),
+		RequestLogDir:         "logs",
+		LogRetentionDays:      14,
+		RequestLogContent:     ContentOff,
+		RequestLogContentDays: 3,
+	}
+}
+
+// Load reads an optional YAML config file and overlays environment variables.
+// Unknown keys are rejected so a misspelled setting fails loudly.
+func Load(path string) (Config, error) {
+	cfg := Default()
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return cfg, fmt.Errorf("read config %s: %w", path, err)
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			return cfg, fmt.Errorf("parse config %s: %w", path, err)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_LISTEN")); v != "" {
+		cfg.ListenAddrs = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_API_KEYS")); v != "" {
+		cfg.APIKeys = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_ADMIN_PASSWORD")); v != "" {
+		cfg.AdminPassword = v
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_ACCOUNTS_FILE")); v != "" {
+		cfg.AccountsFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_PROXY_URL")); v != "" {
+		cfg.ProxyURL = v
+	}
+	if strings.EqualFold(os.Getenv("QUICK2API_DEBUG"), "true") || os.Getenv("QUICK2API_DEBUG") == "1" {
+		cfg.Debug = true
+	}
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("QUICK2API_REQUEST_LOG"))); v {
+	case "1", "true":
+		cfg.RequestLog = boolPtr(true)
+	case "0", "false":
+		cfg.RequestLog = boolPtr(false)
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_REQUEST_LOG_CONTENT")); v != "" {
+		cfg.RequestLogContent = v
+	}
+	if len(cfg.ListenAddrs) == 0 {
+		cfg.ListenAddrs = []string{"127.0.0.1:18082"}
+	}
+	if cfg.DefaultSurface == "" {
+		cfg.DefaultSurface = "QUICK_WORK_DESKTOP_WINDOWS"
+	}
+	if cfg.DeleteSession == nil {
+		cfg.DeleteSession = boolPtr(true)
+	}
+	if cfg.RequestTimeoutSec <= 0 {
+		cfg.RequestTimeoutSec = 600
+	}
+	if cfg.StreamIdleTimeoutSec == 0 {
+		cfg.StreamIdleTimeoutSec = 120
+	}
+	if cfg.SSEKeepAliveSec == 0 {
+		cfg.SSEKeepAliveSec = 15
+	}
+	if cfg.MaxBodyMB <= 0 {
+		cfg.MaxBodyMB = 64
+	}
+	if cfg.RefreshLeadSec <= 0 {
+		cfg.RefreshLeadSec = 600
+	}
+	if cfg.MaxConcurrentTurn <= 0 {
+		cfg.MaxConcurrentTurn = 8
+	}
+	if cfg.SessionTTLSec <= 0 {
+		cfg.SessionTTLSec = 600
+	}
+	if cfg.MaxSessionsPerAccount <= 0 {
+		cfg.MaxSessionsPerAccount = 4
+	}
+	if cfg.RequestLog == nil {
+		cfg.RequestLog = boolPtr(true)
+	}
+	if strings.TrimSpace(cfg.RequestLogDir) == "" {
+		cfg.RequestLogDir = "logs"
+	}
+	if cfg.LogRetentionDays == 0 {
+		cfg.LogRetentionDays = 14
+	}
+	cfg.RequestLogContent = strings.ToLower(strings.TrimSpace(cfg.RequestLogContent))
+	switch cfg.RequestLogContent {
+	case "":
+		cfg.RequestLogContent = ContentOff
+	case ContentOff, ContentErrors, ContentAll:
+	default:
+		return cfg, fmt.Errorf("request_log_content must be %q, %q or %q, got %q", ContentOff, ContentErrors, ContentAll, cfg.RequestLogContent)
+	}
+	if cfg.RequestLogContentDays == 0 {
+		cfg.RequestLogContentDays = 3
+	}
+	return cfg, nil
+}
+
+// RequestLogEnabled reports whether per-conversation request logs are written.
+func (c Config) RequestLogEnabled() bool {
+	return c.RequestLog == nil || *c.RequestLog
+}
+
+// LogRetention is how long idle conversation logs are kept; <= 0 keeps them.
+func (c Config) LogRetention() time.Duration {
+	return time.Duration(c.LogRetentionDays) * 24 * time.Hour
+}
+
+// Request content logging modes.
+const (
+	ContentOff    = "off"
+	ContentErrors = "errors"
+	ContentAll    = "all"
+)
+
+// ContentLogMode is the effective content logging mode: "off" whenever the
+// request log itself is off.
+func (c Config) ContentLogMode() string {
+	if !c.RequestLogEnabled() || c.RequestLogContent == "" {
+		return ContentOff
+	}
+	return c.RequestLogContent
+}
+
+// ContentRetention is how long conversation text is kept; <= 0 keeps it as
+// long as the metadata log.
+func (c Config) ContentRetention() time.Duration {
+	return time.Duration(c.RequestLogContentDays) * 24 * time.Hour
+}
+
+// SessionTTL is how long an idle cloud conversation stays reusable.
+func (c Config) SessionTTL() time.Duration {
+	return time.Duration(c.SessionTTLSec) * time.Second
+}
+
+func (c Config) RequestTimeout() time.Duration {
+	return time.Duration(c.RequestTimeoutSec) * time.Second
+}
+
+func (c Config) StreamIdleTimeout() time.Duration {
+	if c.StreamIdleTimeoutSec < 0 {
+		return 0
+	}
+	return time.Duration(c.StreamIdleTimeoutSec) * time.Second
+}
+
+func (c Config) SSEKeepAliveInterval() time.Duration {
+	if c.SSEKeepAliveSec < 0 {
+		return 0
+	}
+	return time.Duration(c.SSEKeepAliveSec) * time.Second
+}
+
+func (c Config) MaxBodyBytes() int64 {
+	mb := c.MaxBodyMB
+	if mb <= 0 {
+		mb = 64
+	}
+	return int64(mb) << 20
+}
+
+func (c Config) RefreshLead() time.Duration {
+	return time.Duration(c.RefreshLeadSec) * time.Second
+}
+
+func (c Config) ShouldDeleteSession() bool {
+	return c.DeleteSession == nil || *c.DeleteSession
+}
+
+func splitCSV(s string) []string {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// EnsureAdminPassword guarantees cfg.AdminPassword is non-empty, generating a
+// cryptographically random strong password when neither env nor config supplied one.
+func (c *Config) EnsureAdminPassword() (password string, generated bool) {
+	c.AdminPassword = strings.TrimSpace(c.AdminPassword)
+	if c.AdminPassword != "" {
+		return c.AdminPassword, false
+	}
+	c.AdminPassword = GenerateStrongPassword(20)
+	return c.AdminPassword, true
+}
+
+// GenerateStrongPassword creates a random strong password containing uppercase,
+// lowercase, digits, and safe punctuation using crypto/rand.
+func GenerateStrongPassword(length int) string {
+	if length < 16 {
+		length = 16
+	}
+	const (
+		upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lower   = "abcdefghijkmnopqrstuvwxyz"
+		digits  = "23456789"
+		symbols = "!@#%+=._-"
+		all     = upper + lower + digits + symbols
+	)
+	pick := func(set string) byte {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			panic(fmt.Errorf("crypto/rand failed: %w", err))
+		}
+		return set[n.Int64()]
+	}
+	buf := make([]byte, length)
+	buf[0] = pick(upper)
+	buf[1] = pick(lower)
+	buf[2] = pick(digits)
+	buf[3] = pick(symbols)
+	for i := 4; i < length; i++ {
+		buf[i] = pick(all)
+	}
+	for i := length - 1; i > 0; i-- {
+		jBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			panic(fmt.Errorf("crypto/rand failed: %w", err))
+		}
+		j := int(jBig.Int64())
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	return string(buf)
+}

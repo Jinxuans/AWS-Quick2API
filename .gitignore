@@ -1,0 +1,27 @@
+# Runtime secrets & local configs
+config.yaml
+config.yml
+config.json
+accounts.json
+*.local.json
+.env
+.env.*
+
+# Request logs
+/logs/
+
+# Binaries & build artifacts
+/quick2api
+/quick2api.exe
+/quick2api.exe~
+*~
+quick2api-*
+*.bak
+*.log
+*.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,129 @@
+package convlog
+
+// TurnStart opens a request: what was asked for and how much history came.
+type TurnStart struct {
+	Parent    string `json:"parent,omitempty"`
+	Model     string `json:"model"`
+	Mode      string `json:"mode,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	Stream    bool   `json:"stream"`
+	SystemSHA string `json:"system_sha,omitempty"`
+	ToolsSHA  string `json:"tools_sha,omitempty"`
+	Tools     int    `json:"tools"`
+	Msgs      int    `json:"msgs"`
+	Images    int    `json:"images,omitempty"`
+}
+
+// Message is one message's shape without its content. Partial marks a reply
+// that never completed: what the client was sent before it left or the
+// stream failed.
+type Message struct {
+	Role    string  `json:"role"`
+	Partial bool    `json:"partial,omitempty"`
+	Blocks  []Block `json:"blocks"`
+}
+
+// ContentMessage is one message's text, written to the session's content
+// file. It mirrors the request's metadata message line of the same position,
+// block for block.
+type ContentMessage struct {
+	Role    string         `json:"role"`
+	Reply   bool           `json:"reply"`
+	Partial bool           `json:"partial"`
+	Blocks  []ContentBlock `json:"blocks"`
+}
+
+// ContentBlock is one block's text, verbatim: the text itself, tool arguments
+// as JSON, or a tool result's text. Bytes is its UTF-8 length.
+type ContentBlock struct {
+	Type      string `json:"type"`
+	Text      string `json:"text"`
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	ToolUseID string `json:"tool_use_id,omitempty"`
+	IsError   bool   `json:"is_error,omitempty"`
+	Bytes     int    `json:"bytes"`
+}
+
+// ContentSystem is a system prompt, written once per session file and sha.
+type ContentSystem struct {
+	SHA   string `json:"sha"`
+	Text  string `json:"text"`
+	Bytes int    `json:"bytes"`
+}
+
+// Block is one content block's shape. Chars counts text and thinking
+// characters; Bytes sizes tool arguments and tool output.
+type Block struct {
+	Type      string `json:"type"`
+	Chars     int    `json:"chars,omitempty"`
+	Bytes     int    `json:"bytes,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	ToolUseID string `json:"tool_use_id,omitempty"`
+	IsError   bool   `json:"is_error,omitempty"`
+}
+
+// Attempt is one try on one account. Path is how the turn reached its cloud
+// session ("reuse", "import" or "new"); Reason says why a pooled session
+// could not be reused. Thread is the cloud session, as runtime log lines
+// name it.
+type Attempt struct {
+	N        int    `json:"n"`
+	Account  string `json:"account"`
+	Sticky   bool   `json:"sticky,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Imported int    `json:"imported,omitempty"`
+	Thread   string `json:"thread,omitempty"`
+}
+
+// AttemptEnd closes an attempt. Retry names the recovery the gateway chose
+// after a failed attempt.
+type AttemptEnd struct {
+	N      int    `json:"n"`
+	OK     bool   `json:"ok"`
+	Frames int    `json:"frames,omitempty"`
+	Retry  string `json:"retry,omitempty"`
+	Error  *Error `json:"error,omitempty"`
+}
+
+// Error is an error code with its upstream message.
+type Error struct {
+	Code string `json:"code"`
+	Msg  string `json:"msg,omitempty"`
+}
+
+// Usage is Quick's own usage report, before any protocol conversion.
+type Usage struct {
+	Input      int `json:"input"`
+	CacheRead  int `json:"cache_read"`
+	CacheWrite int `json:"cache_write"`
+	Output     int `json:"output"`
+}
+
+// TurnEnd closes a request. Stop is the reply's finish reason; Close says
+// what became of the cloud session.
+type TurnEnd struct {
+	Key       string `json:"key,omitempty"`
+	Status    string `json:"status"`
+	Stop      string `json:"stop,omitempty"`
+	Close     string `json:"close,omitempty"`
+	HTTP      int    `json:"http"`
+	LatencyMs int64  `json:"latency_ms"`
+	TTFTMs    int64  `json:"ttft_ms,omitempty"`
+	Attempts  int    `json:"attempts"`
+	Usage     *Usage `json:"usage,omitempty"`
+	Error     *Error `json:"error,omitempty"`
+}
+
+// Rejected is a request refused before it reached a conversation.
+type Rejected struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	HTTP   int    `json:"http"`
+	Error  *Error `json:"error,omitempty"`
+	Client string `json:"client,omitempty"`
+	Remote string `json:"remote,omitempty"`
+}

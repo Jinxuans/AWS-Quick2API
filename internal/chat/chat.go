@@ -1,0 +1,222 @@
+// Package chat holds the protocol-neutral conversation model shared by the
+// HTTP layer, the OpenAI converter and the Quick transport.
+//
+// Messages are Anthropic-shaped: an assistant turn carries text and tool_use
+// blocks, a user turn carries text and tool_result blocks. This matches the
+// shape Quick keeps on the wire, so tool calls stay structured end to end
+// instead of being re-parsed out of assistant text.
+package chat
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+)
+
+// Block is one content block of a message.
+type Block struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	IsError   bool            `json:"is_error,omitempty"`
+	Content   []Block         `json:"content,omitempty"`
+	// Digest identifies an image without carrying its bytes. It participates in
+	// the conversation key only; Quick's history import has no image blocks.
+	Digest string `json:"digest,omitempty"`
+}
+
+// Message is one conversation turn.
+type Message struct {
+	Role   string  `json:"role"`
+	Blocks []Block `json:"blocks"`
+}
+
+// Tool is a caller-declared function.
+type Tool struct {
+	Name        string
+	Description string
+	Schema      json.RawMessage
+}
+
+// ToolChoice modes. Quick's cloud agent only chooses tools automatically, so
+// Required and Named become a prompt directive instead of an upstream option.
+const (
+	ChoiceAuto     = "auto"
+	ChoiceNone     = "none"
+	ChoiceRequired = "required"
+	ChoiceNamed    = "named"
+)
+
+// ToolChoice is the caller's requested tool policy.
+type ToolChoice struct {
+	Mode string
+	Name string
+}
+
+// Image is one attachment extracted from the current turn.
+type Image struct {
+	Name     string
+	MimeType string
+	Data     []byte
+	URL      string
+}
+
+// ImageDigest identifies an image in a conversation key. The bytes never leave
+// the upload path; only this digest is replayed.
+func ImageDigest(image Image) string {
+	if len(image.Data) > 0 {
+		sum := sha256.Sum256(image.Data)
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	sum := sha256.Sum256([]byte(image.URL))
+	return "url:" + hex.EncodeToString(sum[:])
+}
+
+// Request is one turn to run against Quick, including the full history the
+// caller supplied. The transport decides whether that history is replayed,
+// imported into a fresh cloud session, or already present upstream.
+type Request struct {
+	Model     string
+	System    string
+	Messages  []Message
+	Tools     []Tool
+	Choice    ToolChoice
+	MaxTokens int
+	Effort    string
+	Images    []Image
+}
+
+// Text returns the concatenated text blocks of a message.
+func (m Message) Text() string {
+	var b strings.Builder
+	for _, block := range m.Blocks {
+		if block.Type == "text" {
+			b.WriteString(block.Text)
+		}
+	}
+	return b.String()
+}
+
+// ResultBlocks returns the tool_result blocks of a message.
+func (m Message) ResultBlocks() []Block {
+	out := make([]Block, 0, len(m.Blocks))
+	for _, block := range m.Blocks {
+		if block.Type == "tool_result" {
+			out = append(out, block)
+		}
+	}
+	return out
+}
+
+// Normalize makes messages safe for both keying and upstream replay: thinking
+// blocks and cache markers disappear, adjacent text blocks merge, and empty
+// text blocks are dropped. Roles and tool payloads are preserved verbatim.
+//
+// Adjacent assistant messages merge into the one reply Quick produced: the
+// Responses API (Codex) sends a reply's text and each tool call as separate
+// items, and without merging their history never matches the pooled session.
+func Normalize(messages []Message) []Message {
+	out := make([]Message, 0, len(messages))
+	for _, message := range messages {
+		blocks := make([]Block, 0, len(message.Blocks))
+		for _, block := range message.Blocks {
+			if block.Type == "text" && block.Text == "" {
+				continue
+			}
+			if block.Type == "text" && len(blocks) > 0 && blocks[len(blocks)-1].Type == "text" {
+				blocks[len(blocks)-1].Text += block.Text
+				continue
+			}
+			blocks = append(blocks, block)
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].Role == message.Role && mergeable(message.Role, out[n-1].Blocks, blocks) {
+			out[n-1].Blocks = append(out[n-1].Blocks, blocks...)
+			continue
+		}
+		out = append(out, Message{Role: message.Role, Blocks: blocks})
+	}
+	return out
+}
+
+// mergeable reports whether next continues the same turn as prev. User turns
+// always merge. An assistant reply is text followed by tool calls, so text
+// after a tool call starts a new reply.
+func mergeable(role string, prev, next []Block) bool {
+	if role == "user" {
+		return true
+	}
+	return !hasType(prev, "tool_use") || !hasType(next, "text")
+}
+
+func hasType(blocks []Block, kind string) bool {
+	for _, block := range blocks {
+		if block.Type == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// Key is the identity of a replayed conversation prefix. Two requests that
+// agree on account, model, system prompt and normalized history may resume the
+// same cloud session; anything else starts or imports one.
+func Key(identity, model, system string, messages []Message) string {
+	value := map[string]any{
+		"identity": identity,
+		"model":    model,
+		"system":   system,
+		"messages": canonical(Normalize(messages)),
+	}
+	encoded, _ := json.Marshal(value)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func canonical(messages []Message) []any {
+	out := make([]any, 0, len(messages))
+	for _, message := range messages {
+		blocks := make([]any, 0, len(message.Blocks))
+		for _, block := range message.Blocks {
+			switch block.Type {
+			case "text":
+				blocks = append(blocks, map[string]any{"type": "text", "text": block.Text})
+			case "tool_use":
+				blocks = append(blocks, map[string]any{
+					"type": "tool_use", "id": block.ID, "name": block.Name,
+					"input": rawObject(block.Input),
+				})
+			case "tool_result":
+				content := make([]any, 0, len(block.Content))
+				for _, part := range block.Content {
+					content = append(content, map[string]any{"type": "text", "text": part.Text})
+				}
+				blocks = append(blocks, map[string]any{
+					"type": "tool_result", "tool_use_id": block.ToolUseID,
+					"is_error": block.IsError, "content": content,
+				})
+			case "image":
+				blocks = append(blocks, map[string]any{"type": "image", "digest": block.Digest})
+			}
+		}
+		out = append(out, map[string]any{"role": message.Role, "blocks": blocks})
+	}
+	return out
+}
+
+func rawObject(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return string(raw)
+	}
+	return value
+}

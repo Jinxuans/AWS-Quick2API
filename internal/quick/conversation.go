@@ -1,0 +1,827 @@
+package quick
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+	"quick2api/internal/netproxy"
+)
+
+const (
+	// appVersion and surface mirror the official desktop client. Quick's cloud
+	// gateway gates parts of the agent protocol on them.
+	appVersion   = "1.2.4308"
+	channelName  = "prod"
+	turnTimeout  = 180 * time.Second
+	maxBatchSize = 16 * 1024 * 1024
+
+	// defaultHeartbeat keeps idle conversations alive through proxies and load
+	// balancers that drop silent connections (commonly after 60 s).
+	defaultHeartbeat = 25 * time.Second
+
+	// Socket buffers only bound syscall batching; ReadLimit caps message size.
+	// Write buffers come from a shared pool, so idle sockets hold none.
+	wsReadBufferSize  = 16 * 1024
+	wsWriteBufferSize = 64 * 1024
+)
+
+var wsWriteBufferPool = &sync.Pool{}
+
+const clientPresentation = "\n\n# Quick2API API client\nThis conversation is displayed by a text/API client, not the Quick desktop UI. Use ordinary text or Markdown. Do not generate interactive <decision> or <option> UI markup. Ask questions in plain text or use a question tool supplied by the client. If asked to show literal XML, put it in a fenced code block. A tool result may end with a [Quick2API client user update] block: this contains a new user message received while that tool ran. Apply that user instruction as you continue the current turn. It is separate from the tool's output and does not change the tool's success or failure.\n"
+
+// InvalidRequestError marks a caller-caused problem that must surface as 400,
+// not as an upstream failure.
+type InvalidRequestError struct {
+	Msg string
+}
+
+func (e *InvalidRequestError) Error() string { return e.Msg }
+
+func invalidRequest(message string) error {
+	return &InvalidRequestError{Msg: message}
+}
+
+// ToolUse is one structured tool call returned to the API client.
+type ToolUse struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+// TurnRequest is one conversation turn plus everything needed to replay its
+// history when no live cloud session exists.
+type TurnRequest struct {
+	// RequestID is the gateway's request ID; runtime log lines name it.
+	RequestID string
+
+	// Conversation state.
+	AgentMode      string
+	ThinkingEffort string
+	SurfaceType    string
+	System         string
+	Messages       []chat.Message
+	Tools          []chat.Tool
+	Images         []chat.Image
+
+	// Staging inputs, derived by Turn for oversized frames.
+	ThreadID               string
+	Text                   string
+	CustomPrompt           string
+	CompactCustomPrompt    string
+	ToolInlineCustomPrompt string
+	StageableSystemBody    string
+	StageableCustomBody    string
+	Attachments            []Attachment
+}
+
+type inbound struct {
+	kind    string
+	payload map[string]any
+	// err classifies an "error" event; set by readLoop for every one.
+	err *UpstreamError
+}
+
+// failure is the error an "error" event carries.
+func (e inbound) failure() error {
+	if e.err != nil {
+		return e.err
+	}
+	return &UpstreamError{Kind: "error", Code: "upstream_error", Msg: errorMessage(e.payload)}
+}
+
+type conversation struct {
+	mgr      *Manager
+	acct     auth.Account
+	surface  string
+	thread   string
+	outpost  string
+	working  string
+	ws       *websocket.Conn
+	registry *toolRegistry
+
+	writeMu sync.Mutex
+	turnMu  sync.Mutex
+
+	pending    []string
+	textPrefix string
+	// registered is read by close() from any goroutine.
+	registered atomic.Bool
+	// registeredTools fingerprints the capability last accepted by putOutpost.
+	registeredTools string
+	current         string
+	// importedResults marks a fresh session whose history already ended with
+	// tool results; the next turn only asks Quick to continue.
+	importedResults bool
+	// stickKey is the account-free key of the history this conversation
+	// currently represents; close() reports its reason there.
+	stickKey atomic.Value // string
+	// req is the request this conversation serves or last served.
+	req atomic.Value // string
+
+	batches chan []inbound
+	// done closes when readLoop exits; stop closes when close() runs.
+	done      chan struct{}
+	stop      chan struct{}
+	closeOnce sync.Once
+	// closed marks the socket unusable, either closed here or ended upstream.
+	closed atomic.Bool
+}
+
+// dialConversation opens a dedicated WebSocket for one conversation. A
+// per-conversation socket is what lets Quick route structured tool_call and
+// permission_request frames back to this client.
+func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req TurnRequest) (*conversation, error) {
+	tenant, err := url.Parse(acct.TenantURL)
+	if err != nil || tenant.Host == "" {
+		return nil, fmt.Errorf("invalid tenant_url for %s", acct.ID)
+	}
+	actor, err := m.fetchActor(ctx, acct)
+	if err != nil {
+		return nil, err
+	}
+	outpost := NewUUID()
+	thread := NewUUID()
+	working := NewUUID()
+	surface := req.SurfaceType
+	if surface == "" {
+		surface = m.surfaceType
+	}
+	registry, err := newToolRegistry(req.Tools)
+	if err != nil {
+		return nil, err
+	}
+
+	scheme := "wss"
+	if tenant.Scheme == "http" {
+		// Local stand-ins and tests use plain HTTP.
+		scheme = "ws"
+	}
+	endpoint := url.URL{
+		Scheme: scheme,
+		Host:   tenant.Host,
+		Path:   "/streaming/quickwork-chat-bidirectional-stream",
+	}
+	query := endpoint.Query()
+	query.Set("surfaceType", surface)
+	query.Set("token", acct.AccessToken)
+	query.Set("outpostId", outpost)
+	query.Set("workingSessionId", working)
+	query.Set("channel", channelName)
+	endpoint.RawQuery = query.Encode()
+
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 25 * time.Second,
+		ReadBufferSize:   wsReadBufferSize,
+		WriteBufferSize:  wsWriteBufferSize,
+		WriteBufferPool:  wsWriteBufferPool,
+	}
+	effectiveProxy := m.effectiveProxy(acct)
+	if err := netproxy.ConfigureWebSocketDialer(&dialer, effectiveProxy); err != nil {
+		return nil, err
+	}
+	headers := http.Header{}
+	headers.Set("User-Agent", "Amazon Quick/"+appVersion)
+	ws, resp, err := dialer.DialContext(ctx, endpoint.String(), headers)
+	if err != nil {
+		sanitized := netproxy.SanitizeError(err, effectiveProxy)
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, httpFailure(resp.StatusCode, "Quick cloud rejected the connection: "+sanitized.Error())
+		}
+		return nil, networkFailure(fmt.Errorf("ws dial failed: %w", sanitized))
+	}
+	ws.SetReadLimit(maxBatchSize)
+
+	conv := &conversation{
+		mgr:      m,
+		acct:     acct,
+		surface:  surface,
+		thread:   thread,
+		outpost:  outpost,
+		working:  working,
+		ws:       ws,
+		registry: registry,
+		batches:  make(chan []inbound, 32),
+		done:     make(chan struct{}),
+		stop:     make(chan struct{}),
+	}
+	conv.req.Store(req.RequestID)
+	m.liveConvs.Add(1)
+	go conv.readLoop()
+	go conv.pingLoop(m.heartbeat)
+
+	if err := conv.write(map[string]any{
+		"type": "session_connect",
+		"payload": map[string]any{
+			"actor_id":          actor,
+			"surfaceType":       surface,
+			"outpostId":         outpost,
+			"appVersion":        appVersion,
+			"acp_first_text":    1,
+			"user_notification": 1,
+		},
+	}); err != nil {
+		conv.close("session_connect_send_failed")
+		return nil, err
+	}
+	if err := conv.write(map[string]any{
+		"type": "federate_status",
+		"payload": map[string]any{"user": map[string]any{
+			"name":     acct.DisplayName,
+			"email":    acct.Email,
+			"role":     "user",
+			"user_arn": actor,
+		}},
+	}); err != nil {
+		conv.close("federate_status_send_failed")
+		return nil, err
+	}
+	if err := conv.waitConnected(ctx); err != nil {
+		conv.close("handshake_failed")
+		return nil, err
+	}
+	if err := conv.register(ctx); err != nil {
+		conv.close("register_failed")
+		return nil, err
+	}
+	return conv, nil
+}
+
+func (m *Manager) fetchActor(ctx context.Context, acct auth.Account) (string, error) {
+	client, err := m.httpClientForProxy(m.effectiveProxy(acct))
+	if err != nil {
+		return "", err
+	}
+	endpoint := strings.TrimRight(acct.TenantURL, "/") + "/integration/quick-work/user-info"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	response, err := client.Do(request)
+	if err != nil {
+		return "", networkFailure(netproxy.SanitizeError(err, m.effectiveProxy(acct)))
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", httpFailure(response.StatusCode, "user-info failed")
+	}
+	var identity struct {
+		UserARN string `json:"userArn"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&identity); err != nil {
+		return "", fmt.Errorf("user-info returned invalid JSON: %w", err)
+	}
+	if strings.TrimSpace(identity.UserARN) == "" {
+		return "", errors.New("Quick cloud sign-in has no actor")
+	}
+	return identity.UserARN, nil
+}
+
+func (c *conversation) waitConnected(ctx context.Context) error {
+	deadline := time.After(25 * time.Second)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return connectionLost("Quick cloud connection closed during startup")
+		case <-deadline:
+			return &UpstreamError{Kind: "error", Code: "connect_timeout", Msg: "Quick cloud session startup timed out", Retryable: true}
+		case batch, ok := <-c.batches:
+			if !ok {
+				return connectionLost("Quick cloud connection closed during startup")
+			}
+			for _, event := range batch {
+				switch event.kind {
+				case "connected":
+					return nil
+				case "error":
+					return event.failure()
+				}
+			}
+		}
+	}
+}
+
+// readLoop has no read deadline: liveness comes from heartbeat write failures,
+// the per-turn idle watchdog and the pool's idle TTL, so a quiet upstream never
+// kills a pooled conversation.
+func (c *conversation) readLoop() {
+	defer func() {
+		c.closed.Store(true)
+		close(c.batches)
+		close(c.done)
+		if c.mgr != nil {
+			c.mgr.liveConvs.Add(-1)
+		}
+	}()
+	var decoder EventStreamDecoder
+	for {
+		messageType, data, err := c.ws.ReadMessage()
+		if err != nil {
+			if !c.closed.Load() && c.mgr.debug {
+				log.Printf("[quick-ws] conversation read error %s: %v", c.logTag(), err)
+			}
+			return
+		}
+		if messageType != websocket.BinaryMessage || len(data) == 0 {
+			continue
+		}
+		batch := make([]inbound, 0, 4)
+		for _, raw := range decoder.Feed(data) {
+			frame := DecodeAIDPEvent(raw)
+			if frame == nil {
+				continue
+			}
+			if frame.IsError {
+				batch = append(batch, inbound{kind: "error", err: exceptionError(frame)})
+				continue
+			}
+			var envelope struct {
+				Type    string         `json:"type"`
+				Payload map[string]any `json:"payload"`
+			}
+			if err := json.Unmarshal(frame.RawJSON, &envelope); err != nil {
+				continue
+			}
+			switch envelope.Type {
+			case "approval_requested":
+				// Quick's own workspace tools are never ours; deny so a
+				// headless turn cannot stall on an approval nobody sees.
+				c.denyApproval(envelope.Payload)
+				continue
+			case "error", "exception":
+				failure, ignore := classifyErrorFrame(frame.RawJSON, envelope.Payload)
+				if ignore {
+					if c.mgr.debug {
+						log.Printf("[quick-ws] ignoring background error %s: %s", c.logTag(), truncate(string(frame.RawJSON), 240))
+					}
+					continue
+				}
+				log.Printf("[quick-ws] upstream error %s code=%s retryable=%v failed_frame=%s: %s",
+					c.logTag(), failure.Code, failure.Retryable, failure.FailedFrame, truncate(failure.Msg, 240))
+				batch = append(batch, inbound{kind: "error", err: failure})
+				continue
+			}
+			batch = append(batch, inbound{kind: envelope.Type, payload: envelope.Payload})
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		// Block instead of dropping: losing a batch silently truncates the
+		// reply. A stalled turn is bounded by its own deadlines, and an idle
+		// pooled conversation by the session TTL; both end in close().
+		select {
+		case c.batches <- batch:
+		case <-c.stop:
+			return
+		}
+	}
+}
+
+func (c *conversation) denyApproval(payload map[string]any) {
+	id, _ := payload["approval_id"].(string)
+	if id == "" {
+		return
+	}
+	body := map[string]any{"approval_id": id, "decision": "deny"}
+	if thread, _ := payload["thread_id"].(string); thread != "" {
+		body["session_id"] = thread
+	}
+	_ = c.write(map[string]any{"type": "approval_decision", "payload": body})
+}
+
+// answerPermission approves only the tools registered for this conversation;
+// everything else is denied and ends the turn.
+func (c *conversation) answerPermission(registry *toolRegistry, payload map[string]any) (approved bool) {
+	connector := stringField(payload, "connectorId", "connector_id")
+	action := stringField(payload, "actionId", "action_id")
+	ours := connector == connectorName && registry != nil && registry.hasAlias(action)
+	response := map[string]any{
+		"type":        "permission_denied",
+		"connectorId": connector,
+		"actionId":    action,
+		"scope":       "ALLOW_ONCE",
+		"sessionId":   c.thread,
+	}
+	if ours {
+		response["type"] = "tool_approval"
+	}
+	for _, field := range []string{"params", "paramsHash", "agentId", "conversationId"} {
+		if value, ok := payload[field]; ok {
+			response[field] = value
+		}
+	}
+	_ = c.write(response)
+	return ours
+}
+
+func (c *conversation) write(frame map[string]any) error {
+	payload, err := EncodeAIDPFrame(frame)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(20 * time.Second))
+	if err := c.ws.WriteMessage(websocket.BinaryMessage, payload); err != nil {
+		return connectionLost("Quick cloud connection lost: " + err.Error())
+	}
+	return nil
+}
+
+// pingLoop sends WebSocket and application pings until the conversation ends.
+// A failed write is the only reliable signal of a dead idle socket.
+func (c *conversation) pingLoop(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-c.done:
+			return
+		case <-ticker.C:
+			if err := c.ping(); err != nil {
+				c.close("ping_failed")
+				return
+			}
+		}
+	}
+}
+
+func (c *conversation) ping() error {
+	c.writeMu.Lock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	err := c.ws.WriteMessage(websocket.PingMessage, nil)
+	c.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.write(map[string]any{
+		"type":    "ping",
+		"payload": map[string]any{"timestamp": time.Now().UnixMilli()},
+	})
+}
+
+// stopGeneration asks Quick to stop the reply in flight so an abandoned turn
+// does not keep generating against the account's quota.
+func (c *conversation) stopGeneration() {
+	payload := map[string]any{"thread_id": c.thread}
+	if c.current != "" {
+		payload["message_id"] = c.current
+	}
+	_ = c.write(map[string]any{"type": "stop_generation", "payload": payload})
+}
+
+// close ends the conversation once: deletes the incognito session, closes the
+// socket and removes the temporary device in the background so callers holding
+// pool locks never wait on network I/O.
+func (c *conversation) close(reason string) {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.stop)
+		if c.mgr != nil && c.mgr.deleteSession && reason != "shutdown" {
+			if payload, err := EncodeAIDPFrame(map[string]any{
+				"type":    "session_delete",
+				"payload": map[string]any{"session_id": c.thread},
+			}); err == nil {
+				c.writeMu.Lock()
+				_ = c.ws.SetWriteDeadline(time.Now().Add(time.Second))
+				_ = c.ws.WriteMessage(websocket.BinaryMessage, payload)
+				c.writeMu.Unlock()
+			}
+		}
+		_ = c.ws.Close()
+		if c.mgr != nil && c.registered.Load() {
+			c.mgr.cleanup.Add(1)
+			go func() {
+				defer c.mgr.cleanup.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				c.unregister(ctx)
+			}()
+		}
+		if c.mgr != nil {
+			c.mgr.markStick(c.currentStickKey(), c, reason)
+			if c.mgr.debug {
+				log.Printf("[quick-ws] closed conversation %s reason=%s", c.logTag(), reason)
+			}
+		}
+	})
+}
+
+func (c *conversation) currentStickKey() string {
+	key, _ := c.stickKey.Load().(string)
+	return key
+}
+
+// api calls one Quick operation over the REST event gateway.
+func (c *conversation) api(ctx context.Context, kind string, body any) (json.RawMessage, error) {
+	envelope := map[string]any{
+		"eventType": kind,
+		"eventBody": map[string]any{kind: body},
+	}
+	return c.postEvent(ctx, envelope, kind)
+}
+
+func (c *conversation) postEvent(ctx context.Context, envelope map[string]any, kind string) (json.RawMessage, error) {
+	client, err := c.mgr.httpClientForProxy(c.mgr.effectiveProxy(c.acct))
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(c.acct.TenantURL, "/") + "/integration/quick-work/qbs-event"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(encoded)))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+c.acct.AccessToken)
+	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, networkFailure(netproxy.SanitizeError(err, c.mgr.effectiveProxy(c.acct)))
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
+	}
+	var outer map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&outer); err != nil {
+		return nil, fmt.Errorf("qbs-event %s returned invalid JSON: %w", kind, err)
+	}
+	if message, _ := outer["errorMessage"].(string); message != "" {
+		return nil, errors.New(message)
+	}
+	responseBody, ok := outer["eventResponse"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("qbs-event %s returned no response", kind)
+	}
+	inner, ok := responseBody[kind+"Response"]
+	if !ok || inner == nil {
+		return nil, fmt.Errorf("qbs-event %s returned no result", kind)
+	}
+	switch value := inner.(type) {
+	case string:
+		return json.RawMessage(value), nil
+	default:
+		encoded, err := json.Marshal(value)
+		return json.RawMessage(encoded), err
+	}
+}
+
+// register publishes this conversation's tools as a virtual device so Quick
+// routes every tool call back to this client.
+func (c *conversation) register(ctx context.Context) error {
+	// Re-register whenever the caller's toolset changed, including to an empty
+	// set, so Quick never routes calls to tools the client no longer offers.
+	fingerprint := c.registry.fingerprint()
+	if fingerprint == c.registeredTools {
+		return nil
+	}
+	capabilities := []any{}
+	if !c.registry.empty() {
+		capabilities = append(capabilities, c.registry.capability())
+	}
+	// Mark before sending: a lost response may still have created the device.
+	c.registered.Store(true)
+	result, err := c.api(ctx, "putOutpost", map[string]any{
+		"outpostId":    c.outpost,
+		"name":         outpostName(c.thread),
+		"outpostType":  "DESKTOP",
+		"capabilities": capabilities,
+		"status":       "ONLINE",
+	})
+	if err != nil {
+		return err
+	}
+	if status := operationStatus(result); status != 0 && (status < 200 || status >= 300) {
+		return fmt.Errorf("Quick cloud rejected the tool registration (%d)", status)
+	}
+	c.registeredTools = fingerprint
+	return nil
+}
+
+// operationStatus reads the HTTP-style status Quick nests in operation results.
+func operationStatus(raw json.RawMessage) int {
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0
+	}
+	if status, ok := parsed["status"].(float64); ok {
+		return int(status)
+	}
+	return 0
+}
+
+func (c *conversation) unregister(ctx context.Context) {
+	if !c.registered.Load() {
+		return
+	}
+	for range 2 {
+		if _, err := c.api(ctx, "unregisterOutpost", map[string]any{"outpostId": c.outpost}); err == nil {
+			return
+		}
+	}
+	log.Printf("[quick-ws] could not remove temporary device %s", c.logTag())
+}
+
+// logTag identifies the conversation in runtime log lines.
+func (c *conversation) logTag() string {
+	tag := "account=" + c.acct.ID + " thread=" + c.thread
+	if req, _ := c.req.Load().(string); req != "" {
+		tag += " req=" + req
+	}
+	return tag
+}
+
+func (c *conversation) importHistory(ctx context.Context, messages []chat.Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	events, err := historyEvents(messages, c.thread)
+	if err != nil {
+		return invalidRequest(err.Error())
+	}
+	if _, err := c.store(ctx, "POST", "store/sessions", map[string]any{
+		"session_id":   c.thread,
+		"title":        "Quick2API conversation",
+		"session_type": "main",
+		"incognito":    true,
+	}); err != nil {
+		return err
+	}
+	now := float64(time.Now().UnixNano()) / 1e9
+	for index := range events {
+		events[index]["timestamp"] = now + float64(index)*0.000001
+	}
+	for start := 0; start < len(events); start += 100 {
+		end := start + 100
+		if end > len(events) {
+			end = len(events)
+		}
+		if _, err := c.store(ctx, "POST", "store/sessions/"+url.PathEscape(c.thread)+"/events/batch", map[string]any{
+			"events":          events[start:end],
+			"update_metadata": true,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *conversation) store(ctx context.Context, method, path string, body any) (json.RawMessage, error) {
+	result, err := c.api(ctx, "invokeAgent", map[string]any{
+		"path":             path,
+		"queryParams":      map[string]string{"_method": method},
+		"body":             body,
+		"outpostId":        c.outpost,
+		"workingSessionId": c.working,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status := operationStatus(result); status != 0 && (status < 200 || status >= 300) {
+		return nil, fmt.Errorf("Quick cloud history import failed (%d)", status)
+	}
+	return result, nil
+}
+
+// attachSession binds the freshly created thread to the socket so later turns
+// and imported history land in the same incognito session.
+func (c *conversation) attachSession() error {
+	return c.write(map[string]any{
+		"type": "session_connect",
+		"payload": map[string]any{
+			"session_id":        c.thread,
+			"focus_only":        true,
+			"incognito":         true,
+			"surfaceType":       c.surface,
+			"outpostId":         c.outpost,
+			"appVersion":        appVersion,
+			"acp_first_text":    1,
+			"user_notification": 1,
+		},
+	})
+}
+
+func (c *conversation) userMessage(text, customPrompt, agentMode, effort string, attachments []Attachment) error {
+	payload := map[string]any{
+		"surfaceType":        c.surface,
+		"outpostId":          c.outpost,
+		"appVersion":         appVersion,
+		"thread_id":          c.thread,
+		"message_id":         NewUUID(),
+		"text":               text,
+		"custom_prompt":      customPrompt,
+		"agent_mode":         agentMode,
+		"thinking_effort":    effort,
+		"auto_routing":       false,
+		"web_search_enabled": false,
+		"user_timezone":      "UTC",
+		"user_locale":        "en-US",
+	}
+	if len(attachments) > 0 {
+		payload["attachments"] = attachments
+	}
+	return c.write(map[string]any{"type": "user_message", "payload": payload})
+}
+
+func (c *conversation) toolResults(results []chat.Block, trailingText string) error {
+	ids := make([]string, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ToolUseID)
+	}
+	if err := sameIDSet(c.pending, ids); err != nil {
+		return invalidRequest(err.Error())
+	}
+	for index, result := range results {
+		content := make([]any, 0, len(result.Content)+1)
+		for _, block := range result.Content {
+			content = append(content, map[string]any{"type": "text", "text": block.Text})
+		}
+		if index+1 == len(results) && strings.TrimSpace(trailingText) != "" {
+			content = append(content, map[string]any{"type": "text", "text": "[Quick2API client user update]\n" + trailingText + "\n[/Quick2API client user update]"})
+		}
+		body := map[string]any{
+			"tool_call_id": result.ToolUseID,
+			"result": map[string]any{
+				"content": content,
+				"isError": result.IsError,
+			},
+			"error": nil,
+		}
+		if err := c.write(map[string]any{"type": "tool_result", "payload": body}); err != nil {
+			return err
+		}
+	}
+	c.pending = nil
+	return nil
+}
+
+func sameIDSet(expected, actual []string) error {
+	if len(expected) != len(actual) {
+		return fmt.Errorf("tool results do not match the pending Quick cloud tool calls")
+	}
+	seen := make(map[string]int, len(expected))
+	for _, id := range expected {
+		seen[id]++
+	}
+	for _, id := range actual {
+		if seen[id] == 0 {
+			return fmt.Errorf("tool results do not match the pending Quick cloud tool calls")
+		}
+		seen[id]--
+	}
+	return nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func stringField(payload map[string]any, names ...string) string {
+	for _, name := range names {
+		if value, ok := payload[name].(string); ok && value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func errorMessage(payload map[string]any) string {
+	if message := stringField(payload, "message", "error", "errorMessage"); message != "" {
+		return message
+	}
+	return "Quick cloud request failed"
+}

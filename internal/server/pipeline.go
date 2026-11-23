@@ -1,0 +1,353 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+	"quick2api/internal/models"
+	"quick2api/internal/prompt"
+	"quick2api/internal/quick"
+)
+
+// turnSink renders the normalized turn events in one protocol's shape. A turn
+// whose sink has emitted nothing can still be retried or moved to another
+// account; keep-alive comments do not count as output.
+type turnSink interface {
+	// Emitted reports that reply content reached the client.
+	Emitted() bool
+	Text(delta string)
+	Thinking(delta string)
+	Tool(tool *quick.ToolUse)
+	Usage(usage *quick.TurnUsage)
+	KeepAlive()
+	// Finish ends the reply. reason is one of "stop", "tool_calls",
+	// "stop_sequence" or "content_filter".
+	Finish(reason string)
+	// Fail writes a protocol error: an HTTP error while headers are not yet
+	// committed, a stream error event after.
+	Fail(status int, code, message string)
+}
+
+// pumpTurn consumes one upstream turn and drives a protocol sink. Retry
+// directives are returned to the caller so the request can be retried or
+// rotated without any protocol-specific code. The directive carries when the
+// first reply output reached the sink, so time to first token counts what the
+// client saw rather than text the stop filter still holds back.
+func (s *Server) pumpTurn(
+	cancel context.CancelFunc,
+	req string,
+	acct auth.Account,
+	stops []string,
+	events <-chan quick.StreamEvent,
+	canRetryStale bool,
+	canRetryAuth bool,
+	canRotate bool,
+	sink turnSink,
+	rl *requestLog,
+) (directive retryDirective) {
+	filter := prompt.NewStopFilter(stops)
+	var lastUsage *quick.TurnUsage
+	tools := 0
+	emitted := false
+	hitStop := false
+	reason := "stop"
+	var firstOut time.Time
+	output := func() {
+		emitted = true
+		if firstOut.IsZero() {
+			firstOut = time.Now()
+		}
+	}
+	defer func() { directive.firstOut = firstOut }()
+
+	keepAlive := s.cfg.SSEKeepAliveInterval()
+	var ticker *time.Ticker
+	var tick <-chan time.Time
+	if keepAlive > 0 {
+		ticker = time.NewTicker(keepAlive)
+		tick = ticker.C
+		defer ticker.Stop()
+	}
+
+	for {
+		select {
+		case <-tick:
+			sink.KeepAlive()
+		case event, ok := <-events:
+			if !ok {
+				goto finalize
+			}
+			rl.observe(event)
+			switch event.Kind {
+			case "thinking_delta":
+				if event.Text != "" {
+					output()
+					sink.Thinking(event.Text)
+				}
+			case "text_delta":
+				safe, hit := filter.Feed(event.Text)
+				if safe != "" {
+					output()
+					sink.Text(safe)
+				}
+				if hit {
+					hitStop = true
+					cancel()
+					goto finalize
+				}
+			case "tool_use":
+				if event.Tool == nil {
+					continue
+				}
+				output()
+				tools++
+				sink.Tool(event.Tool)
+			case "turn_usage":
+				if event.Usage != nil {
+					lastUsage = event.Usage
+					sink.Usage(event.Usage)
+				}
+			case "tool_start":
+				if s.cfg.Debug {
+					log.Printf("[chat] upstream Quick invoked built-in tool=%s account=%s req=%s", event.ToolName, acct.ID, req)
+				}
+			case "guardrail_blocked":
+				if !sink.Emitted() {
+					sink.Fail(http.StatusBadRequest, "content_filter", event.ErrorMsg)
+					return retryDirective{status: "content_filter", httpStatus: http.StatusBadRequest, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+				}
+				reason = "content_filter"
+				sink.Finish(reason)
+				return retryDirective{status: "content_filter", httpStatus: http.StatusOK, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools, finish: reason}
+			case "usage_blocked", "rate_limited":
+				s.applyQuotaOrRateCooldown(acct, event.Kind, event.ErrorMsg, req)
+				if !sink.Emitted() && canRotate {
+					return retryDirective{kind: "rotate_account", status: event.Kind, errMsg: event.ErrorMsg}
+				}
+				sink.Fail(http.StatusTooManyRequests, "rate_limit_exceeded", event.ErrorMsg)
+				return retryDirective{status: "rate_limit_exceeded", httpStatus: http.StatusTooManyRequests, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+			case "error":
+				code := event.ErrorCode
+				if code == "" {
+					code = "upstream_error"
+				}
+				if code == "client_gone" {
+					// Nobody is listening: no retry, no response, and no blame
+					// on the account. 499 is the de facto "client closed" status.
+					return retryDirective{status: code, httpStatus: 499, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+				}
+				if code == "context_overflow" {
+					code = "context_length_exceeded"
+				}
+				if !sink.Emitted() {
+					if code == "auth_error" && canRetryAuth {
+						return retryDirective{kind: "auth_refresh", status: code, errMsg: event.ErrorMsg}
+					}
+					if event.Retryable {
+						switch {
+						case canRotate && strings.EqualFold(code, "service_overloaded"):
+							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+						case canRetryStale:
+							// The failed conversation already closed itself, so the
+							// retry runs on a fresh session. A dropped socket or an
+							// undelivered frame retries at once; anything else
+							// backs off briefly first.
+							var backoff time.Duration
+							if !immediateRetry(code) {
+								backoff = 400 * time.Millisecond
+							}
+							return retryDirective{kind: "stale_conn", status: code, errMsg: event.ErrorMsg, backoff: backoff}
+						case canRotate:
+							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+						}
+					}
+				}
+				status := http.StatusBadGateway
+				if code == "stream_idle_timeout" {
+					status = http.StatusGatewayTimeout
+				} else if code == "context_length_exceeded" {
+					status = http.StatusBadRequest
+				}
+				if !sink.Emitted() {
+					sink.Fail(status, code, event.ErrorMsg)
+					return retryDirective{status: code, httpStatus: status, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+				}
+				log.Printf("[chat] mid-stream upstream error account=%s req=%s code=%s: %s", acct.ID, req, code, event.ErrorMsg)
+				sink.Fail(status, code, event.ErrorMsg)
+				return retryDirective{status: code, httpStatus: status, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+			}
+		}
+	}
+
+finalize:
+	if tail := filter.Flush(); tail != "" && !hitStop {
+		output()
+		sink.Text(tail)
+	}
+	if hitStop {
+		reason = "stop_sequence"
+	}
+	if !emitted && !hitStop {
+		const message = "Upstream Quick completed with empty response."
+		sink.Fail(http.StatusBadGateway, "empty_stream", message)
+		return retryDirective{status: "empty_stream", httpStatus: http.StatusBadGateway, errMsg: message, usage: lastUsage, toolCalls: tools}
+	}
+	if tools > 0 && reason == "stop" {
+		reason = "tool_calls"
+	}
+	sink.Finish(reason)
+	s.store.NoteSuccess(acct.ID)
+	return retryDirective{status: "ok", httpStatus: http.StatusOK, usage: lastUsage, toolCalls: tools, finish: reason}
+}
+
+func immediateRetry(code string) bool {
+	switch strings.ToLower(code) {
+	case "stream_closed", "delivery_failure", "internalfailure", "session_stale":
+		return true
+	}
+	return false
+}
+
+// completionOptions describes one protocol request to be served.
+type completionOptions struct {
+	protocol  string // conversation log label: "openai_chat", "anthropic", "responses"
+	idPrefix  string
+	modelEcho string
+	stream    bool
+	target    models.ResolvedTarget
+	request   chat.Request
+	stops     []string
+	// newSink renders one attempt. out is the response's single writer; JSON
+	// sinks write to out.w.
+	newSink func(out *sseWriter, id string, created int64, model string) turnSink
+}
+
+// serveCompletion runs the account-selection/retry loop shared by every
+// protocol and delegates rendering to the sink.
+func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts completionOptions) {
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-r.Context().Done():
+		return
+	}
+
+	id := opts.idPrefix + strings.ReplaceAll(quick.NewUUID(), "-", "")[:24]
+	w.Header().Set("X-Request-Id", id)
+	created := time.Now().Unix()
+	out := newSSEWriter(w)
+	// fail renders an error outside an attempt, after an earlier attempt may
+	// already have committed a stream with keep-alive comments.
+	fail := func(status int, code, message string) {
+		opts.newSink(out, id, created, opts.modelEcho).Fail(status, code, message)
+	}
+	started := time.Now()
+	s.metrics.StartTurn()
+	defer s.metrics.EndTurn()
+	rl := s.beginRequestLog(r, id, opts, started)
+	// Covers the early returns; the normal exits end the log with their outcome.
+	defer rl.end(r.Context(), turnOutcome{status: "client_gone", errMsg: "the client left before the reply"})
+
+	tried := make(map[string]bool)
+	maxRotate := s.store.AccountCount()
+	if maxRotate < 1 {
+		maxRotate = 1
+	}
+	retriedStale := false
+	retriedAuth := false
+	lastRotateErr := ""
+
+	for attempt := 0; attempt < maxRotate+2; attempt++ {
+		turnCtx, cancel := context.WithTimeout(withRequestID(r.Context(), id), s.cfg.RequestTimeout())
+		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, rl)
+		if err != nil {
+			cancel()
+			if acct.ID != "" && rotatable(err) {
+				s.coolDownAfter(acct, err, id)
+				if len(tried)+1 < maxRotate {
+					tried[acct.ID] = true
+					lastRotateErr = err.Error()
+					log.Printf("[chat] rotating away from account=%s req=%s: session setup failed: %v", acct.ID, id, err)
+					continue
+				}
+				if !retriedStale && transient(err) {
+					retriedStale = true
+					log.Printf("[chat] session setup failed on account=%s req=%s; retrying once: %v", acct.ID, id, err)
+					continue
+				}
+			}
+			status, errCode := classifyStartError(err)
+			if lastRotateErr != "" {
+				err = errors.New(lastRotateErr)
+			}
+			s.recordChatMetrics(chatMetrics{
+				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+				status: errCode, httpStatus: status,
+				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(),
+			})
+			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: err.Error()})
+			fail(status, errCode, err.Error())
+			return
+		}
+
+		canRetryStale := !retriedStale
+		canRetryAuth := !retriedAuth
+		canRotate := len(tried)+1 < maxRotate
+		sink := opts.newSink(out, id, created, opts.modelEcho)
+		directive := s.pumpTurn(cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
+		cancel()
+		rl.attemptDone(directive)
+
+		switch directive.kind {
+		case "stale_conn":
+			retriedStale = true
+			log.Printf("[chat] transient upstream error account=%s req=%s code=%s; retrying once on a fresh session", acct.ID, id, directive.status)
+			if directive.backoff > 0 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(directive.backoff):
+				}
+			}
+			continue
+		case "auth_refresh":
+			retriedAuth = true
+			s.manager.InvalidateConn(acct.ID)
+			log.Printf("[chat] upstream auth error account=%s req=%s; forcing token refresh and retrying once", acct.ID, id)
+			if _, refreshErr := s.store.EnsureFresh(r.Context(), acct.ID, true); refreshErr != nil {
+				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
+				tried[acct.ID] = true
+				lastRotateErr = refreshErr.Error()
+			}
+			continue
+		case "rotate_account":
+			tried[acct.ID] = true
+			lastRotateErr = directive.errMsg
+			log.Printf("[chat] rotating away from account=%s req=%s reason=%s", acct.ID, id, directive.status)
+			continue
+		default:
+			var ttft time.Duration
+			if !directive.firstOut.IsZero() {
+				ttft = directive.firstOut.Sub(started)
+			}
+			s.recordChatMetrics(chatMetrics{
+				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+				status: directive.status, httpStatus: directive.httpStatus,
+				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
+				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(),
+			})
+			rl.end(r.Context(), turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg})
+			return
+		}
+	}
+	// Every retry budget is spent without a final answer.
+	const message = "Quick cloud did not complete the request after retries."
+	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: message})
+	fail(http.StatusBadGateway, "upstream_error", message)
+}

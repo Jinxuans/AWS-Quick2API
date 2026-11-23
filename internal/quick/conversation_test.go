@@ -1,0 +1,764 @@
+package quick
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+)
+
+// mockGateway speaks the same AIDP framing as Quick's cloud gateway and
+// records what the conversation transport sent.
+type mockGateway struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu           sync.Mutex
+	dials        int
+	puts         []map[string]any
+	unregisters  int
+	imports      []map[string]any
+	userMessages []map[string]any
+	toolResults  []map[string]any
+	permissions  []string
+	stops        []map[string]any
+	pings        int
+
+	onUserMessage func(ws *websocket.Conn, payload map[string]any)
+	onToolResult  func(ws *websocket.Conn, payload map[string]any)
+}
+
+func newMockGateway(t *testing.T) *mockGateway {
+	t.Helper()
+	g := &mockGateway{t: t}
+	upgrader := websocket.Upgrader{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/streaming/quickwork-chat-bidirectional-stream", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		g.mu.Lock()
+		g.dials++
+		g.mu.Unlock()
+		for {
+			frame, err := readInnerFrame(ws)
+			if err != nil {
+				return
+			}
+			kind, _ := frame["type"].(string)
+			payload, _ := frame["payload"].(map[string]any)
+			switch kind {
+			case "session_connect":
+				if payload["session_id"] == nil {
+					_ = emitInnerFrame(ws, map[string]any{
+						"type": "connected",
+						"payload": map[string]any{"user": map[string]any{
+							"email": "tester@example.com", "name": "Tester",
+						}},
+					})
+				}
+			case "user_message":
+				g.mu.Lock()
+				g.userMessages = append(g.userMessages, payload)
+				hook := g.onUserMessage
+				g.mu.Unlock()
+				if hook != nil {
+					hook(ws, payload)
+				}
+			case "tool_result":
+				g.mu.Lock()
+				g.toolResults = append(g.toolResults, payload)
+				hook := g.onToolResult
+				g.mu.Unlock()
+				if hook != nil {
+					hook(ws, payload)
+				}
+			case "tool_approval", "permission_denied":
+				g.mu.Lock()
+				g.permissions = append(g.permissions, kind)
+				g.mu.Unlock()
+			case "stop_generation":
+				g.mu.Lock()
+				g.stops = append(g.stops, payload)
+				g.mu.Unlock()
+			case "ping":
+				g.mu.Lock()
+				g.pings++
+				g.mu.Unlock()
+			}
+		}
+	})
+	mux.HandleFunc("/integration/quick-work/user-info", func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, map[string]any{"userArn": "arn:aws:sso:::instance/test", "email": "tester@example.com"})
+	})
+	mux.HandleFunc("/integration/quick-work/qbs-event", func(w http.ResponseWriter, r *http.Request) {
+		var envelope struct {
+			EventType string         `json:"eventType"`
+			EventBody map[string]any `json:"eventBody"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		g.mu.Lock()
+		switch envelope.EventType {
+		case "putOutpost":
+			g.puts = append(g.puts, envelope.EventBody["putOutpost"].(map[string]any))
+		case "unregisterOutpost":
+			g.unregisters++
+		case "invokeAgent":
+			g.imports = append(g.imports, envelope.EventBody["invokeAgent"].(map[string]any))
+		}
+		g.mu.Unlock()
+		writeTestJSON(w, map[string]any{
+			"eventResponse": map[string]any{
+				envelope.EventType + "Response": map[string]any{"status": 200, "body": "{}"},
+			},
+		})
+	})
+	g.srv = httptest.NewServer(mux)
+	// Registered before the test's manager, so it runs after Manager.Close and
+	// device removal still reaches the gateway.
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func writeTestJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func readInnerFrame(ws *websocket.Conn) (map[string]any, error) {
+	_, data, err := ws.ReadMessage()
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		Payload struct {
+			Payload string `json:"payload"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(envelope.Payload.Payload)
+	if err != nil {
+		return nil, err
+	}
+	var frame map[string]any
+	if err := json.Unmarshal(decoded, &frame); err != nil {
+		return nil, err
+	}
+	return frame, nil
+}
+
+func emitInnerFrame(ws *websocket.Conn, event map[string]any) error {
+	inner, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	outer, err := json.Marshal(map[string]string{"payload": base64.StdEncoding.EncodeToString(inner)})
+	if err != nil {
+		return err
+	}
+	frame := EncodeEventStreamMessage(map[string]string{
+		":message-type": "event",
+		":event-type":   "rawOutputEvent",
+	}, outer)
+	return ws.WriteMessage(websocket.BinaryMessage, frame)
+}
+
+func newTestManager(t *testing.T, gatewayURL string) *Manager {
+	t.Helper()
+	dir := t.TempDir()
+	accounts := filepath.Join(dir, "accounts.json")
+	body := `{"accounts":[{"id":"a1","tenant_url":"` + gatewayURL + `","access_token":"at","access_token_expiry":2000000000}]}`
+	if err := os.WriteFile(accounts, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	return manager
+}
+
+func collectEvents(t *testing.T, events <-chan StreamEvent) []StreamEvent {
+	t.Helper()
+	var collected []StreamEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				return collected
+			}
+			collected = append(collected, event)
+		case <-deadline:
+			t.Fatalf("timed out waiting for events; got %+v", collected)
+		}
+	}
+}
+
+func testAccount(gatewayURL string) auth.Account {
+	return auth.Account{ID: "a1", TenantURL: gatewayURL, AccessToken: "at", AccessTokenExpiry: 2000000000}
+}
+
+func toolTurn(messages []chat.Message, tools []chat.Tool) TurnRequest {
+	return TurnRequest{
+		AgentMode:      "balanced",
+		ThinkingEffort: "high",
+		SurfaceType:    "QUICK_WORK_DESKTOP_WINDOWS",
+		System:         "You are a coding assistant.",
+		Messages:       messages,
+		Tools:          tools,
+	}
+}
+
+func TestConversationNativeToolTurnAndSessionReuse(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	alias := toolAlias("read_file")
+
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["text"] != "please read a.go" {
+			t.Errorf("unexpected turn text: %v", payload["text"])
+		}
+		if payload["agent_mode"] != "balanced" || payload["thinking_effort"] != "high" {
+			t.Errorf("unexpected routing: %v/%v", payload["agent_mode"], payload["thinking_effort"])
+		}
+		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Quick2API tool routing") {
+			t.Errorf("routing instructions missing from custom_prompt: %q", prompt)
+		}
+		_ = emitInnerFrame(ws, map[string]any{
+			"type":    "text_delta",
+			"payload": map[string]any{"delta": "Reading it."},
+		})
+		_ = emitInnerFrame(ws, map[string]any{
+			"type": "tool_call",
+			"payload": map[string]any{
+				"tool_call_id": "tc1",
+				"tool_name":    alias,
+				"arguments":    map[string]any{"params": map[string]any{"path": "a.go"}},
+			},
+		})
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["tool_call_id"] != "tc1" {
+			t.Errorf("unexpected tool result id: %v", payload["tool_call_id"])
+		}
+		_ = emitInnerFrame(ws, map[string]any{
+			"type":    "message_complete",
+			"payload": map[string]any{"text": "Done."},
+		})
+	}
+
+	tools := []chat.Tool{{Name: "read_file", Description: "Read a file", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}}
+	first := toolTurn([]chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "please read a.go"}}}}, tools)
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), first)
+	if err != nil {
+		t.Fatalf("first turn failed: %v", err)
+	}
+	collected := collectEvents(t, events)
+
+	var text, toolName string
+	var toolInput []byte
+	for _, event := range collected {
+		switch event.Kind {
+		case "text_delta":
+			text += event.Text
+		case "tool_use":
+			toolName = event.Tool.Name
+			toolInput = event.Tool.Input
+		case "error":
+			t.Fatalf("unexpected error event: %+v", event)
+		}
+	}
+	if text != "Reading it." || toolName != "read_file" || string(toolInput) != `{"path":"a.go"}` {
+		t.Fatalf("unexpected first turn: text=%q tool=%q input=%s", text, toolName, toolInput)
+	}
+	gateway.mu.Lock()
+	if len(gateway.puts) != 1 {
+		t.Fatalf("expected one putOutpost registration, got %d", len(gateway.puts))
+	}
+	capability := gateway.puts[0]["capabilities"].([]any)[0].(map[string]any)
+	if capability["name"] != connectorName {
+		t.Fatalf("unexpected capability: %+v", capability)
+	}
+	gateway.mu.Unlock()
+
+	// Second turn supplies the tool result for the same conversation.
+	history := []chat.Message{
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "please read a.go"}}},
+		{Role: "assistant", Blocks: []chat.Block{
+			{Type: "text", Text: "Reading it."},
+			{Type: "tool_use", ID: "tc1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)},
+		}},
+		{Role: "user", Blocks: []chat.Block{{
+			Type: "tool_result", ToolUseID: "tc1",
+			Content: []chat.Block{{Type: "text", Text: "package main"}},
+		}}},
+	}
+	second := toolTurn(history, tools)
+	if route.Path != "new" || route.Reason != "new" {
+		t.Fatalf("first turn route = %+v, want a new session", route)
+	}
+	events, route, err = manager.Turn(context.Background(), testAccount(gateway.srv.URL), second)
+	if route.Path != "reuse" || route.Reason != "hit" {
+		t.Fatalf("second turn route = %+v, want reuse", route)
+	}
+	if err != nil {
+		t.Fatalf("second turn failed: %v", err)
+	}
+	collected = collectEvents(t, events)
+	text = ""
+	for _, event := range collected {
+		if event.Kind == "text_delta" {
+			text += event.Text
+		}
+		if event.Kind == "error" {
+			t.Fatalf("unexpected second turn error: %+v", event)
+		}
+	}
+	if text != "Done." {
+		t.Fatalf("expected only the new segment, got %q", text)
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.dials != 1 {
+		t.Fatalf("expected the conversation to be reused, dials=%d", gateway.dials)
+	}
+	if len(gateway.toolResults) != 1 {
+		t.Fatalf("expected one tool_result frame, got %d", len(gateway.toolResults))
+	}
+	if len(gateway.userMessages) != 1 {
+		t.Fatalf("expected no second user_message on a resumed conversation, got %d", len(gateway.userMessages))
+	}
+	if manager.Sessions() != 1 {
+		t.Fatalf("expected one pooled conversation, got %d", manager.Sessions())
+	}
+}
+
+func TestConversationImportsHistoryOnce(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["text"] != "third" {
+			t.Errorf("only the new turn should be sent, got %v", payload["text"])
+		}
+		_ = emitInnerFrame(ws, map[string]any{
+			"type":    "message_complete",
+			"payload": map[string]any{"text": "answer"},
+		})
+	}
+
+	history := []chat.Message{
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "first"}}},
+		{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: "second"}}},
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "third"}}},
+	}
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, nil))
+	if route.Path != "import" || route.Reason != "unknown_parent" || route.Imported != 2 {
+		t.Fatalf("route = %+v, want an import of 2 messages for an unseen prefix", route)
+	}
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected error: %+v", event)
+		}
+	}
+
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	imports := gateway.imports
+	if len(imports) < 2 {
+		t.Fatalf("expected session creation and one event batch, got %d imports", len(imports))
+	}
+	batch, ok := imports[len(imports)-1]["body"].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected batch body: %+v", imports[len(imports)-1])
+	}
+	eventsList, _ := batch["events"].([]any)
+	if len(eventsList) != 3 {
+		t.Fatalf("expected 3 imported events (user, assistant start, assistant complete), got %d", len(eventsList))
+	}
+	kinds := make([]string, 0, len(eventsList))
+	for _, raw := range eventsList {
+		event := raw.(map[string]any)
+		kinds = append(kinds, event["type"].(string))
+	}
+	if strings.Join(kinds, ",") != "message_user,message_assistant_start,message_assistant_complete" {
+		t.Fatalf("unexpected imported event kinds: %v", kinds)
+	}
+}
+
+func TestConversationDeniesForeignPermission(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{
+			"type": "permission_request",
+			"payload": map[string]any{
+				"connectorId": "mcp__someone_else",
+				"actionId":    toolAlias("read_file"),
+				"params":      map[string]any{},
+			},
+		})
+	}
+
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	turn := toolTurn([]chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "go"}}}}, tools)
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), turn)
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	var sawError bool
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			sawError = true
+		}
+	}
+	if !sawError {
+		t.Fatal("expected the foreign permission request to fail the turn")
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.permissions) != 1 || gateway.permissions[0] != "permission_denied" {
+		t.Fatalf("expected one permission_denied frame, got %v", gateway.permissions)
+	}
+}
+
+func TestToolArgumentUnwrap(t *testing.T) {
+	cases := []struct {
+		name      string
+		cloudName string
+		arguments string
+		want      string
+		wantError bool
+	}{
+		{
+			name:      "params wrapper",
+			cloudName: "quick2api__x_read_file",
+			arguments: `{"params":{"path":"a.go"}}`,
+			want:      `{"path":"a.go"}`,
+		},
+		{
+			name:      "mcp envelope",
+			cloudName: "quick2api__x_read_file",
+			arguments: `{"params":{"name":"quick2api__x_read_file","arguments":{"path":"b.go"},"_quickwork":{"result_transport_version":1}}}`,
+			want:      `{"path":"b.go"}`,
+		},
+		{
+			name:      "direct arguments",
+			cloudName: "quick2api__x_read_file",
+			arguments: `{"path":"c.go"}`,
+			want:      `{"path":"c.go"}`,
+		},
+		{
+			name:      "mcp envelope names the wrong tool",
+			cloudName: "quick2api__x_read_file",
+			arguments: `{"params":{"name":"other","arguments":{},"_quickwork":{"result_transport_version":1}}}`,
+			wantError: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := unwrapArguments("read_file", tc.cloudName, json.RawMessage(tc.arguments))
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected an error, got %s", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelToolNameLength(t *testing.T) {
+	device := outpostName("thread-1")
+	name := strings.Repeat("a", 128)
+	visible := modelToolName(device, name)
+	if len(visible) > 64 {
+		t.Fatalf("model tool name exceeds 64 bytes: %d", len(visible))
+	}
+	if toolAlias(name) != toolAlias(name) || len(toolAlias(name)) > 64 {
+		t.Fatal("tool alias must be stable and bounded")
+	}
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func userText(text string) chat.Message {
+	return chat.Message{Role: "user", Blocks: []chat.Block{{Type: "text", Text: text}}}
+}
+
+func assistantText(text string) chat.Message {
+	return chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: text}}}
+}
+
+func runTextTurn(t *testing.T, manager *Manager, gatewayURL string, req TurnRequest) string {
+	t.Helper()
+	events, _, err := manager.Turn(context.Background(), testAccount(gatewayURL), req)
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	var text string
+	for _, event := range collectEvents(t, events) {
+		switch event.Kind {
+		case "text_delta":
+			text += event.Text
+		case "error":
+			t.Fatalf("unexpected error event: %+v", event)
+		}
+	}
+	return text
+}
+
+func TestConversationHeartbeatKeepsIdleSessionAlive(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	manager.heartbeat = 20 * time.Millisecond
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "hi"}})
+	}
+
+	if text := runTextTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("hello")}, nil)); text != "hi" {
+		t.Fatalf("unexpected reply %q", text)
+	}
+	waitFor(t, "heartbeats on the pooled conversation", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return gateway.pings >= 3
+	})
+	if manager.Sessions() != 1 || manager.ActiveConnections() != 1 {
+		t.Fatalf("expected the idle conversation to stay pooled, sessions=%d live=%d", manager.Sessions(), manager.ActiveConnections())
+	}
+}
+
+func TestConversationStopsGenerationWhenClientLeaves(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		// Emit from a goroutine so the gateway keeps reading, like the real one,
+		// and sees stop_generation while the reply is still streaming.
+		go func() {
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "payload": map[string]any{"message_id": "m1"}})
+			// More deltas than the client buffers, so the turn blocks on the client.
+			for range 200 {
+				if emitInnerFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "x"}}) != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	tools := []chat.Tool{{Name: "read_file"}}
+	events, _, err := manager.Turn(ctx, testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("write a lot")}, tools))
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	// Leave once the reply is streaming, so the stop targets its message.
+	for event := range events {
+		if event.Kind == "text_delta" {
+			break
+		}
+	}
+	cancel()
+	for range events {
+	}
+
+	waitFor(t, "stop_generation and device removal", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.stops) == 1 && gateway.unregisters == 1
+	})
+	gateway.mu.Lock()
+	stop := gateway.stops[0]
+	gateway.mu.Unlock()
+	if stop["message_id"] != "m1" {
+		t.Fatalf("stop_generation must target the reply in flight: %+v", stop)
+	}
+	waitFor(t, "the conversation socket to close", func() bool { return manager.ActiveConnections() == 0 })
+	if manager.Sessions() != 0 {
+		t.Fatalf("an abandoned conversation must not be pooled, sessions=%d", manager.Sessions())
+	}
+}
+
+func TestConversationReregistersChangedTools(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
+	}
+	registeredTools := func(index int) []any {
+		t.Helper()
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		capabilities := gateway.puts[index]["capabilities"].([]any)
+		if len(capabilities) == 0 {
+			return nil
+		}
+		return capabilities[0].(map[string]any)["tools"].([]any)
+	}
+	putCount := func() int {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.puts)
+	}
+
+	read := chat.Tool{Name: "read_file"}
+	write := chat.Tool{Name: "write_file"}
+	history := []chat.Message{userText("one")}
+	steps := []struct {
+		tools []chat.Tool
+		puts  int
+		wired int
+	}{
+		{tools: []chat.Tool{read}, puts: 1, wired: 1},
+		{tools: []chat.Tool{read, write}, puts: 2, wired: 2},
+		{tools: []chat.Tool{read, write}, puts: 2, wired: 2}, // unchanged: no extra call
+		{tools: nil, puts: 3, wired: 0},                      // emptied: capability withdrawn
+	}
+	for index, step := range steps {
+		if index > 0 {
+			history = append(history, assistantText("ok"), userText(fmt.Sprintf("turn %d", index)))
+		}
+		runTextTurn(t, manager, gateway.srv.URL, toolTurn(append([]chat.Message(nil), history...), step.tools))
+		if got := putCount(); got != step.puts {
+			t.Fatalf("step %d: expected %d putOutpost calls, got %d", index, step.puts, got)
+		}
+		if got := len(registeredTools(step.puts - 1)); got != step.wired {
+			t.Fatalf("step %d: expected %d registered tools, got %d", index, step.wired, got)
+		}
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.dials != 1 {
+		t.Fatalf("expected one reused conversation, dials=%d", gateway.dials)
+	}
+}
+
+func TestConversationSlowClientLosesNoEvents(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits past the former 5 s drop window")
+	}
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	var want strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&want, "%d,", i)
+	}
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		for i := range 200 {
+			_ = emitInnerFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": fmt.Sprintf("%d,", i)}})
+		}
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{}})
+	}
+
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("count")}, nil))
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	first := <-events
+	// Stall longer than the old reader waited before discarding a batch.
+	time.Sleep(5500 * time.Millisecond)
+	text := first.Text
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected error event: %+v", event)
+		}
+		text += event.Text
+	}
+	if text != want.String() {
+		t.Fatalf("reply lost events: got %d bytes, want %d", len(text), want.Len())
+	}
+}
+
+func TestConversationRouteExplainsMisses(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
+	}
+	turn := func(messages ...chat.Message) Route {
+		t.Helper()
+		events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(messages, nil))
+		if err != nil {
+			t.Fatalf("turn failed: %v", err)
+		}
+		var complete *StreamEvent
+		for _, event := range collectEvents(t, events) {
+			if event.Kind == "error" {
+				t.Fatalf("unexpected error event: %+v", event)
+			}
+			if event.Kind == "complete" {
+				complete = &event
+			}
+		}
+		if complete == nil || complete.Reply == nil || complete.Reply.Text() != "ok" || !complete.Pooled {
+			t.Fatalf("complete event must carry the pooled reply: %+v", complete)
+		}
+		return route
+	}
+	expect := func(route Route, path, reason string) {
+		t.Helper()
+		if route.Path != path || route.Reason != reason {
+			t.Fatalf("route = %+v, want %s/%s", route, path, reason)
+		}
+	}
+
+	one, ok := userText("one"), assistantText("ok")
+	expect(turn(one), "new", "new")
+	expect(turn(one, ok, userText("two")), "reuse", "hit")
+	// The session moved past [one, ok]; resending that prefix is a fork.
+	expect(turn(one, ok, userText("three")), "import", "forked")
+
+	manager.InvalidateConn("a1")
+	expect(turn(one, ok, userText("three"), ok, userText("four")), "import", "invalidated")
+
+	manager.SetSessionTTL(200 * time.Millisecond)
+	history := []chat.Message{userText("five")}
+	turn(history...)
+	time.Sleep(300 * time.Millisecond)
+	expect(turn(append(history, ok, userText("six"))...), "import", "expired")
+}

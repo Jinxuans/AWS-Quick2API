@@ -1,0 +1,833 @@
+package quick
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+	"quick2api/internal/netproxy"
+)
+
+// AuthError indicates an HTTP 401/403 from the Quick AIDP gateway (token rejected).
+type AuthError struct {
+	Status int
+	Msg    string
+}
+
+func (e *AuthError) Error() string {
+	return fmt.Sprintf("quick auth error (%d): %s", e.Status, e.Msg)
+}
+
+// Attachment represents a cloud attachment reference on user_message.
+type Attachment struct {
+	Type          string `json:"type"`
+	Name          string `json:"name"`
+	Size          int    `json:"size"`
+	MimeType      string `json:"mimeType"`
+	Path          string `json:"path,omitempty"`
+	AttachmentID  string `json:"attachmentId,omitempty"`
+	ContentSha256 string `json:"contentSha256,omitempty"`
+	Data          string `json:"data,omitempty"`
+}
+
+// TurnUsage holds token and model metadata emitted by Quick's turn_usage frame.
+type TurnUsage struct {
+	InputTokens      int     `json:"input_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens"`
+	CacheWriteTokens int     `json:"cache_write_tokens"`
+	TotalTokens      int     `json:"total_tokens"`
+	Model            string  `json:"model"`
+	ResolvedModelID  string  `json:"resolved_model_id"`
+	ServedModelID    string  `json:"served_model_id"`
+	CostUSD          float64 `json:"cost_usd"`
+	ContextWindow    int     `json:"context_window"`
+}
+
+// StreamEvent represents a single normalized event delivered to a turn consumer.
+type StreamEvent struct {
+	Kind        string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start"
+	Text        string
+	Tool        *ToolUse
+	Usage       *TurnUsage
+	ErrorCode   string
+	ErrorMsg    string
+	Retryable   bool
+	FailedFrame string
+	ToolName    string
+	// Frames is the number of frames that carried the turn upstream ("sent").
+	Frames int
+	// Reply is the assistant message the turn produced ("complete"); nil for a
+	// reasoning-only reply, which is not replayable history.
+	Reply *chat.Message
+	// Pooled reports that the cloud session stays reusable ("complete").
+	Pooled bool
+}
+
+// Manager manages Quick cloud conversations and account-level REST calls.
+type Manager struct {
+	store         *auth.Store
+	surfaceType   string
+	deleteSession bool
+	proxyURL      string
+	debug         bool
+	idleTimeout   time.Duration
+	baseTr        *http.Transport
+
+	clientMu    sync.Mutex
+	httpClients map[string]*http.Client // keyed by effective resolved proxy URL
+
+	mu          sync.Mutex
+	sessionTTL  time.Duration
+	maxSessions int
+	heartbeat   time.Duration
+
+	// liveConvs counts conversation sockets whose reader is still running.
+	liveConvs atomic.Int64
+	// cleanup tracks background device removal after a conversation closes.
+	cleanup sync.WaitGroup
+
+	sessionsMu sync.Mutex
+	sessions   map[string]*sessionEntry
+
+	stickMu sync.Mutex
+	stick   map[string]stickyAccount
+}
+
+// NewManager creates a Quick transport manager.
+func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxyURL string, debug bool) (*Manager, error) {
+	if surfaceType == "" {
+		surfaceType = "QUICK_WORK_DESKTOP_WINDOWS"
+	}
+	if err := netproxy.Validate(proxyURL); err != nil {
+		return nil, err
+	}
+	baseTr := &http.Transport{
+		MaxIdleConns:        32,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+	return &Manager{
+		store:         store,
+		surfaceType:   surfaceType,
+		deleteSession: deleteSession,
+		proxyURL:      strings.TrimSpace(proxyURL),
+		debug:         debug,
+		idleTimeout:   120 * time.Second,
+		baseTr:        baseTr,
+		httpClients:   make(map[string]*http.Client),
+		sessionTTL:    10 * time.Minute,
+		maxSessions:   4,
+		heartbeat:     defaultHeartbeat,
+		sessions:      make(map[string]*sessionEntry),
+		stick:         make(map[string]stickyAccount),
+	}, nil
+}
+
+// imageClient fetches remote image URLs for attachment upload.
+func (m *Manager) imageClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func (m *Manager) effectiveProxy(acct auth.Account) string {
+	return netproxy.Resolve(acct.ProxyURL, m.proxyURL)
+}
+
+func (m *Manager) httpClientForProxy(effectiveProxy string) (*http.Client, error) {
+	m.clientMu.Lock()
+	defer m.clientMu.Unlock()
+	if c, ok := m.httpClients[effectiveProxy]; ok {
+		return c, nil
+	}
+	tr, err := netproxy.NewTransport(m.baseTr, effectiveProxy)
+	if err != nil {
+		return nil, err
+	}
+	c := &http.Client{Transport: tr, Timeout: 35 * time.Second}
+	m.httpClients[effectiveProxy] = c
+	return c, nil
+}
+
+// SetStreamIdleTimeout configures the per-turn idle watchdog duration (<=0 disables).
+func (m *Manager) SetStreamIdleTimeout(d time.Duration) {
+	m.mu.Lock()
+	m.idleTimeout = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) getIdleTimeout() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.idleTimeout
+}
+
+// Close ends every pooled conversation and removes their temporary devices.
+func (m *Manager) Close() {
+	m.closeSessions()
+}
+
+// ActiveConnections returns the number of live conversation WebSockets,
+// pooled and in flight.
+func (m *Manager) ActiveConnections() int {
+	return int(m.liveConvs.Load())
+}
+
+// InvalidateConn closes every pooled conversation for an account (after a
+// 401, token refresh or proxy change) and stops routing its prefixes there.
+func (m *Manager) InvalidateConn(accountID string) {
+	var stale []*conversation
+	m.sessionsMu.Lock()
+	for key, entry := range m.sessions {
+		if entry.accountID == accountID {
+			stale = append(stale, entry.conv)
+			delete(m.sessions, key)
+		}
+	}
+	m.sessionsMu.Unlock()
+	for _, conv := range stale {
+		conv.close("invalidated")
+	}
+	m.stickMu.Lock()
+	for key, entry := range m.stick {
+		if entry.accountID == accountID {
+			entry.state = stickInvalidated
+			m.stick[key] = entry
+		}
+	}
+	m.stickMu.Unlock()
+}
+
+// ReconcileReload closes pooled conversations only for accounts that were removed,
+// disabled, or changed outbound proxy, leaving unchanged healthy accounts intact.
+func (m *Manager) ReconcileReload(res auth.ReloadResult) {
+	seen := make(map[string]bool)
+	for _, list := range [][]string{res.Removed, res.Disabled, res.ProxyChanged} {
+		for _, id := range list {
+			if id != "" && !seen[id] {
+				seen[id] = true
+				m.InvalidateConn(id)
+			}
+		}
+	}
+}
+
+// FetchIdentity opens a short-lived AIDP socket, records the account's email
+// and display name from Quick's `connected` frame and closes it again. No
+// socket is kept per account: conversations open their own.
+func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
+	tenant, err := url.Parse(acct.TenantURL)
+	if err != nil || tenant.Host == "" {
+		return fmt.Errorf("invalid tenant_url for %s", acct.ID)
+	}
+	scheme := "wss"
+	if tenant.Scheme == "http" {
+		// Local stand-ins and tests use plain HTTP.
+		scheme = "ws"
+	}
+	query := url.Values{}
+	query.Set("surfaceType", m.surfaceType)
+	query.Set("workingSessionId", NewUUID())
+	endpoint := url.URL{
+		Scheme:   scheme,
+		Host:     tenant.Host,
+		Path:     "/streaming/quickwork-chat-bidirectional-stream",
+		RawQuery: query.Encode(),
+	}
+
+	effectiveProxy := m.effectiveProxy(acct)
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 25 * time.Second,
+		ReadBufferSize:   wsReadBufferSize,
+		WriteBufferSize:  wsWriteBufferSize,
+		WriteBufferPool:  wsWriteBufferPool,
+	}
+	if err := netproxy.ConfigureWebSocketDialer(&dialer, effectiveProxy); err != nil {
+		return err
+	}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+acct.AccessToken)
+	ws, resp, err := dialer.DialContext(ctx, endpoint.String(), headers)
+	if err != nil {
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				return &AuthError{Status: resp.StatusCode, Msg: "websocket handshake rejected"}
+			}
+			return fmt.Errorf("ws dial failed (http %d): %w", resp.StatusCode, netproxy.SanitizeError(err, effectiveProxy))
+		}
+		return fmt.Errorf("ws dial failed: %w", netproxy.SanitizeError(err, effectiveProxy))
+	}
+	defer ws.Close()
+	stopWatch := context.AfterFunc(ctx, func() { _ = ws.Close() })
+	defer stopWatch()
+	ws.SetReadLimit(maxBatchSize)
+	_ = ws.SetReadDeadline(time.Now().Add(25 * time.Second))
+
+	frame, err := EncodeAIDPFrame(map[string]any{
+		"type":    "session_connect",
+		"payload": map[string]any{"surfaceType": m.surfaceType},
+	})
+	if err != nil {
+		return err
+	}
+	_ = ws.SetWriteDeadline(time.Now().Add(20 * time.Second))
+	if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		return fmt.Errorf("send session_connect: %w", err)
+	}
+
+	var decoder EventStreamDecoder
+	for {
+		messageType, data, err := ws.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("waiting for Quick connected frame: %w", err)
+		}
+		if messageType != websocket.BinaryMessage {
+			continue
+		}
+		for _, raw := range decoder.Feed(data) {
+			event := DecodeAIDPEvent(raw)
+			if event == nil {
+				continue
+			}
+			if event.IsError {
+				return errors.New(event.ErrorString())
+			}
+			var envelope struct {
+				Type    string          `json:"type"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(event.RawJSON, &envelope) != nil || envelope.Type != "connected" {
+				continue
+			}
+			email, name, awsAccountID, externalID := parseConnectedUserProfile(envelope.Payload)
+			if m.store != nil && (email != "" || name != "" || awsAccountID != "" || externalID != "") {
+				m.store.UpdateProfile(acct.ID, email, name, awsAccountID, externalID)
+			}
+			return nil
+		}
+	}
+}
+
+// FetchUsage calls POST {tenant_url}/integration/quick-work/qbs-event for profile/usage.
+func (m *Manager) FetchUsage(ctx context.Context, acct auth.Account) (map[string]any, error) {
+	env := map[string]any{
+		"eventType": "invokeAgent",
+		"eventBody": map[string]any{
+			"invokeAgent": map[string]any{
+				"path": "profile/usage",
+				"queryParams": map[string]string{
+					"_method":     "GET",
+					"surfaceType": m.surfaceType,
+				},
+				"body": map[string]any{},
+			},
+		},
+	}
+	rawBody, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acct.TenantURL+"/integration/quick-work/qbs-event", bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+	req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	effProxy := m.effectiveProxy(acct)
+	hc, err := m.httpClientForProxy(effProxy)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, netproxy.SanitizeError(err, effProxy)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, &AuthError{Status: resp.StatusCode, Msg: string(body)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("qbs-event profile/usage failed (%d): %s", resp.StatusCode, truncate(string(body), 300))
+	}
+
+	var outer map[string]any
+	if err := json.Unmarshal(body, &outer); err != nil {
+		return nil, err
+	}
+	var inner any = outer
+	if er, ok := outer["eventResponse"].(map[string]any); ok {
+		if iar, ok := er["invokeAgentResponse"]; ok {
+			inner = iar
+		}
+	}
+	if s, ok := inner.(string); ok {
+		var m2 map[string]any
+		if err := json.Unmarshal([]byte(s), &m2); err == nil {
+			inner = m2
+		}
+	}
+	if m2, ok := inner.(map[string]any); ok {
+		if m2["type"] == "api_response" {
+			if bs, ok := m2["body"].(string); ok {
+				var u map[string]any
+				if err := json.Unmarshal([]byte(bs), &u); err == nil {
+					return u, nil
+				}
+			}
+		}
+		return m2, nil
+	}
+	return outer, nil
+}
+
+// ParseQuota converts a raw profile/usage response map into a structured auth.QuotaInfo.
+func ParseQuota(raw map[string]any) *auth.QuotaInfo {
+	if len(raw) == 0 {
+		return nil
+	}
+	q := &auth.QuotaInfo{UpdatedAt: time.Now().Unix()}
+	hasAny := false
+	if m, ok := raw["monthly"].(map[string]any); ok {
+		q.MonthlyUsed = toInt(m["used"])
+		q.MonthlyLimit = toInt(m["limit"])
+		q.MonthlyPercent = toInt(m["percent"])
+		q.MonthlyResetsAt = toInt64(m["resets_at"])
+		hasAny = true
+	}
+	if s, ok := raw["session"].(map[string]any); ok {
+		q.SessionUsed = toInt(s["used"])
+		q.SessionLimit = toInt(s["limit"])
+		q.SessionPercent = toInt(s["percent"])
+		q.SessionResetsAt = toInt64(s["resets_at"])
+		q.SessionResumeMin = toInt(s["resume_in_minutes"])
+		hasAny = true
+	}
+	if sub, ok := raw["subscription"].(map[string]any); ok {
+		if st, ok := sub["subscription_type"].(string); ok {
+			q.SubscriptionType = st
+			hasAny = true
+		}
+		if ft, ok := sub["free_trial_metadata"].(map[string]any); ok {
+			if st, ok := ft["status"].(string); ok {
+				q.TrialStatus = st
+				hasAny = true
+			}
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return q
+}
+
+func toInt(v any) int {
+	return int(toInt64(v))
+}
+
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i
+		}
+	}
+	return 0
+}
+
+// ProbeProxy tests an account's resolved outbound proxy against a fixed HTTPS IP endpoint
+// without sending any provider credentials.
+func (m *Manager) ProbeProxy(ctx context.Context, acct auth.Account, targetURL string) (egressIP string, latencyMs int64, err error) {
+	if strings.TrimSpace(targetURL) == "" {
+		targetURL = "https://api.ipify.org?format=json"
+	}
+	effProxy := m.effectiveProxy(acct)
+	hc, err := m.httpClientForProxy(effProxy)
+	if err != nil {
+		return "", 0, err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", 0, netproxy.SanitizeError(err, effProxy)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return "", 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("proxy probe returned HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		IP string `json:"ip"`
+	}
+	ipStr := strings.TrimSpace(string(body))
+	if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
+		ipStr = strings.TrimSpace(parsed.IP)
+	}
+	if net.ParseIP(ipStr) == nil {
+		return "", 0, errors.New("proxy probe did not return a valid IP address")
+	}
+	return ipStr, time.Since(start).Milliseconds(), nil
+}
+
+// UploadAttachment uploads binary bytes (e.g. an image) to AIDP upload-attachment and returns an Attachment.
+func (m *Manager) UploadAttachment(ctx context.Context, acct auth.Account, name, mimeType string, data []byte) (Attachment, error) {
+	if name == "" {
+		name = "image.png"
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	sum := sha256.Sum256(data)
+	shaHex := hex.EncodeToString(sum[:])
+
+	q := url.Values{}
+	q.Set("name", name)
+	q.Set("contentType", mimeType)
+	q.Set("contentLength", fmt.Sprintf("%d", len(data)))
+
+	endpoint := fmt.Sprintf("%s/integration/quick-work/upload-attachment?%s", acct.TenantURL, q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return Attachment{}, err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+	req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	effProxy := m.effectiveProxy(acct)
+	hc, err := m.httpClientForProxy(effProxy)
+	if err != nil {
+		return Attachment{}, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return Attachment{}, netproxy.SanitizeError(err, effProxy)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return Attachment{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return Attachment{}, &AuthError{Status: resp.StatusCode, Msg: string(raw)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Attachment{}, fmt.Errorf("upload-attachment failed (%d): %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+
+	var parsed struct {
+		AttachmentID string `json:"attachmentId"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.AttachmentID == "" {
+		return Attachment{}, fmt.Errorf("upload-attachment returned no attachmentId: %s", truncate(string(raw), 200))
+	}
+
+	attType := "file"
+	if strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		attType = "image"
+	}
+	return Attachment{
+		Type:          attType,
+		Name:          name,
+		Size:          len(data),
+		MimeType:      mimeType,
+		AttachmentID:  parsed.AttachmentID,
+		ContentSha256: shaHex,
+	}, nil
+}
+
+// UploadAndDeliverAttachment runs the official 3-step Amazon Quick cloud attachment flow:
+// 1. POST /integration/quick-work/upload-attachment -> attachmentId
+// 2. Poll GET /integration/quick-work/attachment-dlp-status?attachmentId= -> ALLOW
+// 3. POST /integration/quick-work/qbs-event (invokeAgent files/upload/{threadID}) -> server path
+// Without steps 2-3, Quick's cloud agent cannot read the uploaded attachment bytes.
+func (m *Manager) UploadAndDeliverAttachment(ctx context.Context, acct auth.Account, threadID, name, mimeType string, data []byte) (Attachment, error) {
+	att, err := m.UploadAttachment(ctx, acct, name, mimeType, data)
+	if err != nil {
+		return Attachment{}, err
+	}
+	if err := m.waitAttachmentDLP(ctx, acct, att.AttachmentID); err != nil {
+		return Attachment{}, err
+	}
+	if strings.TrimSpace(threadID) != "" {
+		serverPath, err := m.deliverAttachmentToSession(ctx, acct, threadID, att.AttachmentID)
+		if err != nil {
+			return Attachment{}, err
+		}
+		att.Path = serverPath
+	}
+	return att, nil
+}
+
+func (m *Manager) waitAttachmentDLP(ctx context.Context, acct auth.Account, attachmentID string) error {
+	effProxy := m.effectiveProxy(acct)
+	hc, err := m.httpClientForProxy(effProxy)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("attachmentId", attachmentID)
+	endpoint := fmt.Sprintf("%s/integration/quick-work/attachment-dlp-status?%s", acct.TenantURL, q.Encode())
+
+	deadline := time.Now().Add(15 * time.Second)
+	for attempt := 0; attempt < 30; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+		req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+		resp, err := hc.Do(req)
+		if err != nil {
+			return netproxy.SanitizeError(err, effProxy)
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return &AuthError{Status: resp.StatusCode, Msg: string(raw)}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("attachment-dlp-status failed (%d): %s", resp.StatusCode, truncate(string(raw), 240))
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return fmt.Errorf("attachment-dlp-status invalid JSON: %w", err)
+		}
+		status := strings.ToUpper(strField(parsed, "dlpJobStatus", "DlpJobStatus"))
+		action := strings.ToUpper(strField(parsed, "policyAction", "PolicyAction"))
+		switch status {
+		case "COMPLETED", "SKIPPED", "NOT_APPLICABLE":
+			if action == "" || action == "ALLOW" || action == "WARN" {
+				return nil
+			}
+			policyMsg := strField(parsed, "dlpPolicyMessage", "policyMessage")
+			if policyMsg == "" {
+				policyMsg = "attachment blocked by AWS Quick DLP policy (" + action + ")"
+			}
+			return errors.New(policyMsg)
+		case "FAILED", "ERROR":
+			return fmt.Errorf("attachment DLP scan failed (%s)", status)
+		}
+		if time.Now().After(deadline) {
+			return errors.New("attachment DLP scan timed out")
+		}
+		delay := 300 * time.Millisecond
+		if attempt >= 4 {
+			delay = 500 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return errors.New("attachment DLP scan did not complete")
+}
+
+func (m *Manager) deliverAttachmentToSession(ctx context.Context, acct auth.Account, threadID, attachmentID string) (string, error) {
+	env := map[string]any{
+		"eventType": "invokeAgent",
+		"eventBody": map[string]any{
+			"invokeAgent": map[string]any{
+				"path": "files/upload/" + url.PathEscape(threadID),
+				"queryParams": map[string]string{
+					"_method":     "POST",
+					"surfaceType": m.surfaceType,
+				},
+				"body": map[string]any{
+					"attachmentId": attachmentID,
+				},
+			},
+		},
+	}
+	rawBody, err := json.Marshal(env)
+	if err != nil {
+		return "", err
+	}
+	effProxy := m.effectiveProxy(acct)
+	hc, err := m.httpClientForProxy(effProxy)
+	if err != nil {
+		return "", err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, acct.TenantURL+"/integration/quick-work/qbs-event", bytes.NewReader(rawBody))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+		req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+		resp, err := hc.Do(req)
+		if err != nil {
+			lastErr = netproxy.SanitizeError(err, effProxy)
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return "", &AuthError{Status: resp.StatusCode, Msg: string(body)}
+		}
+		if resp.StatusCode >= 500 && attempt == 0 {
+			lastErr = fmt.Errorf("files/upload failed (%d): %s", resp.StatusCode, truncate(string(body), 240))
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("files/upload failed (%d): %s", resp.StatusCode, truncate(string(body), 240))
+		}
+		serverPath, perr := parseDeliveredAttachmentPath(body)
+		if perr != nil {
+			return "", perr
+		}
+		return serverPath, nil
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", errors.New("files/upload delivery failed")
+}
+
+func parseDeliveredAttachmentPath(raw []byte) (string, error) {
+	var outer map[string]any
+	if err := json.Unmarshal(raw, &outer); err != nil {
+		return "", fmt.Errorf("files/upload invalid JSON: %w", err)
+	}
+	if em := strField(outer, "errorMessage"); em != "" {
+		return "", fmt.Errorf("files/upload rejected: %s", em)
+	}
+	var inner any = outer
+	if er, ok := outer["eventResponse"].(map[string]any); ok {
+		if iar, ok := er["invokeAgentResponse"]; ok && iar != nil {
+			inner = iar
+		}
+	}
+	if s, ok := inner.(string); ok {
+		var m2 map[string]any
+		if err := json.Unmarshal([]byte(s), &m2); err == nil {
+			inner = m2
+		}
+	}
+	if m2, ok := inner.(map[string]any); ok {
+		if m2["type"] == "api_response" {
+			if st := toInt(m2["status"]); st >= 400 {
+				return "", fmt.Errorf("files/upload api_response error (%d): %s", st, truncate(strField(m2, "body", "error", "message"), 240))
+			}
+			if bs, ok := m2["body"].(string); ok {
+				var m3 map[string]any
+				if err := json.Unmarshal([]byte(bs), &m3); err == nil {
+					m2 = m3
+				}
+			}
+		}
+		if p := strField(m2, "path"); p != "" {
+			return p, nil
+		}
+		if files, ok := m2["files"].([]any); ok && len(files) > 0 {
+			if f0, ok := files[0].(map[string]any); ok {
+				if p := strField(f0, "path"); p != "" {
+					return p, nil
+				}
+			}
+		}
+		if errStr := strField(m2, "error", "message"); errStr != "" {
+			return "", fmt.Errorf("files/upload error: %s", errStr)
+		}
+	}
+	return "", fmt.Errorf("files/upload did not return a path: %s", truncate(string(raw), 240))
+}
+
+// NewUUID generates a random RFC 4122 v4 UUID string.
+func NewUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+// parseConnectedUserProfile extracts identity metadata from Quick's WS `connected` payload.user.
+func parseConnectedUserProfile(rawPayload json.RawMessage) (email, displayName, awsAccountID, externalID string) {
+	if len(rawPayload) == 0 {
+		return "", "", "", ""
+	}
+	var p struct {
+		User *struct {
+			Sub          string `json:"sub"`
+			Email        string `json:"email"`
+			Name         string `json:"name"`
+			FirstName    string `json:"first_name"`
+			LastName     string `json:"last_name"`
+			AWSAccountID string `json:"aws_account_id"`
+			ExternalID   string `json:"external_id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(rawPayload, &p); err != nil || p.User == nil {
+		return "", "", "", ""
+	}
+	email = strings.TrimSpace(p.User.Email)
+	displayName = strings.TrimSpace(p.User.Name)
+	if displayName == "" {
+		displayName = strings.TrimSpace(strings.TrimSpace(p.User.FirstName) + " " + strings.TrimSpace(p.User.LastName))
+	}
+	awsAccountID = strings.TrimSpace(p.User.AWSAccountID)
+	externalID = strings.TrimSpace(p.User.ExternalID)
+	if externalID == "" {
+		externalID = strings.TrimSpace(p.User.Sub)
+	}
+	return email, displayName, awsAccountID, externalID
+}

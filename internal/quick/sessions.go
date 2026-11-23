@@ -1,0 +1,601 @@
+package quick
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/chat"
+)
+
+type sessionEntry struct {
+	conv      *conversation
+	accountID string
+	evictable bool
+	lastUsed  time.Time
+}
+
+// SetSessionTTL configures how long an idle cloud conversation is kept for
+// reuse. Expired conversations are closed and their virtual device removed.
+func (m *Manager) SetSessionTTL(ttl time.Duration) {
+	m.mu.Lock()
+	m.sessionTTL = ttl
+	m.mu.Unlock()
+}
+
+// SetMaxSessionsPerAccount bounds concurrent cloud conversations per account.
+func (m *Manager) SetMaxSessionsPerAccount(limit int) {
+	m.mu.Lock()
+	m.maxSessions = limit
+	m.mu.Unlock()
+}
+
+// Sessions reports the number of reusable conversations currently pooled.
+func (m *Manager) Sessions() int {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	return len(m.sessions)
+}
+
+func accountIdentity(acct auth.Account) string {
+	return acct.ID + "|" + acct.TenantURL
+}
+
+// Route describes how a turn reached its cloud session.
+type Route struct {
+	// Path is "reuse" (a pooled session), "import" (a fresh session seeded
+	// with the caller's history) or "new" (a fresh session, no history).
+	Path string
+	// Reason says why no pooled session was reused: "hit" on reuse, otherwise
+	// "new", "unknown_parent", "account_changed", "in_use", "forked",
+	// "expired", "evicted", "invalidated", "missed" or "closed".
+	Reason string
+	// Detail qualifies Reason: the close reason for "closed", the previous
+	// account for "account_changed".
+	Detail string
+	// Imported is the number of history messages imported.
+	Imported int
+	// Thread is the cloud session the turn runs on; "" when none opened.
+	Thread string
+}
+
+// Turn runs one conversation turn. When the caller's history prefix matches a
+// pooled conversation, only the new turn is sent; otherwise a fresh cloud
+// session is created and the prior history is imported once. The route is
+// reported even when the turn fails to start.
+func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) (<-chan StreamEvent, Route, error) {
+	messages := chat.Normalize(req.Messages)
+	if len(messages) == 0 {
+		return nil, Route{}, invalidRequest("conversation has no messages")
+	}
+	if req.SurfaceType == "" {
+		req.SurfaceType = m.surfaceType
+	}
+	last := messages[len(messages)-1]
+	prefix := messages[:len(messages)-1]
+	identity := accountIdentity(acct)
+	key := chat.Key(identity, req.AgentMode, req.System, prefix)
+	stickKey := ""
+	if len(prefix) > 0 {
+		stickKey = chat.Key("", req.AgentMode, req.System, prefix)
+	}
+
+	m.cleanupSessions()
+
+	conv, route, err := m.resumeConversation(ctx, acct, req, key, stickKey, messages, last)
+	if err != nil {
+		return nil, route, err
+	}
+
+	events := make(chan StreamEvent, 64)
+	go func() {
+		defer close(events)
+		conv.turnMu.Lock()
+		defer conv.turnMu.Unlock()
+		conv.runTurn(ctx, req, identity, messages, last, events)
+	}()
+	return events, route, nil
+}
+
+func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req TurnRequest, key, stickKey string, messages []chat.Message, last chat.Message) (*conversation, Route, error) {
+	if entry := m.takeSession(key, acct.ID); entry != nil {
+		conv := entry.conv
+		route := Route{Path: "reuse", Reason: "hit", Thread: conv.thread}
+		conv.req.Store(req.RequestID)
+		m.markStick(stickKey, conv, stickInUse)
+		// The caller may have changed its toolset between turns; re-register
+		// the capability on the same virtual device.
+		registry, err := newToolRegistry(req.Tools)
+		if err != nil {
+			conv.close("invalid_tools")
+			return nil, route, err
+		}
+		conv.registry = registry
+		if err := conv.register(ctx); err != nil {
+			conv.close("register_failed")
+			return nil, route, err
+		}
+		return conv, route, nil
+	}
+
+	imported := importableHistory(messages, last)
+	route := Route{Path: "import", Imported: len(imported)}
+	if len(imported) == 0 {
+		route.Path = "new"
+	}
+	route.Reason, route.Detail = m.missReason(stickKey, acct.ID)
+	conv, err := m.dialConversation(ctx, acct, req)
+	if err != nil {
+		return nil, route, err
+	}
+	route.Thread = conv.thread
+	conv.stickKey.Store(stickKey)
+	m.claimStick(stickKey, conv, stickInUse)
+	if err := conv.importHistory(ctx, imported); err != nil {
+		conv.close("import_failed")
+		return nil, route, err
+	}
+	if len(last.ResultBlocks()) > 0 && len(imported) == len(messages) {
+		conv.importedResults = true
+	}
+	if err := conv.attachSession(); err != nil {
+		conv.close("attach_failed")
+		return nil, route, err
+	}
+	return conv, route, nil
+}
+
+// importableHistory is the part of the caller's history that must be replayed
+// into a fresh cloud session. Tool results the caller already supplied can be
+// imported directly; a trailing user text turn is sent as the new turn instead.
+func importableHistory(messages []chat.Message, last chat.Message) []chat.Message {
+	if len(last.ResultBlocks()) > 0 {
+		return messages
+	}
+	if len(messages) <= 1 {
+		return nil
+	}
+	return messages[:len(messages)-1]
+}
+
+func (m *Manager) takeSession(key, accountID string) *sessionEntry {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	entry, ok := m.sessions[key]
+	if !ok {
+		return nil
+	}
+	delete(m.sessions, key)
+	if entry.accountID != accountID || entry.conv.closed.Load() {
+		if entry.accountID == accountID {
+			entry.conv.close("stale")
+		}
+		return nil
+	}
+	return entry
+}
+
+// publishSession puts a completed conversation back into the pool under the
+// key of the history it now represents.
+func (c *conversation) publishSession(key string, evictable bool) {
+	m := c.mgr
+	var superseded *conversation
+	m.sessionsMu.Lock()
+	if previous, ok := m.sessions[key]; ok && previous.conv != c {
+		delete(m.sessions, key)
+		superseded = previous.conv
+	}
+	m.sessions[key] = &sessionEntry{
+		conv:      c,
+		accountID: c.acct.ID,
+		evictable: evictable,
+		lastUsed:  time.Now(),
+	}
+	m.mu.Lock()
+	limit := m.maxSessions
+	m.mu.Unlock()
+	var evicted *conversation
+	if limit > 0 {
+		for {
+			count := 0
+			oldestKey := ""
+			var oldest *sessionEntry
+			for candidateKey, entry := range m.sessions {
+				if entry.accountID != c.acct.ID {
+					continue
+				}
+				count++
+				if !entry.evictable {
+					continue
+				}
+				if oldest == nil || entry.lastUsed.Before(oldest.lastUsed) {
+					oldest = entry
+					oldestKey = candidateKey
+				}
+			}
+			if count <= limit || oldest == nil || oldestKey == key {
+				break
+			}
+			delete(m.sessions, oldestKey)
+			evicted = oldest.conv
+			break
+		}
+	}
+	m.sessionsMu.Unlock()
+	if superseded != nil {
+		superseded.close("superseded")
+	}
+	if evicted != nil {
+		go evicted.close("capacity")
+	}
+}
+
+// cleanupSessions closes conversations that outlived the idle TTL.
+func (m *Manager) cleanupSessions() {
+	m.mu.Lock()
+	ttl := m.sessionTTL
+	m.mu.Unlock()
+	if ttl <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-ttl)
+	var expired []*conversation
+	m.sessionsMu.Lock()
+	for key, entry := range m.sessions {
+		if entry.lastUsed.Before(cutoff) {
+			expired = append(expired, entry.conv)
+			delete(m.sessions, key)
+		}
+	}
+	m.sessionsMu.Unlock()
+	for _, conv := range expired {
+		// Record the fate now: the turn that triggered this cleanup explains
+		// its own miss before the asynchronous close finishes.
+		m.markStick(conv.currentStickKey(), conv, "idle_expired")
+		go conv.close("idle_expired")
+	}
+}
+
+// closeSessions closes every pooled conversation and waits, bounded, for their
+// temporary devices to be removed so a restart leaves nothing registered.
+func (m *Manager) closeSessions() {
+	m.sessionsMu.Lock()
+	sessions := m.sessions
+	m.sessions = make(map[string]*sessionEntry)
+	m.sessionsMu.Unlock()
+	for _, entry := range sessions {
+		entry.conv.close("shutdown")
+	}
+	drained := make(chan struct{})
+	go func() {
+		m.cleanup.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(6 * time.Second):
+		log.Printf("[quick-ws] shutdown: temporary device cleanup still running")
+	}
+}
+
+// runTurn drives one request against the conversation's socket.
+func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity string, messages []chat.Message, last chat.Message, out chan<- StreamEvent) {
+	send := func(event StreamEvent) bool {
+		select {
+		case out <- event:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	fail := func(err error) {
+		send(errorEvent(err))
+		c.close("turn_failed")
+	}
+
+	results := last.ResultBlocks()
+	resuming := len(c.pending) > 0
+	importedResults := c.importedResults
+	c.importedResults = false
+	frames := 1
+	if resuming {
+		if err := c.toolResults(results, last.Text()); err != nil {
+			fail(err)
+			return
+		}
+	} else {
+		if len(results) > 0 && !importedResults {
+			fail(invalidRequest("Quick cloud has no pending tool calls for these results"))
+			return
+		}
+		text := last.Text()
+		if strings.TrimSpace(text) == "" {
+			if importedResults {
+				text = "Continue responding to the latest user request using the completed tool results in the conversation."
+			} else {
+				text = "Continue."
+			}
+		}
+		attachments, err := c.uploadImages(ctx, req.Images)
+		if err != nil {
+			var authErr *AuthError
+			if errors.As(err, &authErr) {
+				fail(err)
+				return
+			}
+			log.Printf("[quick-ws] attachment warning %s: %v", c.logTag(), err)
+		}
+		sent, err := c.sendTurn(ctx, req, text, attachments)
+		if err != nil {
+			fail(err)
+			return
+		}
+		frames = sent
+	}
+	// A disconnected client is noticed by the select below.
+	send(StreamEvent{Kind: "sent", Frames: frames})
+
+	translator := newReplyTranslator(req.AgentMode, c.textPrefix, c.registry)
+	hardDeadline := time.NewTimer(turnTimeout)
+	defer hardDeadline.Stop()
+	idleAfter := c.mgr.getIdleTimeout()
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	if idleAfter > 0 {
+		idleTimer = time.NewTimer(idleAfter)
+		idleCh = idleTimer.C
+		defer idleTimer.Stop()
+	}
+	resetIdle := func() {
+		if idleTimer == nil {
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(idleAfter)
+	}
+	finished := false
+	for !finished {
+		select {
+		case <-ctx.Done():
+			c.stopGeneration()
+			fail(ctx.Err())
+			return
+		case <-hardDeadline.C:
+			fail(timedOut("Quick cloud reply timed out"))
+			return
+		case <-idleCh:
+			fail(timedOut(fmt.Sprintf("Quick cloud stalled with no events for %s", idleAfter)))
+			return
+		case batch, ok := <-c.batches:
+			if !ok {
+				fail(connectionLost("Quick cloud connection closed before the reply completed"))
+				return
+			}
+			resetIdle()
+			called := false
+			for _, event := range batch {
+				if event.kind == "permission_request" {
+					if !c.answerPermission(c.registry, event.payload) {
+						fail(errors.New("Quick cloud requested a permission outside this API session's tools"))
+						return
+					}
+					continue
+				}
+				if event.kind == "message_start" {
+					c.current = stringField(event.payload, "message_id", "messageId")
+				}
+				events, done, err := translator.ingest(event)
+				if err != nil {
+					fail(err)
+					return
+				}
+				for _, translated := range events {
+					if translated.Kind == "tool_use" {
+						if containsString(c.pending, translated.Tool.ID) {
+							fail(errors.New("Quick cloud repeated a pending tool call"))
+							return
+						}
+						called = true
+						c.pending = append(c.pending, translated.Tool.ID)
+					}
+					if !send(translated) {
+						// The client is gone; stop the reply instead of letting
+						// Quick keep generating into a socket nobody reads.
+						c.stopGeneration()
+						c.close("client_gone")
+						return
+					}
+				}
+				if done {
+					finished = true
+				}
+			}
+			if called && !finished {
+				translator.finishTools()
+				finished = true
+			}
+		}
+	}
+
+	assistant := chat.Message{Role: "assistant", Blocks: translator.blocks()}
+	if len(assistant.Blocks) == 0 {
+		if translator.sawThinking {
+			// A reasoning-only reply is still a successful response; it is not
+			// replayable as history, so the session is not pooled.
+			c.close("thinking_only")
+			send(StreamEvent{Kind: "complete"})
+			return
+		}
+		fail(errors.New("Quick cloud completed with an empty reply"))
+		return
+	}
+	history := make([]chat.Message, 0, len(messages)+1)
+	history = append(history, messages...)
+	history = append(history, assistant)
+	key := chat.Key(identity, req.AgentMode, req.System, history)
+	stickKey := chat.Key("", req.AgentMode, req.System, history)
+	c.mgr.markStick(c.currentStickKey(), c, stickAdvanced)
+	c.stickKey.Store(stickKey)
+	c.mgr.claimStick(stickKey, c, stickPooled)
+	if len(c.pending) == 0 {
+		c.textPrefix = ""
+	} else {
+		c.textPrefix = translator.textSeen()
+	}
+	c.publishSession(key, len(c.pending) == 0)
+	if len(c.pending) == 0 {
+		c.current = ""
+	}
+	send(StreamEvent{Kind: "complete", Reply: &assistant, Pooled: true})
+}
+
+// sendTurn sends the new user turn, staging it across several frames only when
+// a single frame would exceed Quick's size limit. It returns the frame count.
+func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment) (int, error) {
+	prompts := c.promptSet(req)
+	frame := TurnRequest{
+		Text:                   text,
+		CustomPrompt:           prompts.custom,
+		CompactCustomPrompt:    prompts.compact,
+		ToolInlineCustomPrompt: prompts.custom,
+		StageableSystemBody:    req.System,
+		StageableCustomBody:    req.System,
+		AgentMode:              req.AgentMode,
+		ThinkingEffort:         req.ThinkingEffort,
+		Attachments:            attachments,
+	}
+	turns, _, err := PlanTurnFrames(frame, c.surface, MaxInnerUserMessageBytes)
+	if err != nil {
+		return 0, err
+	}
+	for index, turn := range turns {
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
+			return index, err
+		}
+		if index+1 < len(turns) {
+			if err := c.waitTurnComplete(ctx); err != nil {
+				return index + 1, err
+			}
+		}
+	}
+	return len(turns), nil
+}
+
+// waitTurnComplete consumes a staging turn's acknowledgement.
+func (c *conversation) waitTurnComplete(ctx context.Context) error {
+	reply := newReplyTranslator("", "", nil)
+	timer := time.NewTimer(turnTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return timedOut("Quick cloud staging turn timed out")
+		case batch, ok := <-c.batches:
+			if !ok {
+				return connectionLost("Quick cloud connection closed while staging")
+			}
+			for _, event := range batch {
+				switch event.kind {
+				case "text_delta", "text_complete", "message_complete", "turn_usage", "usage_blocked", "rate_limited", "guardrail_blocked", "error":
+					_, done, err := reply.ingest(event)
+					if err != nil || done {
+						return err
+					}
+				case "tool_call":
+					return errors.New("Quick cloud called a client tool while staging a large prompt")
+				case "permission_request":
+					c.answerPermission(c.registry, event.payload)
+				}
+			}
+		}
+	}
+}
+
+type promptSet struct {
+	custom  string
+	compact string
+}
+
+func (c *conversation) promptSet(req TurnRequest) promptSet {
+	custom := clientPresentation + req.System
+	if routing := c.registry.routingInstructions(c.outpost, outpostName(c.thread)); routing != "" {
+		custom += routing
+	}
+	compact := clientPresentation + "\n[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools."
+	return promptSet{custom: strings.TrimSpace(custom), compact: compact}
+}
+
+// uploadImages attaches this turn's images to the conversation. Failures are
+// non-fatal unless Quick rejected the account token.
+func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([]Attachment, error) {
+	if len(images) == 0 {
+		return nil, nil
+	}
+	out := make([]Attachment, 0, len(images))
+	seen := make(map[string]bool, len(images))
+	var lastErr error
+	for _, image := range images {
+		data := image.Data
+		mimeType := image.MimeType
+		if len(data) == 0 && image.URL != "" {
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, image.URL, nil)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			response, err := c.mgr.imageClient().Do(request)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, 10<<20))
+			response.Body.Close()
+			if readErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 || len(body) == 0 {
+				lastErr = fmt.Errorf("image download failed (%d)", response.StatusCode)
+				continue
+			}
+			data = body
+			if mimeType == "" {
+				mimeType = response.Header.Get("Content-Type")
+			}
+			if mimeType == "" {
+				mimeType = http.DetectContentType(data)
+			}
+		}
+		if len(data) == 0 {
+			continue
+		}
+		digest := sha256.Sum256(data)
+		key := hex.EncodeToString(digest[:])
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		attachment, err := c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, image.Name, mimeType, data)
+		if err != nil {
+			var authErr *AuthError
+			if errors.As(err, &authErr) {
+				return out, err
+			}
+			lastErr = err
+			continue
+		}
+		out = append(out, attachment)
+	}
+	return out, lastErr
+}

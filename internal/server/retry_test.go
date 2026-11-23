@@ -1,0 +1,269 @@
+package server
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/config"
+	"quick2api/internal/quick"
+)
+
+// newAccountsServer serves the stub gateway through one account per id.
+func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
+	t.Helper()
+	entries := make([]string, 0, len(ids))
+	for _, id := range ids {
+		entries = append(entries, `{"id":"`+id+`","tenant_url":"`+tenantURL+`","access_token":"token-`+id+`","access_token_expiry":2000000000}`)
+	}
+	accounts := filepath.Join(t.TempDir(), "accounts.json")
+	if err := os.WriteFile(accounts, []byte(`{"accounts":[`+strings.Join(entries, ",")+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	cfg := config.Default()
+	cfg.APIKeys = []string{"sk-test"}
+	cfg.SSEKeepAliveSec = -1
+	cfg.AccountsFile = accounts
+	return New(cfg, store, manager)
+}
+
+func postAPI(srv *Server, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	recorder := httptest.NewRecorder()
+	srv.ServeHTTP(recorder, req)
+	return recorder
+}
+
+func complete(ws *websocket.Conn, text string) {
+	_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": text}})
+}
+
+func deliveryFailure(ws *websocket.Conn) {
+	_ = emitGatewayFrame(ws, map[string]any{"type": "error", "code": "InternalFailure", "message": "Failed to deliver message to agent"})
+}
+
+// A keep-alive comment commits the stream's headers but shows the client no
+// content, so a transient upstream failure after it must still be retried.
+// The retry must not close the account's other pooled conversations.
+func TestStreamRetriesAfterKeepAliveAndKeepsSiblingSessions(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	srv.cfg.SSEKeepAliveSec = 1
+	var bTurns atomic.Int32
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		switch payload["text"] {
+		case "a1":
+			complete(ws, "A one")
+		case "a2":
+			complete(ws, "A two")
+		case "b":
+			if bTurns.Add(1) == 1 {
+				time.Sleep(1300 * time.Millisecond) // past the first keep-alive tick
+				deliveryFailure(ws)
+				return
+			}
+			_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "hello"}})
+			complete(ws, "hello")
+		}
+	}
+
+	if first := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"a1"}]}`); first.Code != http.StatusOK {
+		t.Fatalf("conversation A failed: %d %s", first.Code, first.Body.String())
+	}
+	stream := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","stream":true,"messages":[{"role":"user","content":"b"}]}`)
+	body := stream.Body.String()
+	if stream.Code != http.StatusOK || !strings.HasPrefix(body, ": keep-alive") {
+		t.Fatalf("expected a stream that began with a keep-alive: %d %q", stream.Code, body)
+	}
+	if strings.Contains(body, `"error"`) || strings.Count(body, "data: [DONE]") != 1 || !strings.Contains(body, `"content":"hello"`) {
+		t.Fatalf("the retried attempt must complete the stream cleanly:\n%s", body)
+	}
+	if bTurns.Load() != 2 {
+		t.Fatalf("expected one retry of the failed turn, got %d turns", bTurns.Load())
+	}
+
+	second := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[
+		{"role":"user","content":"a1"},{"role":"assistant","content":"A one"},{"role":"user","content":"a2"}]}`)
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), "A two") {
+		t.Fatalf("conversation A's second turn failed: %d %s", second.Code, second.Body.String())
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if stub.dials != 3 {
+		t.Fatalf("expected dials for A, B and B's retry only, A's session reused; got %d dials", stub.dials)
+	}
+}
+
+// A rate limit while opening a session cools the account down and moves the
+// request to another account; later requests skip the cooled account.
+func TestSetupRateLimitRotatesAndCoolsDownAccount(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { complete(ws, "ok") }
+	stub.userInfoFailures = 1
+	stub.userInfoStatus = http.StatusTooManyRequests
+
+	if first := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"one"}]}`); first.Code != http.StatusOK {
+		t.Fatalf("the request must succeed on the second account: %d %s", first.Code, first.Body.String())
+	}
+	var limited, healthy []string
+	for _, status := range srv.store.Statuses() {
+		if status.CooldownRemainingSec > 0 {
+			limited = append(limited, status.ID)
+		} else {
+			healthy = append(healthy, status.ID)
+		}
+	}
+	if len(limited) != 1 || len(healthy) != 1 {
+		t.Fatalf("exactly the rate-limited account must cool down: limited=%v healthy=%v", limited, healthy)
+	}
+
+	// A new conversation lands on the healthy account without another failure.
+	stub.mu.Lock()
+	dials := stub.dials
+	stub.mu.Unlock()
+	if next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"two"}]}`); next.Code != http.StatusOK {
+		t.Fatalf("the healthy account must serve the next request: %d %s", next.Code, next.Body.String())
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if stub.dials != dials+1 {
+		t.Fatalf("expected one dial for the next request, got %d", stub.dials-dials)
+	}
+}
+
+// Quick can send a quota notice through the same reply frames as assistant text.
+func TestUsageNoticeAppliesCooldown(t *testing.T) {
+	const notice = "You've reached your usage limit. Check your profile for details."
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		staged bool
+		ids    []string
+	}{
+		{name: "snapshot rotates", ids: []string{"a1", "a2"}},
+		{name: "split notice rotates before stream output", stream: true, ids: []string{"a1", "a2"}},
+		{name: "only account exhausted", ids: []string{"a1"}},
+		{name: "staging acknowledgement reports quota", staged: true, ids: []string{"a1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newGatewayStub(t)
+			srv := newAccountsServer(t, stub.srv.URL, tc.ids...)
+			var turns atomic.Int32
+			stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+				if turns.Add(1) != 1 {
+					complete(ws, "healthy reply")
+					return
+				}
+				if tc.stream {
+					for _, delta := range []string{notice[:18], notice[18:]} {
+						_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": delta}})
+					}
+					_ = emitGatewayFrame(ws, map[string]any{"type": "text_complete", "payload": map[string]any{"text": notice}})
+				}
+				complete(ws, notice)
+			}
+
+			text := "one"
+			if tc.staged {
+				text = strings.Repeat("a", quick.MaxInnerUserMessageBytes)
+			}
+			body := `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"` + text + `"}]}`
+			if tc.stream {
+				body = strings.Replace(body, `{`, `{"stream":true,`, 1)
+			}
+			first := postAPI(srv, "/v1/chat/completions", body)
+			if len(tc.ids) > 1 {
+				if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), "healthy reply") || strings.Contains(first.Body.String(), "You've reached") {
+					t.Fatalf("expected only the healthy account's reply, got %d %s", first.Code, first.Body.String())
+				}
+			} else if first.Code != http.StatusTooManyRequests || !strings.Contains(first.Body.String(), `"code":"rate_limit_exceeded"`) {
+				t.Fatalf("expected a quota error, got %d %s", first.Code, first.Body.String())
+			}
+			status := srv.store.Statuses()[0]
+			if status.ID != "a1" || status.CooldownKind != auth.CooldownSessionQuota || status.CooldownRemainingSec <= 0 {
+				t.Fatalf("expected the exhausted account to cool down: %+v", status)
+			}
+
+			next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"two"}]}`)
+			if len(tc.ids) == 1 {
+				if next.Code != http.StatusTooManyRequests || turns.Load() != 1 {
+					t.Fatalf("expected no new turn on the exhausted account, got %d after %d turns", next.Code, turns.Load())
+				}
+			} else if next.Code != http.StatusOK || !strings.Contains(next.Body.String(), "healthy reply") || turns.Load() != 3 {
+				t.Fatalf("expected the next request to succeed on the healthy account, got %d %s after %d turns", next.Code, next.Body.String(), turns.Load())
+			}
+		})
+	}
+}
+
+func TestStickyConversationSkipsCoolingAccount(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { complete(ws, "ok") }
+	if first := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"one"}]}`); first.Code != http.StatusOK {
+		t.Fatalf("could not seed a sticky session: %d %s", first.Code, first.Body.String())
+	}
+	srv.store.MarkCooldownWithKind("a1", auth.CooldownMonthlyQuota, time.Hour, "monthly quota exhausted")
+
+	next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[
+		{"role":"user","content":"one"},{"role":"assistant","content":"ok"},{"role":"user","content":"two"}]}`)
+	if next.Code != http.StatusOK {
+		t.Fatalf("expected the conversation to continue on a healthy account: %d %s", next.Code, next.Body.String())
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if stub.dials != 2 {
+		t.Fatalf("expected a new connection rather than reusing the cooled account's session, got %d dials", stub.dials)
+	}
+}
+
+// When the last retry fails before reaching Quick after keep-alives already
+// committed the stream, the error must arrive as a stream event, not a JSON
+// body written into the event stream.
+func TestAnthropicStreamFailsAsEventAfterKeepAlive(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	srv.cfg.SSEKeepAliveSec = 1
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		time.Sleep(1300 * time.Millisecond)
+		// The retry cannot even open a session.
+		stub.mu.Lock()
+		stub.userInfoFailures = 1
+		stub.userInfoStatus = http.StatusServiceUnavailable
+		stub.mu.Unlock()
+		deliveryFailure(ws)
+	}
+
+	response := postAPI(srv, "/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected the committed event stream, got %d %q", response.Code, response.Header().Get("Content-Type"))
+	}
+	for _, block := range strings.Split(strings.TrimSpace(body), "\n\n") {
+		if !strings.HasPrefix(block, ": ") && !strings.HasPrefix(block, "event: ") {
+			t.Fatalf("non-SSE output in the stream: %q\nfull body:\n%s", block, body)
+		}
+	}
+	if !strings.HasPrefix(body, ": keep-alive") || !strings.Contains(body, "event: error\n") || !strings.Contains(body, `"type":"api_error"`) {
+		t.Fatalf("expected keep-alive then an error event:\n%s", body)
+	}
+}

@@ -1,0 +1,279 @@
+package quick
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"quick2api/internal/chat"
+)
+
+// maxToolDescription is Quick's hard limit on putOutpost descriptions. Longer
+// documentation moves into the system prompt so nothing is silently lost.
+const maxToolDescription = 8192
+
+// connectorName is the MCP connector this gateway registers on each virtual
+// device; permission requests for any other connector are denied.
+const connectorName = "mcp__quick2api"
+
+// toolAlias is the stable wire name Quick registers for a caller tool. The
+// original name is restored on every tool_call, so clients keep their own
+// naming even when it is not a valid Quick identifier.
+func toolAlias(name string) string {
+	digest := sha256.Sum256([]byte(name))
+	slug := make([]byte, 0, 24)
+	for _, r := range name {
+		if len(slug) == 24 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			slug = append(slug, byte(r))
+		default:
+			slug = append(slug, '_')
+		}
+	}
+	return fmt.Sprintf("quick2api__%s_%s", hex.EncodeToString(digest[:])[:16], slug)
+}
+
+// outpostName is the display name of a conversation's virtual device. It is
+// derived from the thread so an imported history and the live session agree.
+func outpostName(thread string) string {
+	digest := sha256.Sum256([]byte(thread))
+	return "Quick2API " + hex.EncodeToString(digest[:])[:16]
+}
+
+// modelToolName is the name the model sees: device prefix plus wire alias,
+// capped at Bedrock's 64-character tool-name limit.
+func modelToolName(device, name string) string {
+	prefix := strings.ReplaceAll(device, " ", "_")
+	raw := prefix + "_" + toolAlias(name)
+	if len(raw) <= 64 {
+		return raw
+	}
+	digest := sha256.Sum256([]byte(raw))
+	return "t_" + hex.EncodeToString(digest[:])[:8] + "_" + raw[len(raw)-53:]
+}
+
+type toolRegistry struct {
+	tools     []chat.Tool
+	aliases   map[string]chat.Tool // wire alias -> tool
+	promptDoc []string             // documentation that did not fit the wire description
+}
+
+func newToolRegistry(tools []chat.Tool) (*toolRegistry, error) {
+	registry := &toolRegistry{aliases: make(map[string]chat.Tool, len(tools))}
+	seenAlias := make(map[string]bool, len(tools))
+	seenName := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Name)
+		if name == "" {
+			continue
+		}
+		if len(name) > 128 || !validToolName(name) {
+			return nil, invalidRequest(fmt.Sprintf("invalid tool name %q; use letters, digits, underscore or hyphen", name))
+		}
+		if seenName[name] {
+			return nil, invalidRequest(fmt.Sprintf("duplicate tool name %q", name))
+		}
+		seenName[name] = true
+		alias := toolAlias(name)
+		if seenAlias[alias] {
+			return nil, invalidRequest(fmt.Sprintf("tool alias collision for %q", name))
+		}
+		seenAlias[alias] = true
+		schema := tool.Schema
+		if len(schema) == 0 || string(schema) == "null" || !json.Valid(schema) {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		entry := chat.Tool{Name: name, Description: tool.Description, Schema: schema}
+		registry.tools = append(registry.tools, entry)
+		registry.aliases[alias] = entry
+	}
+	return registry, nil
+}
+
+func validToolName(name string) bool {
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (r *toolRegistry) empty() bool { return len(r.tools) == 0 }
+
+// fingerprint identifies the registered capability; empty for no tools so an
+// unregistered toolless conversation never calls putOutpost.
+func (r *toolRegistry) fingerprint() string {
+	if r.empty() {
+		return ""
+	}
+	encoded, err := json.Marshal(r.capability())
+	if err != nil {
+		// Schemas are validated JSON, so this is unreachable; never skip a
+		// registration on an unknown toolset.
+		return NewUUID()
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+// capability is the putOutpost capability describing the caller's tools.
+func (r *toolRegistry) capability() map[string]any {
+	tools := make([]map[string]any, 0, len(r.tools))
+	for _, tool := range r.tools {
+		description := "Client tool: " + tool.Name
+		if tool.Description != "" {
+			description += "\n" + tool.Description
+		}
+		if len(description) > maxToolDescription {
+			description = truncateBytes(description, maxToolDescription)
+		}
+		tools = append(tools, map[string]any{
+			"name":        toolAlias(tool.Name),
+			"description": description,
+			"inputSchema": json.RawMessage(tool.Schema),
+			"isReadTool":  false,
+		})
+	}
+	return map[string]any{
+		"name":        connectorName,
+		"description": "Tools provided by the connected Quick2API client",
+		"tools":       tools,
+	}
+}
+
+// routingInstructions tell the cloud agent that this conversation's tools are
+// executed by the API client, not by Quick's own workspace tools.
+func (r *toolRegistry) routingInstructions(outpostID, device string) string {
+	if r.empty() {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n# Quick2API tool routing\nThis request's client executes its own tools on device %s (%s). Use these registered tools for client actions and return their results to the user. Use only this device and the exact registered names below; other devices belong to other client conversations. Client file paths are arguments to these tools; they are not Quick cloud filesystem paths. Do not substitute Quick's built-in file search, VFS, or another device for a client tool. Tool name mapping:\n", outpostID, device)
+	for _, tool := range r.tools {
+		fmt.Fprintf(&b, "- %s: %s (wire name %s)\n", tool.Name, modelToolName(device, tool.Name), toolAlias(tool.Name))
+	}
+	return b.String()
+}
+
+func truncateBytes(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	cut := limit
+	for cut > 0 && !isRuneBoundary(value, cut) {
+		cut--
+	}
+	return value[:cut]
+}
+
+func isRuneBoundary(value string, index int) bool {
+	return index >= len(value) || value[index]&0xC0 != 0x80
+}
+
+// decodeToolCall maps a cloud tool_call back to the caller's tool name and
+// arguments. Quick wraps MCP dispatch in a `params` envelope that may itself
+// carry a protocol envelope; only the caller's arguments survive.
+func (r *toolRegistry) decodeToolCall(cloudName string, arguments json.RawMessage) (chat.Block, error) {
+	name := cloudName
+	if tool, ok := r.aliases[cloudName]; ok {
+		name = tool.Name
+	} else {
+		// The model may echo the device-prefixed name instead of the alias.
+		for alias, tool := range r.aliases {
+			if strings.HasSuffix(cloudName, "_"+alias) {
+				name = tool.Name
+				break
+			}
+		}
+	}
+	if name == cloudName && !r.hasName(cloudName) {
+		return chat.Block{}, fmt.Errorf("Quick cloud requested an unregistered tool %q", cloudName)
+	}
+	input, err := unwrapArguments(name, cloudName, arguments)
+	if err != nil {
+		return chat.Block{}, err
+	}
+	return chat.Block{Type: "tool_use", Name: name, Input: input}, nil
+}
+
+func (r *toolRegistry) hasName(name string) bool {
+	for _, tool := range r.tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *toolRegistry) hasAlias(alias string) bool {
+	_, ok := r.aliases[alias]
+	return ok
+}
+
+func unwrapArguments(name, cloudName string, raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return json.RawMessage("{}"), nil
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, fmt.Errorf("Quick cloud tool arguments are not a JSON object")
+	}
+	params, ok := object["params"]
+	if !ok {
+		encoded, err := json.Marshal(object)
+		if err != nil {
+			return nil, err
+		}
+		return encoded, nil
+	}
+	if len(object) != 1 {
+		return nil, fmt.Errorf("Quick params wrapper contains unexpected fields")
+	}
+	inner, ok := params.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("Quick params wrapper is not an object")
+	}
+	_, hasName := inner["name"]
+	_, hasArguments := inner["arguments"]
+	_, hasMeta := inner["_quickwork"]
+	if hasName && hasArguments || hasMeta {
+		for key := range inner {
+			if key != "name" && key != "arguments" && key != "_quickwork" {
+				return nil, fmt.Errorf("Quick MCP dispatch envelope contains unexpected field %q", key)
+			}
+		}
+		if got, _ := inner["name"].(string); got != cloudName && got != name {
+			return nil, fmt.Errorf("Quick MCP dispatch envelope does not match the registered tool")
+		}
+		if meta, ok := inner["_quickwork"].(map[string]any); ok {
+			if version, ok := meta["result_transport_version"]; ok {
+				number, _ := version.(float64)
+				if number != 1 {
+					return nil, fmt.Errorf("unsupported Quick MCP result transport version")
+				}
+			}
+		}
+		actual, ok := inner["arguments"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("Quick MCP tool arguments are not an object")
+		}
+		encoded, err := json.Marshal(actual)
+		if err != nil {
+			return nil, err
+		}
+		return encoded, nil
+	}
+	encoded, err := json.Marshal(inner)
+	if err != nil {
+		return nil, err
+	}
+	return encoded, nil
+}
