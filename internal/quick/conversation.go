@@ -141,6 +141,15 @@ type conversation struct {
 	origin string
 	turns  int
 
+	// Diagnostics, owned by the goroutine running a turn: when the current
+	// turn started, its inbound frames, and the last permission answered on
+	// this socket, possibly in an earlier turn.
+	turnStarted          time.Time
+	trail                []trailEntry
+	permissions          int
+	lastPermission       time.Time
+	lastPermissionAction string
+
 	batches chan []inbound
 	// done closes when readLoop exits; stop closes when close() runs.
 	done      chan struct{}
@@ -461,7 +470,7 @@ func (c *conversation) denyApproval(payload map[string]any) {
 
 // answerPermission approves only the tools registered for this conversation;
 // everything else is denied and ends the turn.
-func (c *conversation) answerPermission(registry *toolRegistry, payload map[string]any) (approved bool) {
+func (c *conversation) answerPermission(registry *toolRegistry, payload map[string]any) (approved bool, err error) {
 	connector := stringField(payload, "connectorId", "connector_id")
 	action := stringField(payload, "actionId", "action_id")
 	ours := connector == connectorName && registry != nil && registry.hasAlias(action)
@@ -480,8 +489,8 @@ func (c *conversation) answerPermission(registry *toolRegistry, payload map[stri
 			response[field] = value
 		}
 	}
-	_ = c.write(response)
-	return ours
+	c.notePermission(action)
+	return ours, c.write(response)
 }
 
 func (c *conversation) write(frame map[string]any) error {

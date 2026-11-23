@@ -190,6 +190,112 @@ func TestRequestLogRecordsConversationWithoutContent(t *testing.T) {
 	}
 }
 
+// A permission request and a failed permission write are recorded with what
+// identifies them, without the tool arguments, and the failed turn retries.
+func TestRequestLogRecordsPermissionDiagnostics(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	logDir := t.TempDir()
+	requestLog, err := convlog.Open(logDir, 14*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requestLog.Close()
+	srv.SetConversationLog(requestLog)
+
+	var users, replies atomic.Int32
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		if users.Add(1) > 1 {
+			_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "done"}})
+			return
+		}
+		stub.mu.Lock()
+		alias := stub.toolAlias
+		stub.mu.Unlock()
+		_ = emitGatewayFrame(ws, map[string]any{"type": "permission_request", "payload": map[string]any{
+			"connectorId": "mcp__quick2api",
+			"actionId":    alias,
+			"params":      map[string]any{"path": "secret.go"},
+			"paramsHash":  "hash-1",
+			"agentId":     "agent-1",
+		}})
+		_ = emitGatewayFrame(ws, map[string]any{"type": "tool_call", "payload": map[string]any{
+			"tool_call_id": "tc1",
+			"tool_name":    alias,
+			"arguments":    map[string]any{"params": map[string]any{"path": "secret.go"}},
+		}})
+	}
+	stub.onToolReply = func(ws *websocket.Conn, payload map[string]any) {
+		if replies.Add(1) == 1 {
+			_ = emitGatewayFrame(ws, map[string]any{"type": "error", "code": "PermissionWriteFailure", "message": "Failed to save permission decision. Please try again."})
+			return
+		}
+		_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "done"}})
+	}
+	const tools = `"tools":[{"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]`
+	if first := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"open it"}],`+tools+`}`); first.Code != http.StatusOK {
+		t.Fatalf("first request failed: %d %s", first.Code, first.Body.String())
+	}
+	second := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[
+		{"role":"user","content":"open it"},
+		{"role":"assistant","content":null,"tool_calls":[{"id":"tc1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"secret.go\"}"}}]},
+		{"role":"tool","tool_call_id":"tc1","content":"package main"}
+	],`+tools+`}`)
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), "done") {
+		t.Fatalf("the failed permission write must be retried: %d %s", second.Code, second.Body.String())
+	}
+	requestLog.Flush()
+
+	var sessions []string
+	_ = filepath.WalkDir(filepath.Join(logDir, "sessions"), func(path string, entry os.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && entry.Name() != "index.jsonl" {
+			sessions = append(sessions, path)
+		}
+		return nil
+	})
+	if len(sessions) != 1 {
+		t.Fatalf("expected one session file, got %v", sessions)
+	}
+	raw, err := os.ReadFile(sessions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret.go") {
+		t.Fatalf("tool arguments reached the metadata log:\n%s", raw)
+	}
+	lines := readLogLines(t, sessions[0])
+	var permission, failure map[string]any
+	for _, line := range linesOfType(lines, "diag") {
+		detail, _ := line["detail"].(map[string]any)
+		switch line["event"] {
+		case "permission":
+			if permission == nil {
+				permission = detail
+			}
+		case "upstream_error":
+			failure = detail
+		}
+	}
+	fields, _ := permission["fields"].(map[string]any)
+	if permission["decision"] != "tool_approval" || permission["tool"] != "read_file" || permission["params_bytes"] == nil || fields["paramsHash"] != "hash-1" || fields["agentId"] != "agent-1" {
+		t.Fatalf("unexpected permission diagnostic: %v", permission)
+	}
+	rawFrame, _ := failure["raw"].(string)
+	if failure["code"] != "PermissionWriteFailure" || !strings.Contains(rawFrame, "Failed to save permission decision") ||
+		failure["since_permission_ms"] == nil || failure["last_permission_action"] != permission["action"] {
+		t.Fatalf("unexpected error diagnostic: %v", failure)
+	}
+	var retried bool
+	for _, end := range linesOfType(lines, "attempt_end") {
+		if end["retry"] == "stale_conn" {
+			retried = true
+		}
+	}
+	if !retried {
+		t.Fatalf("the failed attempt must be retried on a fresh session: %v", linesOfType(lines, "attempt_end"))
+	}
+}
+
 func TestRequestLogRecordsAccountRotation(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")

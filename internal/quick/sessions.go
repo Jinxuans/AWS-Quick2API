@@ -335,6 +335,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		c.close("turn_failed")
 	}
 
+	c.beginTrail()
 	results := last.ResultBlocks()
 	resuming := len(c.pending) > 0
 	importedResults := c.importedResults
@@ -421,12 +422,18 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			resetIdle()
 			called := false
 			for _, event := range batch {
-				if event.kind == "permission_request" {
-					if !c.answerPermission(c.registry, event.payload) {
+				c.noteInbound(event.kind)
+				switch event.kind {
+				case "permission_request":
+					approved, writeErr := c.answerPermission(c.registry, event.payload)
+					send(StreamEvent{Kind: "diagnostic", Diag: c.permissionDiag(event.payload, approved, writeErr)})
+					if !approved {
 						fail(errors.New("Quick cloud requested a permission outside this API session's tools"))
 						return
 					}
 					continue
+				case "error":
+					send(StreamEvent{Kind: "diagnostic", Diag: c.errorDiag(event)})
 				}
 				if event.kind == "message_start" {
 					c.current = stringField(event.payload, "message_id", "messageId")
@@ -564,7 +571,7 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 				case "tool_call":
 					return errors.New("Quick cloud called a client tool while staging a large prompt")
 				case "permission_request":
-					c.answerPermission(c.registry, event.payload)
+					_, _ = c.answerPermission(c.registry, event.payload)
 				}
 			}
 		}

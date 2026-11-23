@@ -25,6 +25,9 @@ type UpstreamError struct {
 	Retryable bool
 	// FailedFrame names the client frame Quick rejected, when it says so.
 	FailedFrame string
+	// Raw is the frame Quick sent, cut to maxRawError bytes, for the
+	// conversation log's diagnostics.
+	Raw string
 }
 
 func (e *UpstreamError) Error() string { return e.Msg }
@@ -147,7 +150,7 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 		}
 	}
 
-	failure = &UpstreamError{Kind: "error", Code: code, Msg: message, FailedFrame: failedFrame}
+	failure = &UpstreamError{Kind: "error", Code: code, Msg: message, FailedFrame: failedFrame, Raw: rawErrorText(rawJSON, payload)}
 	lowerCode := strings.ToLower(code)
 	lowerAll := strings.ToLower(code + " " + message)
 	switch {
@@ -181,6 +184,11 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 			failure.Code = "delivery_failure"
 		}
 		failure.Retryable = true
+	case lowerCode == "permissionwritefailure":
+		// Quick failed to store the approval the gateway sent and ended the
+		// agent run. The thread is dead, but a fresh session replaying the
+		// history succeeds, as Quick's "Please try again" says.
+		failure.Retryable = true
 	case lowerCode == "service_overloaded" || lowerCode == "service_error" || lowerCode == "stream_interrupted" || lowerCode == "buffered_stream_exhausted" || lowerCode == "timeout" ||
 		lowerCode == "internalserverexception" || lowerCode == "serviceunavailableexception" || status == 503:
 		failure.Retryable = true
@@ -188,9 +196,10 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 	if failure.Code == "" {
 		failure.Code = "upstream_error"
 	}
-	// A full account frees up as soon as a connection closes, whatever Quick
-	// says about retrying the frame.
-	if hasRetryable && failure.Code != "connection_limit" {
+	// A full account frees up as soon as a connection closes, and a failed
+	// permission write leaves nothing to resume, whatever Quick says about
+	// retrying the frame.
+	if hasRetryable && failure.Code != "connection_limit" && lowerCode != "permissionwritefailure" {
 		failure.Retryable = retryableValue
 	}
 	return failure, false

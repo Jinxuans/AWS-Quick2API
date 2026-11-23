@@ -178,6 +178,7 @@ func TestClassifyErrorFrame(t *testing.T) {
 		{name: "usage", raw: `{"type":"error"}`, payload: map[string]any{"error_code": "usage_limit", "message": "quota exhausted"}, kind: "usage_blocked", code: "usage_limit"},
 		{name: "overloaded", raw: `{"type":"error","code":"service_overloaded","message":"busy"}`, kind: "error", code: "service_overloaded", retryable: true},
 		{name: "explicit flag wins", raw: `{"type":"error","code":"service_overloaded","retryable":false}`, kind: "error", code: "service_overloaded"},
+		{name: "permission write", raw: `{"type":"error","code":"PermissionWriteFailure","message":"Failed to save permission decision. Please try again.","retryable":false}`, kind: "error", code: "PermissionWriteFailure", retryable: true},
 	}
 	for _, tc := range cases {
 		failure, ignore := classifyErrorFrame([]byte(tc.raw), tc.payload)

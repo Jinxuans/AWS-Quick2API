@@ -62,7 +62,7 @@ type TurnUsage struct {
 
 // StreamEvent represents a single normalized event delivered to a turn consumer.
 type StreamEvent struct {
-	Kind        string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start"
+	Kind        string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start", "diagnostic"
 	Text        string
 	Tool        *ToolUse
 	Usage       *TurnUsage
@@ -78,6 +78,8 @@ type StreamEvent struct {
 	Reply *chat.Message
 	// Pooled reports that the cloud session stays reusable ("complete").
 	Pooled bool
+	// Diag is log-only evidence about the attempt ("diagnostic").
+	Diag *Diagnostic
 }
 
 // Manager manages Quick cloud conversations and account-level REST calls.

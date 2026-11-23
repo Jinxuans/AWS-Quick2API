@@ -95,6 +95,15 @@ type Error struct {
 	Msg  string `json:"msg,omitempty"`
 }
 
+// Diagnostic is evidence about one attempt that its other lines do not
+// carry, such as Quick's permission requests and its raw error frames.
+// Detail holds sizes, ids and Quick's own fields, never conversation text.
+type Diagnostic struct {
+	N      int            `json:"n"`
+	Event  string         `json:"event"`
+	Detail map[string]any `json:"detail,omitempty"`
+}
+
 // Usage is Quick's own usage report, before any protocol conversion.
 type Usage struct {
 	Input      int `json:"input"`

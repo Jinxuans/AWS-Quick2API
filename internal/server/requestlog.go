@@ -250,6 +250,10 @@ func (l *requestLog) observe(event quick.StreamEvent) {
 		}
 	case "sent":
 		l.frames = event.Frames
+	case "diagnostic":
+		if event.Diag != nil {
+			l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: event.Diag.Event, Detail: event.Diag.Detail})
+		}
 	case "complete":
 		l.completed = true
 		l.reply = event.Reply

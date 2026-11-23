@@ -314,6 +314,13 @@ func (t *Turn) AttemptEnd(a AttemptEnd) {
 	}
 }
 
+// Diagnostic records evidence about the current try.
+func (t *Turn) Diagnostic(d Diagnostic) {
+	if t != nil {
+		t.write("diag", d)
+	}
+}
+
 // End writes turn_end and links key, the history the turn produced, to this
 // session so the next request continues it.
 func (t *Turn) End(key string, end TurnEnd) {
