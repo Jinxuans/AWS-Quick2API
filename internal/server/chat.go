@@ -70,7 +70,21 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 		}
 	}
 
-	acct, err := s.store.PickAccountExcluding(ctx, exclude)
+	// Prefer an account with a free connection; fall back to the plain pick so
+	// a full pool still rotates and queues.
+	busy := make(map[string]bool, len(exclude))
+	for id := range exclude {
+		busy[id] = true
+	}
+	for _, status := range s.store.Statuses() {
+		if !busy[status.ID] && s.manager.Saturated(status.ID) {
+			busy[status.ID] = true
+		}
+	}
+	acct, err := s.store.PickAccountExcluding(ctx, busy)
+	if err != nil && len(busy) > len(exclude) {
+		acct, err = s.store.PickAccountExcluding(ctx, exclude)
+	}
 	if err != nil {
 		return auth.Account{}, nil, err
 	}
@@ -167,6 +181,8 @@ func classifyStartError(err error) (int, string) {
 	case errors.As(err, &authErr):
 		// The client's key is fine; Quick rejected the account's token.
 		return http.StatusBadGateway, "upstream_auth_error"
+	case quick.IsConnectionLimit(err):
+		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	case errors.As(err, &upstream) && (upstream.Kind == "rate_limited" || upstream.Kind == "usage_blocked"):
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	case errors.As(err, &upstream) && upstream.Code == "stream_idle_timeout",

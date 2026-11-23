@@ -108,6 +108,22 @@ type Manager struct {
 
 	stickMu sync.Mutex
 	stick   map[string]stickyAccount
+
+	// slotMu guards per-account connection accounting (slots.go).
+	slotMu    sync.Mutex
+	slots     map[string]*accountSlots
+	maxConns  int
+	slotFreed chan struct{} // closed and replaced on every slot release
+
+	// dormantMu guards cloud sessions kept without a socket (dormant.go) and
+	// sessions waiting for a session_delete.
+	dormantMu      sync.Mutex
+	dormant        map[string]*dormantSession
+	dormantTTL     time.Duration
+	pendingDeletes map[string][]pendingDelete
+
+	janitorStop chan struct{}
+	closeOnce   sync.Once
 }
 
 // NewManager creates a Quick transport manager.
@@ -124,21 +140,30 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		TLSHandshakeTimeout: 15 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
-	return &Manager{
-		store:         store,
-		surfaceType:   surfaceType,
-		deleteSession: deleteSession,
-		proxyURL:      strings.TrimSpace(proxyURL),
-		debug:         debug,
-		idleTimeout:   120 * time.Second,
-		baseTr:        baseTr,
-		httpClients:   make(map[string]*http.Client),
-		sessionTTL:    10 * time.Minute,
-		maxSessions:   4,
-		heartbeat:     defaultHeartbeat,
-		sessions:      make(map[string]*sessionEntry),
-		stick:         make(map[string]stickyAccount),
-	}, nil
+	m := &Manager{
+		store:          store,
+		surfaceType:    surfaceType,
+		deleteSession:  deleteSession,
+		proxyURL:       strings.TrimSpace(proxyURL),
+		debug:          debug,
+		idleTimeout:    120 * time.Second,
+		baseTr:         baseTr,
+		httpClients:    make(map[string]*http.Client),
+		sessionTTL:     5 * time.Minute,
+		maxSessions:    4,
+		heartbeat:      defaultHeartbeat,
+		sessions:       make(map[string]*sessionEntry),
+		stick:          make(map[string]stickyAccount),
+		slots:          make(map[string]*accountSlots),
+		maxConns:       defaultMaxConnections,
+		slotFreed:      make(chan struct{}),
+		dormant:        make(map[string]*dormantSession),
+		dormantTTL:     defaultDormantTTL,
+		pendingDeletes: make(map[string][]pendingDelete),
+		janitorStop:    make(chan struct{}),
+	}
+	go m.janitor()
+	return m, nil
 }
 
 // imageClient fetches remote image URLs for attachment upload.
@@ -178,8 +203,10 @@ func (m *Manager) getIdleTimeout() time.Duration {
 	return m.idleTimeout
 }
 
-// Close ends every pooled conversation and removes their temporary devices.
+// Close ends every pooled and dormant conversation and removes their temporary
+// devices.
 func (m *Manager) Close() {
+	m.closeOnce.Do(func() { close(m.janitorStop) })
 	m.closeSessions()
 }
 
@@ -190,7 +217,8 @@ func (m *Manager) ActiveConnections() int {
 }
 
 // InvalidateConn closes every pooled conversation for an account (after a
-// 401, token refresh or proxy change) and stops routing its prefixes there.
+// 401, token refresh or proxy change), forgets its dormant sessions and stops
+// routing its prefixes there.
 func (m *Manager) InvalidateConn(accountID string) {
 	var stale []*conversation
 	m.sessionsMu.Lock()
@@ -201,6 +229,12 @@ func (m *Manager) InvalidateConn(accountID string) {
 		}
 	}
 	m.sessionsMu.Unlock()
+	m.dropDormant(accountID)
+	if len(stale) > 0 {
+		// The sockets are still authenticated; use one to delete the dormant
+		// sessions before they all close.
+		m.drainDeletes(accountID, stale[0])
+	}
 	for _, conv := range stale {
 		conv.close("invalidated")
 	}

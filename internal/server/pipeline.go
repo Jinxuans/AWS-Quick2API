@@ -262,6 +262,10 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	retriedStale := false
 	retriedAuth := false
 	lastRotateErr := ""
+	// A request finding every account's connections in use waits for one to
+	// free up instead of failing, until queueDeadline.
+	queueDeadline := started.Add(s.cfg.QueueWait())
+	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
 		turnCtx, cancel := context.WithTimeout(withRequestID(r.Context(), id), s.cfg.RequestTimeout())
@@ -281,6 +285,14 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 					log.Printf("[chat] session setup failed on account=%s req=%s; retrying once: %v", acct.ID, id, err)
 					continue
 				}
+			}
+			if quick.IsConnectionLimit(err) && s.waitForConnection(r.Context(), queueDeadline, keepAlive) {
+				log.Printf("[chat] a Quick connection freed up; retrying req=%s", id)
+				tried = make(map[string]bool)
+				lastRotateErr = ""
+				retriedStale = false
+				attempt = -1
+				continue
 			}
 			status, errCode := classifyStartError(err)
 			if lastRotateErr != "" {
@@ -350,4 +362,40 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	const message = "Quick cloud did not complete the request after retries."
 	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: message})
 	fail(http.StatusBadGateway, "upstream_error", message)
+}
+
+// waitForConnection blocks until any account frees a Quick connection, the
+// deadline passes or the client leaves, sending keep-alives meanwhile. It also
+// returns every few seconds so a release that raced the failed dial is not
+// missed.
+func (s *Server) waitForConnection(ctx context.Context, deadline time.Time, keepAlive func()) bool {
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return false
+	}
+	freed := s.manager.SlotFreed()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	recheck := time.NewTimer(5 * time.Second)
+	defer recheck.Stop()
+	var tick <-chan time.Time
+	if interval := s.cfg.SSEKeepAliveInterval(); interval > 0 {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
+	for {
+		select {
+		case <-freed:
+			return true
+		case <-recheck.C:
+			return true
+		case <-tick:
+			keepAlive()
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
 }

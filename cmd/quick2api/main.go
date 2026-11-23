@@ -101,6 +101,8 @@ func main() {
 	manager.SetStreamIdleTimeout(cfg.StreamIdleTimeout())
 	manager.SetSessionTTL(cfg.SessionTTL())
 	manager.SetMaxSessionsPerAccount(cfg.MaxSessionsPerAccount)
+	manager.SetMaxConnectionsPerAccount(cfg.MaxConnectionsPerAccount)
+	manager.SetDormantTTL(cfg.DormantTTL())
 	defer manager.Close()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())

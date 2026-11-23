@@ -37,13 +37,24 @@ type mockGateway struct {
 	stops        []map[string]any
 	pings        int
 
+	// Session store: user messages per cloud session, like Quick's
+	// message_count. A session exists once created, attached or written to.
+	sessions    map[string]int
+	outposts    []string // outpostId of every dial
+	attached    []string // session_id of every session_connect that named one
+	deletes     []string // session_id of every session_delete
+	lookups     []string // session ids looked up over REST
+	closeFrames int      // normal-closure frames received
+	rejectDials int      // next dials answered with LimitExceededException
+	sockets     map[string]*websocket.Conn
+
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
 	onToolResult  func(ws *websocket.Conn, payload map[string]any)
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
 	t.Helper()
-	g := &mockGateway{t: t}
+	g := &mockGateway{t: t, sessions: make(map[string]int), sockets: make(map[string]*websocket.Conn)}
 	upgrader := websocket.Upgrader{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/streaming/quickwork-chat-bidirectional-stream", func(w http.ResponseWriter, r *http.Request) {
@@ -52,19 +63,44 @@ func newMockGateway(t *testing.T) *mockGateway {
 			return
 		}
 		defer ws.Close()
+		outpost := r.URL.Query().Get("outpostId")
 		g.mu.Lock()
 		g.dials++
+		g.outposts = append(g.outposts, outpost)
+		g.sockets[outpost] = ws
+		reject := g.rejectDials > 0
+		if reject {
+			g.rejectDials--
+		}
 		g.mu.Unlock()
 		for {
 			frame, err := readInnerFrame(ws)
 			if err != nil {
+				if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+					g.mu.Lock()
+					g.closeFrames++
+					g.mu.Unlock()
+				}
 				return
 			}
 			kind, _ := frame["type"].(string)
 			payload, _ := frame["payload"].(map[string]any)
 			switch kind {
 			case "session_connect":
-				if payload["session_id"] == nil {
+				if sessionID, _ := payload["session_id"].(string); sessionID != "" {
+					g.mu.Lock()
+					g.attached = append(g.attached, sessionID)
+					if _, ok := g.sessions[sessionID]; !ok {
+						// Quick creates an unknown session silently.
+						g.sessions[sessionID] = 0
+					}
+					g.mu.Unlock()
+				} else if reject {
+					_ = emitInnerFrame(ws, map[string]any{
+						"type":    "error",
+						"payload": map[string]any{"code": "LimitExceededException", "message": "Too many active connections. Maximum allowed: 5"},
+					})
+				} else {
 					_ = emitInnerFrame(ws, map[string]any{
 						"type": "connected",
 						"payload": map[string]any{"user": map[string]any{
@@ -72,9 +108,18 @@ func newMockGateway(t *testing.T) *mockGateway {
 						}},
 					})
 				}
+			case "session_delete":
+				g.mu.Lock()
+				sessionID, _ := payload["session_id"].(string)
+				g.deletes = append(g.deletes, sessionID)
+				delete(g.sessions, sessionID)
+				g.mu.Unlock()
 			case "user_message":
 				g.mu.Lock()
 				g.userMessages = append(g.userMessages, payload)
+				if thread, _ := payload["thread_id"].(string); thread != "" {
+					g.sessions[thread]++
+				}
 				hook := g.onUserMessage
 				g.mu.Unlock()
 				if hook != nil {
@@ -116,18 +161,51 @@ func newMockGateway(t *testing.T) *mockGateway {
 			return
 		}
 		g.mu.Lock()
+		response := map[string]any{"status": 200, "body": "{}"}
 		switch envelope.EventType {
 		case "putOutpost":
 			g.puts = append(g.puts, envelope.EventBody["putOutpost"].(map[string]any))
 		case "unregisterOutpost":
 			g.unregisters++
 		case "invokeAgent":
-			g.imports = append(g.imports, envelope.EventBody["invokeAgent"].(map[string]any))
+			invoke := envelope.EventBody["invokeAgent"].(map[string]any)
+			path, _ := invoke["path"].(string)
+			method := ""
+			if params, ok := invoke["queryParams"].(map[string]any); ok {
+				method, _ = params["_method"].(string)
+			}
+			switch {
+			case method == "GET" && strings.HasPrefix(path, "store/sessions/"):
+				sessionID := strings.TrimPrefix(path, "store/sessions/")
+				g.lookups = append(g.lookups, sessionID)
+				if count, ok := g.sessions[sessionID]; ok {
+					body, _ := json.Marshal(map[string]any{"id": sessionID, "message_count": count})
+					response = map[string]any{"status": 200, "body": string(body)}
+				} else {
+					response = map[string]any{"status": 404, "body": `{"detail":"Session not found"}`}
+				}
+			default:
+				g.imports = append(g.imports, invoke)
+				body, _ := invoke["body"].(map[string]any)
+				if path == "store/sessions" {
+					if sessionID, _ := body["session_id"].(string); sessionID != "" {
+						g.sessions[sessionID] = 0
+					}
+				} else if strings.HasSuffix(path, "/events/batch") {
+					sessionID := strings.TrimSuffix(strings.TrimPrefix(path, "store/sessions/"), "/events/batch")
+					events, _ := body["events"].([]any)
+					for _, raw := range events {
+						if event, _ := raw.(map[string]any); event["type"] == "message_user" {
+							g.sessions[sessionID]++
+						}
+					}
+				}
+			}
 		}
 		g.mu.Unlock()
 		writeTestJSON(w, map[string]any{
 			"eventResponse": map[string]any{
-				envelope.EventType + "Response": map[string]any{"status": 200, "body": "{}"},
+				envelope.EventType + "Response": response,
 			},
 		})
 	})

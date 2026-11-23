@@ -130,6 +130,16 @@ type conversation struct {
 	stickKey atomic.Value // string
 	// req is the request this conversation serves or last served.
 	req atomic.Value // string
+	// slot is the account connection this socket holds until readLoop ends.
+	slot *slotToken
+	// userMsgs counts the user messages the cloud session holds: imported
+	// history plus every user_message frame sent, staging parts included. A
+	// reattach checks Quick's message_count against it.
+	userMsgs int
+	// origin is how the session started: "new", "import" or "reattach";
+	// turns counts the turns it completed.
+	origin string
+	turns  int
 
 	batches chan []inbound
 	// done closes when readLoop exits; stop closes when close() runs.
@@ -140,10 +150,31 @@ type conversation struct {
 	closed atomic.Bool
 }
 
+// dialOptions qualify a conversation dial.
+type dialOptions struct {
+	// resume reattaches the socket to this dormant session's thread and
+	// virtual device instead of new ones.
+	resume *dormantSession
+	// noEvict fails on a full account instead of retiring an idle session.
+	noEvict bool
+}
+
+// dial opens a conversation socket. When Quick refuses it for an account that
+// the gateway counted as having a free connection, the account's cap drops to
+// the sockets the gateway holds and the dial runs once more, retiring an idle
+// session for the slot.
+func (m *Manager) dial(ctx context.Context, acct auth.Account, req TurnRequest, opts dialOptions) (*conversation, error) {
+	conv, err := m.dialConversation(ctx, acct, req, opts)
+	if err == nil || opts.noEvict || !IsConnectionLimit(err) {
+		return conv, err
+	}
+	return m.dialConversation(ctx, acct, req, opts)
+}
+
 // dialConversation opens a dedicated WebSocket for one conversation. A
 // per-conversation socket is what lets Quick route structured tool_call and
 // permission_request frames back to this client.
-func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req TurnRequest) (*conversation, error) {
+func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req TurnRequest, opts dialOptions) (*conversation, error) {
 	tenant, err := url.Parse(acct.TenantURL)
 	if err != nil || tenant.Host == "" {
 		return nil, fmt.Errorf("invalid tenant_url for %s", acct.ID)
@@ -155,6 +186,9 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	outpost := NewUUID()
 	thread := NewUUID()
 	working := NewUUID()
+	if resume := opts.resume; resume != nil {
+		outpost, thread, working = resume.outpost, resume.thread, resume.working
+	}
 	surface := req.SurfaceType
 	if surface == "" {
 		surface = m.surfaceType
@@ -194,8 +228,13 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	headers := http.Header{}
 	headers.Set("User-Agent", "Amazon Quick/"+appVersion)
+	slot, err := m.reserveSlot(ctx, acct.ID, !opts.noEvict)
+	if err != nil {
+		return nil, err
+	}
 	ws, resp, err := dialer.DialContext(ctx, endpoint.String(), headers)
 	if err != nil {
+		slot.release()
 		sanitized := netproxy.SanitizeError(err, effectiveProxy)
 		if resp != nil {
 			if resp.Body != nil {
@@ -216,6 +255,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		working:  working,
 		ws:       ws,
 		registry: registry,
+		slot:     slot,
 		batches:  make(chan []inbound, 32),
 		done:     make(chan struct{}),
 		stop:     make(chan struct{}),
@@ -224,7 +264,8 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	m.liveConvs.Add(1)
 	go conv.readLoop()
 	go conv.pingLoop(m.heartbeat)
-
+	// Nothing is attached to the thread yet, and a reattach dial must keep the
+	// dormant session: setup failures close without deleting.
 	if err := conv.write(map[string]any{
 		"type": "session_connect",
 		"payload": map[string]any{
@@ -236,7 +277,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 			"user_notification": 1,
 		},
 	}); err != nil {
-		conv.close("session_connect_send_failed")
+		conv.closeKeep("session_connect_send_failed")
 		return nil, err
 	}
 	if err := conv.write(map[string]any{
@@ -248,15 +289,18 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 			"user_arn": actor,
 		}},
 	}); err != nil {
-		conv.close("federate_status_send_failed")
+		conv.closeKeep("federate_status_send_failed")
 		return nil, err
 	}
 	if err := conv.waitConnected(ctx); err != nil {
-		conv.close("handshake_failed")
+		if IsConnectionLimit(err) {
+			m.lowerCap(acct.ID, slot)
+		}
+		conv.closeKeep("handshake_failed")
 		return nil, err
 	}
 	if err := conv.register(ctx); err != nil {
-		conv.close("register_failed")
+		conv.closeKeep("register_failed")
 		return nil, err
 	}
 	return conv, nil
@@ -326,11 +370,17 @@ func (c *conversation) waitConnected(ctx context.Context) error {
 // kills a pooled conversation.
 func (c *conversation) readLoop() {
 	defer func() {
+		// Without close(), the socket ended under us: Quick dropped it.
+		lost := !isClosed(c.stop)
 		c.closed.Store(true)
 		close(c.batches)
 		close(c.done)
 		if c.mgr != nil {
 			c.mgr.liveConvs.Add(-1)
+		}
+		c.slot.release()
+		if lost && c.mgr != nil {
+			c.mgr.socketLost(c, "socket_lost")
 		}
 	}()
 	var decoder EventStreamDecoder
@@ -464,7 +514,9 @@ func (c *conversation) pingLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			if err := c.ping(); err != nil {
-				c.close("ping_failed")
+				if c.mgr == nil || !c.mgr.socketLost(c, "ping_failed") {
+					c.close("ping_failed")
+				}
 				return
 			}
 		}
@@ -495,26 +547,54 @@ func (c *conversation) stopGeneration() {
 	_ = c.write(map[string]any{"type": "stop_generation", "payload": payload})
 }
 
-// close ends the conversation once: deletes the incognito session, closes the
-// socket and removes the temporary device in the background so callers holding
-// pool locks never wait on network I/O.
-func (c *conversation) close(reason string) {
+// close ends the conversation once and deletes its cloud session. See
+// shutdown.
+func (c *conversation) close(reason string) { c.shutdown(reason, true) }
+
+// closeKeep ends the conversation once but leaves its cloud session in place
+// for a later reattach.
+func (c *conversation) closeKeep(reason string) { c.shutdown(reason, false) }
+
+// closeGrace is how long a closing socket waits for Quick to answer the close
+// frame before the TCP connection drops.
+const closeGrace = time.Second
+
+// shutdown deletes the cloud session (when asked and configured), sends a
+// WebSocket close frame and removes the temporary device. Quick frees the
+// account's connection slot promptly only after a close handshake. The TCP
+// close and device removal run in the background so callers holding pool
+// locks never wait on them. A delete that cannot go out on this socket is
+// queued for another one.
+func (c *conversation) shutdown(reason string, deleteSession bool) {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.stop)
-		if c.mgr != nil && c.mgr.deleteSession && reason != "shutdown" {
-			if payload, err := EncodeAIDPFrame(map[string]any{
-				"type":    "session_delete",
-				"payload": map[string]any{"session_id": c.thread},
-			}); err == nil {
-				c.writeMu.Lock()
-				_ = c.ws.SetWriteDeadline(time.Now().Add(time.Second))
-				_ = c.ws.WriteMessage(websocket.BinaryMessage, payload)
-				c.writeMu.Unlock()
+		c.slot.markClosing()
+		if deleteSession && c.mgr != nil && c.mgr.deleteSession && reason != "shutdown" {
+			if isClosed(c.done) || c.writeDelete(c.thread) != nil {
+				c.mgr.queueDelete(c.acct.ID, c.thread)
 			}
 		}
-		_ = c.ws.Close()
-		if c.mgr != nil && c.registered.Load() {
+		c.writeMu.Lock()
+		_ = c.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		c.writeMu.Unlock()
+		drop := func() {
+			select {
+			case <-c.done:
+			case <-time.After(closeGrace):
+			}
+			_ = c.ws.Close()
+		}
+		if c.mgr == nil {
+			go drop()
+			return
+		}
+		c.mgr.cleanup.Add(1)
+		go func() {
+			defer c.mgr.cleanup.Done()
+			drop()
+		}()
+		if c.registered.Load() {
 			c.mgr.cleanup.Add(1)
 			go func() {
 				defer c.mgr.cleanup.Done()
@@ -523,13 +603,35 @@ func (c *conversation) close(reason string) {
 				c.unregister(ctx)
 			}()
 		}
-		if c.mgr != nil {
-			c.mgr.markStick(c.currentStickKey(), c, reason)
-			if c.mgr.debug {
-				log.Printf("[quick-ws] closed conversation %s reason=%s", c.logTag(), reason)
-			}
+		c.mgr.markStick(c.currentStickKey(), c, reason)
+		if c.mgr.debug {
+			log.Printf("[quick-ws] closed conversation %s reason=%s", c.logTag(), reason)
 		}
 	})
+}
+
+// writeDelete sends a session_delete for thread over this socket.
+func (c *conversation) writeDelete(thread string) error {
+	payload, err := EncodeAIDPFrame(map[string]any{
+		"type":    "session_delete",
+		"payload": map[string]any{"session_id": thread},
+	})
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(time.Second))
+	return c.ws.WriteMessage(websocket.BinaryMessage, payload)
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *conversation) currentStickKey() string {
@@ -692,6 +794,11 @@ func (c *conversation) importHistory(ctx context.Context, messages []chat.Messag
 			return err
 		}
 	}
+	for _, event := range events {
+		if event["type"] == "message_user" {
+			c.userMsgs++
+		}
+	}
 	return nil
 }
 
@@ -749,7 +856,11 @@ func (c *conversation) userMessage(text, customPrompt, agentMode, effort string,
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
 	}
-	return c.write(map[string]any{"type": "user_message", "payload": payload})
+	if err := c.write(map[string]any{"type": "user_message", "payload": payload}); err != nil {
+		return err
+	}
+	c.userMsgs++
+	return nil
 }
 
 func (c *conversation) toolResults(results []chat.Block, trailingText string) error {

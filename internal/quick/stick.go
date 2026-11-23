@@ -80,14 +80,18 @@ func (m *Manager) markStick(prefixKey string, conv *conversation, state string) 
 	m.stick[prefixKey] = entry
 }
 
-// stickTTL outlives the session TTL so a request arriving after its session
-// expired still finds the entry and can report "expired".
+// stickTTL outlives the session TTL and the dormant TTL, so a request arriving
+// after its session expired still finds the entry: it routes back to the
+// account holding the dormant session, or can report "expired".
 func (m *Manager) stickTTL() time.Duration {
 	m.mu.Lock()
 	ttl := m.sessionTTL
 	m.mu.Unlock()
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
+	}
+	if dormant := m.dormancyTTL(); dormant > 0 && ttl+dormant > 2*ttl {
+		return ttl + dormant
 	}
 	return 2 * ttl
 }

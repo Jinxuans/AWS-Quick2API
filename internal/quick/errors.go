@@ -17,7 +17,8 @@ type UpstreamError struct {
 	// Code is normalized: "stream_closed", "connect_failed", "connect_timeout",
 	// "delivery_failure", "service_overloaded", "service_error",
 	// "stream_idle_timeout", "frame_too_large", "auth_error",
-	// "context_overflow", or Quick's own code when none of these applies.
+	// "context_overflow", "connection_limit", or Quick's own code when none of
+	// these applies.
 	Code string
 	Msg  string
 	// Retryable marks a transient failure that another attempt may not hit.
@@ -42,6 +43,19 @@ func networkFailure(err error) *UpstreamError {
 // timedOut is a reply that stopped arriving.
 func timedOut(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "stream_idle_timeout", Msg: message}
+}
+
+// connectionLimit is an account whose Quick connections are all in use, by
+// this gateway or by another client of the same account.
+func connectionLimit(message string) *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "connection_limit", Msg: message, Retryable: true}
+}
+
+// IsConnectionLimit reports a session setup that failed because the account
+// had no free Quick connection.
+func IsConnectionLimit(err error) bool {
+	var upstream *UpstreamError
+	return errors.As(err, &upstream) && upstream.Code == "connection_limit"
 }
 
 // httpFailure classifies a non-2xx response from Quick's gateway.
@@ -137,6 +151,9 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 	lowerCode := strings.ToLower(code)
 	lowerAll := strings.ToLower(code + " " + message)
 	switch {
+	case lowerCode == "limitexceededexception" || strings.Contains(lowerAll, "too many active connections"):
+		failure.Code = "connection_limit"
+		failure.Retryable = true
 	case lowerCode == "usage_limit" || lowerCode == "usage_blocked" || (strings.Contains(lowerAll, "usage") && strings.Contains(lowerAll, "limit")):
 		failure.Kind = "usage_blocked"
 		if failure.Code == "" {
@@ -171,7 +188,9 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 	if failure.Code == "" {
 		failure.Code = "upstream_error"
 	}
-	if hasRetryable {
+	// A full account frees up as soon as a connection closes, whatever Quick
+	// says about retrying the frame.
+	if hasRetryable && failure.Code != "connection_limit" {
 		failure.Retryable = retryableValue
 	}
 	return failure, false

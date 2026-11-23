@@ -100,11 +100,11 @@ func TestReconcileReloadSelectiveInvalidation(t *testing.T) {
 	conversations := make(map[string]*conversation)
 	for _, id := range []string{"keep", "removed", "disabled", "proxy-changed"} {
 		acct := auth.Account{ID: id, TenantURL: gateway.srv.URL, AccessToken: "at", AccessTokenExpiry: 2000000000}
-		conv, err := mgr.dialConversation(context.Background(), acct, TurnRequest{})
+		conv, err := mgr.dialConversation(context.Background(), acct, TurnRequest{}, dialOptions{})
 		if err != nil {
 			t.Fatalf("dial %s: %v", id, err)
 		}
-		conv.publishSession("key-"+id, true)
+		conv.publishSession("key-"+id, true, false)
 		conversations[id] = conv
 	}
 

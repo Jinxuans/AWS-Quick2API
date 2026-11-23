@@ -34,9 +34,18 @@ type Config struct {
 	MaxConcurrentTurn     int      `yaml:"max_concurrent_turns"`
 	SessionTTLSec         int      `yaml:"session_ttl_sec"`
 	MaxSessionsPerAccount int      `yaml:"max_sessions_per_account"`
-	RequestLog            *bool    `yaml:"request_log"`
-	RequestLogDir         string   `yaml:"request_log_dir"`
-	LogRetentionDays      int      `yaml:"log_retention_days"`
+	// MaxConnectionsPerAccount caps Quick WebSockets per account (Quick
+	// allows 5, shared with the account's other clients).
+	MaxConnectionsPerAccount int `yaml:"max_connections_per_account"`
+	// DormantTTLSec keeps a retired idle session reattachable; < 0 disables
+	// dormancy.
+	DormantTTLSec int `yaml:"dormant_ttl_sec"`
+	// QueueWaitSec is how long a request waits for a free connection when
+	// every account is full; < 0 fails at once.
+	QueueWaitSec     int    `yaml:"queue_wait_sec"`
+	RequestLog       *bool  `yaml:"request_log"`
+	RequestLogDir    string `yaml:"request_log_dir"`
+	LogRetentionDays int    `yaml:"log_retention_days"`
 	// RequestLogContent records conversation text next to the metadata log:
 	// "off", "errors" (only failed requests) or "all".
 	RequestLogContent     string `yaml:"request_log_content"`
@@ -49,23 +58,26 @@ func boolPtr(b bool) *bool { return &b }
 // Default returns safe loopback-only defaults.
 func Default() Config {
 	return Config{
-		ListenAddrs:           []string{"127.0.0.1:18082"},
-		AccountsFile:          "accounts.json",
-		DefaultSurface:        "QUICK_WORK_DESKTOP_WINDOWS",
-		DeleteSession:         boolPtr(true),
-		RequestTimeoutSec:     600,
-		StreamIdleTimeoutSec:  120,
-		SSEKeepAliveSec:       15,
-		MaxBodyMB:             64,
-		RefreshLeadSec:        600,
-		MaxConcurrentTurn:     8,
-		SessionTTLSec:         600,
-		MaxSessionsPerAccount: 4,
-		RequestLog:            boolPtr(true),
-		RequestLogDir:         "logs",
-		LogRetentionDays:      14,
-		RequestLogContent:     ContentOff,
-		RequestLogContentDays: 3,
+		ListenAddrs:              []string{"127.0.0.1:18082"},
+		AccountsFile:             "accounts.json",
+		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
+		DeleteSession:            boolPtr(true),
+		RequestTimeoutSec:        600,
+		StreamIdleTimeoutSec:     120,
+		SSEKeepAliveSec:          15,
+		MaxBodyMB:                64,
+		RefreshLeadSec:           600,
+		MaxConcurrentTurn:        8,
+		SessionTTLSec:            300,
+		MaxSessionsPerAccount:    4,
+		MaxConnectionsPerAccount: 5,
+		DormantTTLSec:            1800,
+		QueueWaitSec:             60,
+		RequestLog:               boolPtr(true),
+		RequestLogDir:            "logs",
+		LogRetentionDays:         14,
+		RequestLogContent:        ContentOff,
+		RequestLogContentDays:    3,
 	}
 }
 
@@ -139,10 +151,19 @@ func Load(path string) (Config, error) {
 		cfg.MaxConcurrentTurn = 8
 	}
 	if cfg.SessionTTLSec <= 0 {
-		cfg.SessionTTLSec = 600
+		cfg.SessionTTLSec = 300
 	}
 	if cfg.MaxSessionsPerAccount <= 0 {
 		cfg.MaxSessionsPerAccount = 4
+	}
+	if cfg.MaxConnectionsPerAccount <= 0 {
+		cfg.MaxConnectionsPerAccount = 5
+	}
+	if cfg.DormantTTLSec == 0 {
+		cfg.DormantTTLSec = 1800
+	}
+	if cfg.QueueWaitSec == 0 {
+		cfg.QueueWaitSec = 60
 	}
 	if cfg.RequestLog == nil {
 		cfg.RequestLog = boolPtr(true)
@@ -199,9 +220,27 @@ func (c Config) ContentRetention() time.Duration {
 	return time.Duration(c.RequestLogContentDays) * 24 * time.Hour
 }
 
-// SessionTTL is how long an idle cloud conversation stays reusable.
+// SessionTTL is how long an idle cloud conversation keeps its socket.
 func (c Config) SessionTTL() time.Duration {
 	return time.Duration(c.SessionTTLSec) * time.Second
+}
+
+// DormantTTL is how long a retired idle session stays reattachable; 0
+// disables dormancy.
+func (c Config) DormantTTL() time.Duration {
+	if c.DormantTTLSec < 0 {
+		return 0
+	}
+	return time.Duration(c.DormantTTLSec) * time.Second
+}
+
+// QueueWait is how long a request waits for a free Quick connection when
+// every account is full; 0 fails at once.
+func (c Config) QueueWait() time.Duration {
+	if c.QueueWaitSec < 0 {
+		return 0
+	}
+	return time.Duration(c.QueueWaitSec) * time.Second
 }
 
 func (c Config) RequestTimeout() time.Duration {

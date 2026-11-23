@@ -236,6 +236,47 @@ func TestStickyConversationSkipsCoolingAccount(t *testing.T) {
 	}
 }
 
+// With every connection of the only account busy, a new request waits for one
+// to free up instead of failing with 429.
+func TestRequestQueuesForFreeConnection(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	srv.manager.SetMaxConnectionsPerAccount(1)
+	busy, release := make(chan struct{}), make(chan struct{})
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		if text, _ := payload["text"].(string); strings.Contains(text, "slow") {
+			close(busy)
+			<-release
+		}
+		complete(ws, "ok")
+	}
+
+	results := make(chan *httptest.ResponseRecorder, 2)
+	go func() {
+		results <- postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"slow"}]}`)
+	}()
+	<-busy
+	go func() {
+		results <- postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"quick"}]}`)
+	}()
+	select {
+	case early := <-results:
+		t.Fatalf("the second request must wait for the busy connection, got %d %s", early.Code, early.Body.String())
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	for range 2 {
+		select {
+		case response := <-results:
+			if response.Code != http.StatusOK {
+				t.Fatalf("both requests must succeed: %d %s", response.Code, response.Body.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("a request never finished")
+		}
+	}
+}
+
 // When the last retry fails before reaching Quick after keep-alives already
 // committed the stream, the error must arrive as a stream event, not a JSON
 // body written into the event stream.

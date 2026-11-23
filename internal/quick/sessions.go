@@ -20,7 +20,10 @@ type sessionEntry struct {
 	conv      *conversation
 	accountID string
 	evictable bool
-	lastUsed  time.Time
+	// oneShot marks a fresh session that served a single turn without tool
+	// calls; it is retired first and never kept dormant.
+	oneShot  bool
+	lastUsed time.Time
 }
 
 // SetSessionTTL configures how long an idle cloud conversation is kept for
@@ -51,15 +54,18 @@ func accountIdentity(acct auth.Account) string {
 
 // Route describes how a turn reached its cloud session.
 type Route struct {
-	// Path is "reuse" (a pooled session), "import" (a fresh session seeded
-	// with the caller's history) or "new" (a fresh session, no history).
+	// Path is "reuse" (a pooled session), "reattach" (a dormant session on a
+	// new socket), "import" (a fresh session seeded with the caller's
+	// history) or "new" (a fresh session, no history).
 	Path string
-	// Reason says why no pooled session was reused: "hit" on reuse, otherwise
-	// "new", "unknown_parent", "account_changed", "in_use", "forked",
-	// "expired", "evicted", "invalidated", "missed" or "closed".
+	// Reason says why no pooled session was reused: "hit" on reuse, "dormant"
+	// on reattach, otherwise "new", "unknown_parent", "account_changed",
+	// "in_use", "forked", "expired", "evicted", "invalidated", "missed",
+	// "closed" or "reattach_failed".
 	Reason string
-	// Detail qualifies Reason: the close reason for "closed", the previous
-	// account for "account_changed".
+	// Detail qualifies Reason: the close reason for "closed" and "dormant",
+	// the previous account for "account_changed", why the dormant session was
+	// unusable for "reattach_failed".
 	Detail string
 	// Imported is the number of history messages imported.
 	Imported int
@@ -126,16 +132,36 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		return conv, route, nil
 	}
 
+	fallback, fallbackDetail := "", ""
+	if rec := m.takeDormant(key, acct.ID); rec != nil {
+		conv, route, err := m.reattach(ctx, acct, req, rec, stickKey)
+		if err == nil {
+			conv.req.Store(req.RequestID)
+			return conv, route, nil
+		}
+		var stale *staleDormantError
+		if !errors.As(err, &stale) {
+			// The account could not be reached; the session is still good.
+			m.restoreDormant(rec)
+			return nil, route, err
+		}
+		fallback, fallbackDetail = "reattach_failed", stale.Error()
+	}
+
 	imported := importableHistory(messages, last)
 	route := Route{Path: "import", Imported: len(imported)}
 	if len(imported) == 0 {
 		route.Path = "new"
 	}
 	route.Reason, route.Detail = m.missReason(stickKey, acct.ID)
-	conv, err := m.dialConversation(ctx, acct, req)
+	if fallback != "" {
+		route.Reason, route.Detail = fallback, fallbackDetail
+	}
+	conv, err := m.dial(ctx, acct, req, dialOptions{})
 	if err != nil {
 		return nil, route, err
 	}
+	conv.origin = route.Path
 	route.Thread = conv.thread
 	conv.stickKey.Store(stickKey)
 	m.claimStick(stickKey, conv, stickInUse)
@@ -184,8 +210,9 @@ func (m *Manager) takeSession(key, accountID string) *sessionEntry {
 }
 
 // publishSession puts a completed conversation back into the pool under the
-// key of the history it now represents.
-func (c *conversation) publishSession(key string, evictable bool) {
+// key of the history it now represents. A full pool retires its least
+// valuable session, and the account keeps slotHeadroom free connections.
+func (c *conversation) publishSession(key string, evictable, oneShot bool) {
 	m := c.mgr
 	var superseded *conversation
 	m.sessionsMu.Lock()
@@ -197,48 +224,30 @@ func (c *conversation) publishSession(key string, evictable bool) {
 		conv:      c,
 		accountID: c.acct.ID,
 		evictable: evictable,
+		oneShot:   oneShot,
 		lastUsed:  time.Now(),
 	}
 	m.mu.Lock()
 	limit := m.maxSessions
 	m.mu.Unlock()
-	var evicted *conversation
-	if limit > 0 {
-		for {
-			count := 0
-			oldestKey := ""
-			var oldest *sessionEntry
-			for candidateKey, entry := range m.sessions {
-				if entry.accountID != c.acct.ID {
-					continue
-				}
-				count++
-				if !entry.evictable {
-					continue
-				}
-				if oldest == nil || entry.lastUsed.Before(oldest.lastUsed) {
-					oldest = entry
-					oldestKey = candidateKey
-				}
-			}
-			if count <= limit || oldest == nil || oldestKey == key {
-				break
-			}
-			delete(m.sessions, oldestKey)
-			evicted = oldest.conv
-			break
+	count := 0
+	for _, entry := range m.sessions {
+		if entry.accountID == c.acct.ID {
+			count++
 		}
 	}
 	m.sessionsMu.Unlock()
 	if superseded != nil {
 		superseded.close("superseded")
 	}
-	if evicted != nil {
-		go evicted.close("capacity")
+	if limit > 0 && count > limit {
+		m.retireIdle(c.acct.ID, "capacity")
 	}
+	m.ensureHeadroom(c.acct.ID)
 }
 
-// cleanupSessions closes conversations that outlived the idle TTL.
+// cleanupSessions retires conversations that outlived the idle TTL: their
+// sockets close and resumable ones go dormant.
 func (m *Manager) cleanupSessions() {
 	m.mu.Lock()
 	ttl := m.sessionTTL
@@ -247,26 +256,51 @@ func (m *Manager) cleanupSessions() {
 		return
 	}
 	cutoff := time.Now().Add(-ttl)
-	var expired []*conversation
+	type retired struct {
+		key   string
+		entry *sessionEntry
+	}
+	var expired []retired
 	m.sessionsMu.Lock()
 	for key, entry := range m.sessions {
 		if entry.lastUsed.Before(cutoff) {
-			expired = append(expired, entry.conv)
+			expired = append(expired, retired{key, entry})
 			delete(m.sessions, key)
 		}
 	}
 	m.sessionsMu.Unlock()
-	for _, conv := range expired {
+	for _, item := range expired {
 		// Record the fate now: the turn that triggered this cleanup explains
-		// its own miss before the asynchronous close finishes.
-		m.markStick(conv.currentStickKey(), conv, "idle_expired")
-		go conv.close("idle_expired")
+		// its own miss, or reattaches, before the asynchronous close finishes.
+		m.markStick(item.entry.conv.currentStickKey(), item.entry.conv, "idle_expired")
+		m.retire(item.entry, item.key, "idle_expired")
 	}
 }
 
 // closeSessions closes every pooled conversation and waits, bounded, for their
 // temporary devices to be removed so a restart leaves nothing registered.
+// Dormant sessions cannot be reattached after a restart, so they are deleted
+// first, over the pooled sockets or, briefly, a fresh one per account.
 func (m *Manager) closeSessions() {
+	m.dormantMu.Lock()
+	dormant := m.dormant
+	m.dormant = make(map[string]*dormantSession)
+	m.dormantMu.Unlock()
+	for _, rec := range dormant {
+		m.queueDelete(rec.accountID, rec.thread)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	m.flushDeletes(ctx, 0)
+	cancel()
+	m.dormantMu.Lock()
+	left := 0
+	for _, list := range m.pendingDeletes {
+		left += len(list)
+	}
+	m.dormantMu.Unlock()
+	if left > 0 {
+		log.Printf("[quick-ws] shutdown: %d cloud sessions could not be deleted without a live socket", left)
+	}
 	m.sessionsMu.Lock()
 	sessions := m.sessions
 	m.sessions = make(map[string]*sessionEntry)
@@ -455,11 +489,22 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	} else {
 		c.textPrefix = translator.textSeen()
 	}
-	c.publishSession(key, len(c.pending) == 0)
+	c.turns++
+	oneShot := c.turns == 1 && c.origin == "new" && !hasToolUse(assistant)
+	c.publishSession(key, len(c.pending) == 0, oneShot)
 	if len(c.pending) == 0 {
 		c.current = ""
 	}
 	send(StreamEvent{Kind: "complete", Reply: &assistant, Pooled: true})
+}
+
+func hasToolUse(message chat.Message) bool {
+	for _, block := range message.Blocks {
+		if block.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
 }
 
 // sendTurn sends the new user turn, staging it across several frames only when
