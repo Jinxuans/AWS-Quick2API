@@ -254,7 +254,7 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			if err := json.Unmarshal(rawBlock, &block); err != nil || block.ToolUseID == "" {
 				continue
 			}
-			content := anthropicResultContent(block.Content)
+			content := anthropicResultContent(block.Content, imageIndex)
 			out = append(out, chat.Block{
 				Type: "tool_result", ToolUseID: block.ToolUseID,
 				IsError: block.IsError, Content: content,
@@ -309,7 +309,10 @@ func anthropicImage(raw json.RawMessage, index *int) (chat.Image, bool) {
 	}
 }
 
-func anthropicResultContent(raw json.RawMessage) []chat.Block {
+// anthropicResultContent converts a tool_result's content. Images keep their
+// source so the transport can upload them; other non-text blocks become a
+// placeholder.
+func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -317,18 +320,29 @@ func anthropicResultContent(raw json.RawMessage) []chat.Block {
 	if err := json.Unmarshal(raw, &text); err == nil {
 		return []chat.Block{{Type: "text", Text: text}}
 	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
+	var blocks []json.RawMessage
 	if err := json.Unmarshal(raw, &blocks); err != nil {
 		return nil
 	}
 	out := make([]chat.Block, 0, len(blocks))
-	for _, block := range blocks {
-		if block.Type == "text" {
+	for _, rawBlock := range blocks {
+		var block struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(rawBlock, &block); err != nil {
+			continue
+		}
+		switch block.Type {
+		case "text":
 			out = append(out, chat.Block{Type: "text", Text: block.Text})
-		} else {
+		case "image":
+			if image, ok := anthropicImage(rawBlock, imageIndex); ok {
+				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
+				continue
+			}
+			out = append(out, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+		default:
 			out = append(out, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
 		}
 	}

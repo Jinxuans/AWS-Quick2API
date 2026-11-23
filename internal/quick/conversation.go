@@ -2,6 +2,8 @@ package quick
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -872,7 +874,7 @@ func (c *conversation) userMessage(text, customPrompt, agentMode, effort string,
 	return nil
 }
 
-func (c *conversation) toolResults(results []chat.Block, trailingText string) error {
+func (c *conversation) toolResults(ctx context.Context, results []chat.Block, trailingText string) error {
 	ids := make([]string, 0, len(results))
 	for _, result := range results {
 		ids = append(ids, result.ToolUseID)
@@ -880,10 +882,32 @@ func (c *conversation) toolResults(results []chat.Block, trailingText string) er
 	if err := sameIDSet(c.pending, ids); err != nil {
 		return invalidRequest(err.Error())
 	}
+	// Upload every image before the first frame so an auth failure leaves no
+	// half-delivered results behind.
+	notes := make(map[*chat.Image]string)
+	for _, result := range results {
+		for _, block := range result.Content {
+			if block.Type != "image" || block.Image == nil {
+				continue
+			}
+			note, err := c.toolImageNote(ctx, *block.Image)
+			if err != nil {
+				return err
+			}
+			notes[block.Image] = note
+		}
+	}
 	for index, result := range results {
 		content := make([]any, 0, len(result.Content)+1)
 		for _, block := range result.Content {
-			content = append(content, map[string]any{"type": "text", "text": block.Text})
+			text := block.Text
+			if block.Type == "image" {
+				text = notes[block.Image]
+				if text == "" {
+					text = "[image omitted]"
+				}
+			}
+			content = append(content, map[string]any{"type": "text", "text": text})
 		}
 		if index+1 == len(results) && strings.TrimSpace(trailingText) != "" {
 			content = append(content, map[string]any{"type": "text", "text": "[Quick2API client user update]\n" + trailingText + "\n[/Quick2API client user update]"})
@@ -902,6 +926,44 @@ func (c *conversation) toolResults(results []chat.Block, trailingText string) er
 	}
 	c.pending = nil
 	return nil
+}
+
+// toolImageNote uploads one tool-result image to the session and returns the
+// text that replaces it in the result. A tool_result frame is capped at 64 KB,
+// so images travel as session files rather than inline data. Only an auth
+// failure is returned; other failures are reported to the model in the note.
+func (c *conversation) toolImageNote(ctx context.Context, image chat.Image) (string, error) {
+	data, mimeType, err := c.imageBytes(ctx, image)
+	if err == nil {
+		sum := sha256.Sum256(data)
+		name := "tool-image-" + hex.EncodeToString(sum[:6]) + imageExtension(mimeType)
+		var attachment Attachment
+		attachment, err = c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, name, mimeType, data)
+		if err == nil {
+			return fmt.Sprintf("[The tool returned an image (%s, %d bytes), saved at %s. View that file to see it.]", mimeType, len(data), attachment.Path), nil
+		}
+		var authErr *AuthError
+		if errors.As(err, &authErr) {
+			return "", err
+		}
+	}
+	log.Printf("[quick-ws] tool image warning %s: %v", c.logTag(), err)
+	return "[The tool returned an image that could not be delivered: " + err.Error() + "]", nil
+}
+
+func imageExtension(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/bmp":
+		return ".bmp"
+	default:
+		return ".png"
+	}
 }
 
 func sameIDSet(expected, actual []string) error {

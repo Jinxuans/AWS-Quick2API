@@ -36,6 +36,7 @@ type mockGateway struct {
 	permissions  []string
 	stops        []map[string]any
 	pings        int
+	uploads      []string // name of every upload-attachment
 
 	// Session store: user messages per cloud session, like Quick's
 	// message_count. A session exists once created, attached or written to.
@@ -148,6 +149,16 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		}
 	})
+	mux.HandleFunc("/integration/quick-work/upload-attachment", func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.uploads = append(g.uploads, r.URL.Query().Get("name"))
+		id := fmt.Sprintf("att-%d", len(g.uploads))
+		g.mu.Unlock()
+		writeTestJSON(w, map[string]any{"attachmentId": id})
+	})
+	mux.HandleFunc("/integration/quick-work/attachment-dlp-status", func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, map[string]any{"dlpJobStatus": "COMPLETED", "policyAction": "ALLOW"})
+	})
 	mux.HandleFunc("/integration/quick-work/user-info", func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"userArn": "arn:aws:sso:::instance/test", "email": "tester@example.com"})
 	})
@@ -184,6 +195,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 				} else {
 					response = map[string]any{"status": 404, "body": `{"detail":"Session not found"}`}
 				}
+			case strings.HasPrefix(path, "files/upload/"):
+				thread := strings.TrimPrefix(path, "files/upload/")
+				body, _ := json.Marshal(map[string]any{"path": "/data/s3files/sessions/" + thread + "/workspace/attached_files/" + fmt.Sprint(len(g.uploads)) + ".png"})
+				response = map[string]any{"type": "api_response", "status": 200, "body": string(body)}
 			default:
 				g.imports = append(g.imports, invoke)
 				body, _ := invoke["body"].(map[string]any)
@@ -839,4 +854,99 @@ func TestConversationRouteExplainsMisses(t *testing.T) {
 	turn(history...)
 	time.Sleep(300 * time.Millisecond)
 	expect(turn(append(history, ok, userText("six"))...), "import", "expired")
+}
+
+func toolImageHistory(image []byte) []chat.Message {
+	return []chat.Message{
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "look at shot.png"}}},
+		{Role: "assistant", Blocks: []chat.Block{
+			{Type: "tool_use", ID: "tc1", Name: "read_file", Input: json.RawMessage(`{"path":"shot.png"}`)},
+		}},
+		{Role: "user", Blocks: []chat.Block{{
+			Type: "tool_result", ToolUseID: "tc1",
+			Content: []chat.Block{
+				{Type: "text", Text: "Read image file"},
+				{Type: "image", Digest: "sha256:x", Image: &chat.Image{Name: "image-1.png", MimeType: "image/png", Data: image}},
+			},
+		}}},
+	}
+}
+
+func TestConversationToolResultImageUploadedAsSessionFile(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{
+			"type": "tool_call",
+			"payload": map[string]any{
+				"tool_call_id": "tc1",
+				"tool_name":    toolAlias("read_file"),
+				"arguments":    map[string]any{"params": map[string]any{"path": "shot.png"}},
+			},
+		})
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Red."}})
+	}
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	history := toolImageHistory([]byte(strings.Repeat("p", 100<<10)))
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history[:1], tools))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collectEvents(t, events)
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, tools))
+	if err != nil || route.Path != "reuse" {
+		t.Fatalf("second turn: route=%+v err=%v", route, err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected error: %+v", event)
+		}
+	}
+
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.uploads) != 1 || len(gateway.toolResults) != 1 {
+		t.Fatalf("uploads=%v toolResults=%d", gateway.uploads, len(gateway.toolResults))
+	}
+	encoded, _ := json.Marshal(gateway.toolResults[0])
+	// A 100 KB image inline would exceed the 64 KB frame cap.
+	if len(encoded) > 4<<10 {
+		t.Fatalf("tool_result frame carries the image inline: %d bytes", len(encoded))
+	}
+	content := gateway.toolResults[0]["result"].(map[string]any)["content"].([]any)
+	note, _ := content[1].(map[string]any)["text"].(string)
+	if content[0].(map[string]any)["text"] != "Read image file" || !strings.Contains(note, "/workspace/attached_files/") {
+		t.Fatalf("unexpected tool_result content: %v", content)
+	}
+}
+
+func TestConversationImportedToolResultImageRidesContinuation(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Red."}})
+	}
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(toolImageHistory([]byte("png")), tools))
+	if err != nil || route.Path != "import" {
+		t.Fatalf("route=%+v err=%v", route, err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected error: %+v", event)
+		}
+	}
+
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.userMessages) != 1 || len(gateway.uploads) != 1 {
+		t.Fatalf("userMessages=%d uploads=%v", len(gateway.userMessages), gateway.uploads)
+	}
+	attachments, _ := gateway.userMessages[0]["attachments"].([]any)
+	text, _ := gateway.userMessages[0]["text"].(string)
+	if len(attachments) != 1 || !strings.Contains(text, "images") {
+		t.Fatalf("continuation lacks the tool image: text=%q attachments=%v", text, attachments)
+	}
 }

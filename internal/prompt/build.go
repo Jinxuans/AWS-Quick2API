@@ -145,19 +145,21 @@ func appendMessage(out *chat.Request, message Message, final bool) error {
 		out.Messages = append(out.Messages, chat.Message{Role: "assistant", Blocks: blocks})
 		return nil
 	case "tool", "function":
-		if strings.TrimSpace(text) == "" {
-			text = ""
-		}
 		id := strings.TrimSpace(message.ToolCallID)
 		if id == "" {
 			return fmt.Errorf("tool message requires tool_call_id")
+		}
+		content := []chat.Block{{Type: "text", Text: text}}
+		for index := range images {
+			image := images[index]
+			content = append(content, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
 		}
 		out.Messages = append(out.Messages, chat.Message{
 			Role: "user",
 			Blocks: []chat.Block{{
 				Type:      "tool_result",
 				ToolUseID: id,
-				Content:   []chat.Block{{Type: "text", Text: text}},
+				Content:   content,
 			}},
 		})
 		return nil

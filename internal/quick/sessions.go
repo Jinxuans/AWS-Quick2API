@@ -342,7 +342,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	c.importedResults = false
 	frames := 1
 	if resuming {
-		if err := c.toolResults(results, last.Text()); err != nil {
+		if err := c.toolResults(ctx, results, last.Text()); err != nil {
 			fail(err)
 			return
 		}
@@ -352,14 +352,25 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			return
 		}
 		text := last.Text()
+		// History import cannot carry images, so the images of imported
+		// tool results ride on the continuation message instead.
+		images := req.Images
+		var resultImages []chat.Image
+		if importedResults {
+			resultImages = last.ResultImages()
+			images = append(append([]chat.Image(nil), images...), resultImages...)
+		}
 		if strings.TrimSpace(text) == "" {
-			if importedResults {
+			switch {
+			case importedResults && len(resultImages) > 0:
+				text = "Continue responding to the latest user request using the completed tool results in the conversation. The images those tool results returned are attached to this message."
+			case importedResults:
 				text = "Continue responding to the latest user request using the completed tool results in the conversation."
-			} else {
+			default:
 				text = "Continue."
 			}
 		}
-		attachments, err := c.uploadImages(ctx, req.Images)
+		attachments, err := c.uploadImages(ctx, images)
 		if err != nil {
 			var authErr *AuthError
 			if errors.As(err, &authErr) {
@@ -602,34 +613,9 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 	seen := make(map[string]bool, len(images))
 	var lastErr error
 	for _, image := range images {
-		data := image.Data
-		mimeType := image.MimeType
-		if len(data) == 0 && image.URL != "" {
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, image.URL, nil)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			response, err := c.mgr.imageClient().Do(request)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			body, readErr := io.ReadAll(io.LimitReader(response.Body, 10<<20))
-			response.Body.Close()
-			if readErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 || len(body) == 0 {
-				lastErr = fmt.Errorf("image download failed (%d)", response.StatusCode)
-				continue
-			}
-			data = body
-			if mimeType == "" {
-				mimeType = response.Header.Get("Content-Type")
-			}
-			if mimeType == "" {
-				mimeType = http.DetectContentType(data)
-			}
-		}
-		if len(data) == 0 {
+		data, mimeType, err := c.imageBytes(ctx, image)
+		if err != nil {
+			lastErr = err
 			continue
 		}
 		digest := sha256.Sum256(data)
@@ -650,4 +636,35 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 		out = append(out, attachment)
 	}
 	return out, lastErr
+}
+
+// imageBytes returns an image's bytes and MIME type, downloading remote URLs.
+func (c *conversation) imageBytes(ctx context.Context, image chat.Image) ([]byte, string, error) {
+	if len(image.Data) > 0 {
+		return image.Data, image.MimeType, nil
+	}
+	if image.URL == "" {
+		return nil, "", errors.New("image has no data")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, image.URL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	response, err := c.mgr.imageClient().Do(request)
+	if err != nil {
+		return nil, "", err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 10<<20))
+	response.Body.Close()
+	if readErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 || len(body) == 0 {
+		return nil, "", fmt.Errorf("image download failed (%d)", response.StatusCode)
+	}
+	mimeType := image.MimeType
+	if mimeType == "" {
+		mimeType = response.Header.Get("Content-Type")
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(body)
+	}
+	return body, mimeType, nil
 }

@@ -183,6 +183,27 @@ func TestBuildImageOnlyTurnGetsPlaceholder(t *testing.T) {
 	}
 }
 
+func TestBuildKeepsToolMessageImages(t *testing.T) {
+	converted, err := Build(ChatCompletionRequest{
+		Model: "m",
+		Messages: []Message{
+			{Role: "user", Content: json.RawMessage(`"read it"`)},
+			{Role: "assistant", ToolCalls: []ToolCall{{ID: "t1", Function: ToolCallFunction{Name: "read", Arguments: "{}"}}}},
+			{Role: "tool", ToolCallID: "t1", Content: json.RawMessage(`[
+				{"type":"text","text":"Read image file"},
+				{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aGVsbG8="}}
+			]`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := converted.Messages[len(converted.Messages)-1].ResultImages()
+	if len(images) != 1 || string(images[0].Data) != "hello" || len(converted.Images) != 0 {
+		t.Fatalf("tool image lost or misrouted: result=%+v user=%+v", images, converted.Images)
+	}
+}
+
 func TestBuildRejectsUnknownRole(t *testing.T) {
 	_, err := Build(ChatCompletionRequest{
 		Model:    "m",

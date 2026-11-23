@@ -331,6 +331,53 @@ func TestAnthropicRequestLeniency(t *testing.T) {
 	}
 }
 
+func TestToolResultImagesSurviveParsing(t *testing.T) {
+	anthropic, err := parseAnthropicRequest(anthropicRequest{
+		Model: "quick-opus-5.5",
+		Messages: []anthropicMessage{
+			{Role: "user", Content: json.RawMessage(`"read it"`)},
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"t1","name":"read","input":{}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"t1","content":[
+				{"type":"text","text":"Read image file"},
+				{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"aGVsbG8="}}
+			]}]`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	responses, _, err := responsesInput(json.RawMessage(`[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"data:image/png;base64,b2xk"}]},
+		{"type":"function_call","call_id":"t1","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"t1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,aGVsbG8="}]}
+	]`), func([]json.RawMessage) {}, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, staleImages, _ := responsesInput(json.RawMessage(`[
+		{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,b2xk"}]},
+		{"type":"function_call","call_id":"t1","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"t1","output":"done"}
+	]`), func([]json.RawMessage) {}, map[string]bool{})
+	if len(staleImages) != 0 {
+		t.Fatalf("an already-answered user image must not upload again: %+v", staleImages)
+	}
+
+	for name, last := range map[string]chat.Message{
+		"anthropic": anthropic.Messages[len(anthropic.Messages)-1],
+		"responses": responses[len(responses)-1],
+	} {
+		images := last.ResultImages()
+		if len(images) != 1 || string(images[0].Data) != "hello" || images[0].MimeType != "image/jpeg" {
+			t.Fatalf("%s: tool_result image lost: %+v", name, last)
+		}
+	}
+	if len(anthropic.Images) != 0 {
+		t.Fatalf("tool_result images are not user attachments: %+v", anthropic.Images)
+	}
+}
+
 func TestResponsesRequestLeniency(t *testing.T) {
 	parsed, err := parseResponsesRequest(responsesRequest{
 		Model: "quick-opus-5.5",

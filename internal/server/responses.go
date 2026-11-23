@@ -275,7 +275,11 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 				continue
 			}
 			messages = append(messages, chat.Message{Role: role, Blocks: blocks})
-			if role == "user" && len(images) > 0 {
+			// Only a user turn that is still the latest one uploads images; a
+			// later assistant item means that turn already ran.
+			if role == "assistant" {
+				lastUserImages = nil
+			} else if len(images) > 0 {
 				lastUserImages = images
 			}
 		case "function_call", "custom_tool_call":
@@ -304,12 +308,13 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 			messages = append(messages, chat.Message{Role: "assistant", Blocks: []chat.Block{{
 				Type: "tool_use", ID: callID, Name: name, Input: input,
 			}}})
+			lastUserImages = nil
 		case "function_call_output", "custom_tool_call_output":
 			callID := firstNonEmpty(item.CallID, item.ID)
 			if callID == "" {
 				continue
 			}
-			content := responsesOutput(item.Output)
+			content := responsesOutput(item.Output, &imageIndex)
 			messages = append(messages, chat.Message{Role: "user", Blocks: []chat.Block{{
 				Type: "tool_result", ToolUseID: callID, Content: content,
 			}}})
@@ -448,7 +453,9 @@ func responsesImage(url string, index *int) (chat.Image, bool) {
 	return chat.Image{}, false
 }
 
-func responsesOutput(raw json.RawMessage) []chat.Block {
+// responsesOutput converts a tool call output. Images keep their source so the
+// transport can upload them; other non-text parts become a placeholder.
+func responsesOutput(raw json.RawMessage, imageIndex *int) []chat.Block {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -457,17 +464,26 @@ func responsesOutput(raw json.RawMessage) []chat.Block {
 		return []chat.Block{{Type: "text", Text: text}}
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
+		URL      string          `json:"url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil
 	}
 	blocks := make([]chat.Block, 0, len(parts))
 	for _, part := range parts {
-		if part.Type == "input_text" || part.Type == "output_text" || part.Type == "text" {
+		switch part.Type {
+		case "input_text", "output_text", "text":
 			blocks = append(blocks, chat.Block{Type: "text", Text: part.Text})
-		} else {
+		case "input_image", "image_url":
+			if image, ok := responsesImage(responsesImageURL(part.ImageURL, part.URL), imageIndex); ok {
+				blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
+				continue
+			}
+			blocks = append(blocks, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+		default:
 			blocks = append(blocks, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
 		}
 	}

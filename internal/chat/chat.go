@@ -27,6 +27,10 @@ type Block struct {
 	// Digest identifies an image without carrying its bytes. It participates in
 	// the conversation key only; Quick's history import has no image blocks.
 	Digest string `json:"digest,omitempty"`
+	// Image holds the bytes or URL of an image inside a tool result, which the
+	// transport uploads as an attachment. Never serialized: keys and logs see
+	// only Digest.
+	Image *Image `json:"-"`
 }
 
 // Message is one conversation turn.
@@ -107,6 +111,22 @@ func (m Message) ResultBlocks() []Block {
 	for _, block := range m.Blocks {
 		if block.Type == "tool_result" {
 			out = append(out, block)
+		}
+	}
+	return out
+}
+
+// ResultImages returns the images carried inside the message's tool results.
+func (m Message) ResultImages() []Image {
+	var out []Image
+	for _, block := range m.Blocks {
+		if block.Type != "tool_result" {
+			continue
+		}
+		for _, part := range block.Content {
+			if part.Type == "image" && part.Image != nil {
+				out = append(out, *part.Image)
+			}
 		}
 	}
 	return out
@@ -195,6 +215,10 @@ func canonical(messages []Message) []any {
 			case "tool_result":
 				content := make([]any, 0, len(block.Content))
 				for _, part := range block.Content {
+					if part.Type == "image" {
+						content = append(content, map[string]any{"type": "image", "digest": part.Digest})
+						continue
+					}
 					content = append(content, map[string]any{"type": "text", "text": part.Text})
 				}
 				blocks = append(blocks, map[string]any{

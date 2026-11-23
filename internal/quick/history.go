@@ -71,8 +71,14 @@ func historyEvents(messages []chat.Message, thread string) ([]map[string]any, er
 					content := make([]map[string]any, 0, len(block.Content))
 					fallback := ""
 					for _, part := range block.Content {
-						content = append(content, map[string]any{"text": part.Text})
-						fallback += part.Text
+						text := part.Text
+						if part.Type == "image" {
+							// The bytes cannot be imported; runTurn attaches the
+							// latest results' images to the continuation message.
+							text = "[image]"
+						}
+						content = append(content, map[string]any{"text": text})
+						fallback += text
 					}
 					if len(content) == 0 {
 						content = []map[string]any{{"text": ""}}
