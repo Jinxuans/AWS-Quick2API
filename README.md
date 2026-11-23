@@ -86,8 +86,8 @@
 ### 从源码编译
 
 ```bash
-git clone https://github.com/anon0v0/quick2api.git
-cd quick2api
+git clone https://github.com/Jinxuans/AWS-Quick2API.git
+cd AWS-Quick2API
 
 # 运行单元测试
 go test -count=1 ./...
