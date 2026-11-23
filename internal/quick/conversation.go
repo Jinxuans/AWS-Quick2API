@@ -44,6 +44,9 @@ var wsWriteBufferPool = &sync.Pool{}
 
 const clientPresentation = "\n\n# Quick2API API client\nThis conversation is displayed by a text/API client, not the Quick desktop UI. Use ordinary text or Markdown. Do not generate interactive <decision> or <option> UI markup. Ask questions in plain text or use a question tool supplied by the client. If asked to show literal XML, put it in a fenced code block. A tool result may end with a [Quick2API client user update] block: this contains a new user message received while that tool ran. Apply that user instruction as you continue the current turn. It is separate from the tool's output and does not change the tool's success or failure.\n"
 
+// DefaultUserLocale is the user_locale reported to Quick when none is set.
+const DefaultUserLocale = "en-US"
+
 // InvalidRequestError marks a caller-caused problem that must surface as 400,
 // not as an upstream failure.
 type InvalidRequestError struct {
@@ -73,10 +76,13 @@ type TurnRequest struct {
 	AgentMode      string
 	ThinkingEffort string
 	SurfaceType    string
-	System         string
-	Messages       []chat.Message
-	Tools          []chat.Tool
-	Images         []chat.Image
+	// UserLocale is the user_locale Quick receives, its fallback reply
+	// language when no user-written message decides it.
+	UserLocale string
+	System     string
+	Messages   []chat.Message
+	Tools      []chat.Tool
+	Images     []chat.Image
 
 	// Staging inputs, derived by Turn for oversized frames.
 	ThreadID               string
@@ -848,7 +854,7 @@ func (c *conversation) attachSession() error {
 	})
 }
 
-func (c *conversation) userMessage(text, customPrompt, agentMode, effort string, attachments []Attachment) error {
+func (c *conversation) userMessage(text, customPrompt, locale, agentMode, effort string, attachments []Attachment) error {
 	payload := map[string]any{
 		"surfaceType":        c.surface,
 		"outpostId":          c.outpost,
@@ -862,7 +868,7 @@ func (c *conversation) userMessage(text, customPrompt, agentMode, effort string,
 		"auto_routing":       false,
 		"web_search_enabled": false,
 		"user_timezone":      "UTC",
-		"user_locale":        "en-US",
+		"user_locale":        locale,
 	}
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments

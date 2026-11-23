@@ -85,6 +85,9 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 	if req.SurfaceType == "" {
 		req.SurfaceType = m.surfaceType
 	}
+	if req.UserLocale == "" {
+		req.UserLocale = DefaultUserLocale
+	}
 	last := messages[len(messages)-1]
 	prefix := messages[:len(messages)-1]
 	identity := accountIdentity(acct)
@@ -538,6 +541,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		StageableCustomBody:    req.System,
 		AgentMode:              req.AgentMode,
 		ThinkingEffort:         req.ThinkingEffort,
+		UserLocale:             req.UserLocale,
 		Attachments:            attachments,
 	}
 	turns, _, err := PlanTurnFrames(frame, c.surface, MaxInnerUserMessageBytes)
@@ -545,7 +549,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		return 0, err
 	}
 	for index, turn := range turns {
-		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
 			return index, err
 		}
 		if index+1 < len(turns) {

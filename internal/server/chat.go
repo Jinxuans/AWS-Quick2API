@@ -100,6 +100,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			AgentMode:      target.AgentMode,
 			ThinkingEffort: target.ThinkingEffort,
 			SurfaceType:    s.cfg.DefaultSurface,
+			UserLocale:     s.cfg.UserLocale,
 			System:         request.System,
 			Messages:       request.Messages,
 			Tools:          request.Tools,

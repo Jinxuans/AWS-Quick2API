@@ -545,6 +545,35 @@ func TestConversationDeniesForeignPermission(t *testing.T) {
 	}
 }
 
+// The configured locale reaches Quick on every user message; an unset locale
+// falls back to en-US.
+func TestConversationSendsUserLocale(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	var mu sync.Mutex
+	var locales []any
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		mu.Lock()
+		locales = append(locales, payload["user_locale"])
+		mu.Unlock()
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
+	}
+	for _, tc := range []struct{ locale, text string }{{"zh-CN", "你好"}, {"", "hello"}} {
+		turn := toolTurn([]chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: tc.text}}}}, nil)
+		turn.UserLocale = tc.locale
+		events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), turn)
+		if err != nil {
+			t.Fatalf("turn failed: %v", err)
+		}
+		collectEvents(t, events)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(locales) != 2 || locales[0] != "zh-CN" || locales[1] != DefaultUserLocale {
+		t.Fatalf("expected user_locale zh-CN then %s, got %v", DefaultUserLocale, locales)
+	}
+}
+
 func TestToolArgumentUnwrap(t *testing.T) {
 	cases := []struct {
 		name      string

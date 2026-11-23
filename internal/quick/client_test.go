@@ -248,7 +248,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 		t.Fatalf("expected full 54KB CustomPrompt preserved inline on final turn 1 without attachment bloat: isStaging=%v effort=%s atts=%d cpLen=%d", turns[1].IsStaging, turns[1].ThinkingEffort, len(turns[1].Attachments), len(turns[1].CustomPrompt))
 	}
 	for i, tr := range turns {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, merr := MarshalAIDPInner(frame)
 		if merr != nil || len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("turn %d exceeded %d bytes: len=%d err=%v", i, MaxInnerUserMessageBytes, len(b), merr)
@@ -296,7 +296,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 		t.Fatalf("expected full 57KB CustomPrompt kept inline on final turn")
 	}
 	for i, tr := range turns57 {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, merr := MarshalAIDPInner(frame)
 		if merr != nil || len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("57KB+5atts turn %d exceeded %d bytes: len=%d err=%v", i, MaxInnerUserMessageBytes, len(b), merr)
@@ -323,7 +323,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 			len(turnsAttOnly), len(turnsAttOnly[0].Attachments), len(turnsAttOnly[len(turnsAttOnly)-1].Attachments), turnsAttOnly[len(turnsAttOnly)-1].CustomPrompt == cp57k)
 	}
 	for i, tr := range turnsAttOnly {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, merr := MarshalAIDPInner(frame)
 		if merr != nil || len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("att-only overflow turn %d exceeded %d bytes: len=%d err=%v", i, MaxInnerUserMessageBytes, len(b), merr)
@@ -359,7 +359,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 		t.Fatalf("expected CompactCustomPrompt + closing preset tail in final custom_prompt, got len=%d", len(finalHugeCP))
 	}
 	for i, tr := range turnsHuge {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, merr := MarshalAIDPInner(frame)
 		if merr != nil || len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("huge CP turn %d exceeded %d bytes: len=%d err=%v", i, MaxInnerUserMessageBytes, len(b), merr)
@@ -395,7 +395,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 		t.Fatalf("expected 100%% of tools + system tail in final custom_prompt")
 	}
 	for i, tr := range turnsToolHybrid {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, merr := MarshalAIDPInner(frame)
 		if merr != nil || len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("tool hybrid turn %d exceeded %d bytes: len=%d err=%v", i, MaxInnerUserMessageBytes, len(b), merr)
@@ -421,7 +421,7 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 		t.Fatalf("expected modest CustomPrompt to stay inline on final turn")
 	}
 	for i, tr := range turns {
-		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
+		frame := buildUserMessageFrame(sampleUUID, "QUICK_WORK_DESKTOP_WINDOWS", "en-US", "opus_4_6", tr.ThinkingEffort, tr.CustomPrompt, tr.Text, tr.Attachments)
 		b, _ := MarshalAIDPInner(frame)
 		if len(b) > MaxInnerUserMessageBytes {
 			t.Fatalf("CJK turn %d exceeded limit: %d", i, len(b))

@@ -59,6 +59,19 @@ func TestLoadRejectsUnknownKey(t *testing.T) {
 	}
 }
 
+func TestLoadUserLocale(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "user_locale: zh-CN\n"))
+	if err != nil || cfg.UserLocale != "zh-CN" {
+		t.Fatalf("user_locale = %q, err %v", cfg.UserLocale, err)
+	}
+	if cfg, err = Load(writeConfig(t, "# unset\n")); err != nil || cfg.UserLocale != "en-US" {
+		t.Fatalf("default user_locale = %q, err %v", cfg.UserLocale, err)
+	}
+	if _, err = Load(writeConfig(t, "user_locale: \"zh CN\"\n")); err == nil || !strings.Contains(err.Error(), "user_locale") {
+		t.Fatalf("expected an invalid user_locale to be rejected, got %v", err)
+	}
+}
+
 func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 	path := writeConfig(t, "# everything commented out\n")
 	cfg, err := Load(path)

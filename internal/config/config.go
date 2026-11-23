@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,23 +18,30 @@ import (
 // AdminUsername is the fixed administrator login name for the embedded web console.
 const AdminUsername = "root"
 
+// localeRe accepts BCP 47 tags: a 2–8 letter language, then 1–8 character
+// subtags ("zh-CN", "zh-Hans-CN", "en-US").
+var localeRe = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
+
 // Config holds runtime settings for quick2api, read from a YAML file.
 type Config struct {
-	ListenAddrs           []string `yaml:"listen_addrs"`
-	APIKeys               []string `yaml:"api_keys"`
-	AdminPassword         string   `yaml:"admin_password"`
-	AccountsFile          string   `yaml:"accounts_file"`
-	ProxyURL              string   `yaml:"proxy_url"`
-	DefaultSurface        string   `yaml:"default_surface"`
-	DeleteSession         *bool    `yaml:"delete_session"`
-	RequestTimeoutSec     int      `yaml:"request_timeout_sec"`
-	StreamIdleTimeoutSec  int      `yaml:"stream_idle_timeout_sec"`
-	SSEKeepAliveSec       int      `yaml:"sse_keepalive_sec"`
-	MaxBodyMB             int      `yaml:"max_body_mb"`
-	RefreshLeadSec        int      `yaml:"refresh_lead_sec"`
-	MaxConcurrentTurn     int      `yaml:"max_concurrent_turns"`
-	SessionTTLSec         int      `yaml:"session_ttl_sec"`
-	MaxSessionsPerAccount int      `yaml:"max_sessions_per_account"`
+	ListenAddrs    []string `yaml:"listen_addrs"`
+	APIKeys        []string `yaml:"api_keys"`
+	AdminPassword  string   `yaml:"admin_password"`
+	AccountsFile   string   `yaml:"accounts_file"`
+	ProxyURL       string   `yaml:"proxy_url"`
+	DefaultSurface string   `yaml:"default_surface"`
+	// UserLocale is the user_locale reported to Quick, a BCP 47 tag such as
+	// "zh-CN": the reply language when no user-written message decides it.
+	UserLocale            string `yaml:"user_locale"`
+	DeleteSession         *bool  `yaml:"delete_session"`
+	RequestTimeoutSec     int    `yaml:"request_timeout_sec"`
+	StreamIdleTimeoutSec  int    `yaml:"stream_idle_timeout_sec"`
+	SSEKeepAliveSec       int    `yaml:"sse_keepalive_sec"`
+	MaxBodyMB             int    `yaml:"max_body_mb"`
+	RefreshLeadSec        int    `yaml:"refresh_lead_sec"`
+	MaxConcurrentTurn     int    `yaml:"max_concurrent_turns"`
+	SessionTTLSec         int    `yaml:"session_ttl_sec"`
+	MaxSessionsPerAccount int    `yaml:"max_sessions_per_account"`
 	// MaxConnectionsPerAccount caps Quick WebSockets per account (Quick
 	// allows 5, shared with the account's other clients).
 	MaxConnectionsPerAccount int `yaml:"max_connections_per_account"`
@@ -61,6 +69,7 @@ func Default() Config {
 		ListenAddrs:              []string{"127.0.0.1:18082"},
 		AccountsFile:             "accounts.json",
 		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
+		UserLocale:               "en-US",
 		DeleteSession:            boolPtr(true),
 		RequestTimeoutSec:        600,
 		StreamIdleTimeoutSec:     120,
@@ -128,6 +137,13 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.DefaultSurface == "" {
 		cfg.DefaultSurface = "QUICK_WORK_DESKTOP_WINDOWS"
+	}
+	cfg.UserLocale = strings.TrimSpace(cfg.UserLocale)
+	if cfg.UserLocale == "" {
+		cfg.UserLocale = "en-US"
+	}
+	if !localeRe.MatchString(cfg.UserLocale) {
+		return cfg, fmt.Errorf("user_locale must be a BCP 47 language tag such as \"zh-CN\" or \"en-US\", got %q", cfg.UserLocale)
 	}
 	if cfg.DeleteSession == nil {
 		cfg.DeleteSession = boolPtr(true)

@@ -43,7 +43,7 @@ type stagedTurn struct {
 	IsStaging      bool
 }
 
-func buildUserMessageFrame(threadID, surface, agentMode, thinkingEffort, customPrompt, text string, attachments []Attachment) map[string]any {
+func buildUserMessageFrame(threadID, surface, locale, agentMode, thinkingEffort, customPrompt, text string, attachments []Attachment) map[string]any {
 	payload := map[string]any{
 		"traceId":            NewUUID(),
 		"text":               text,
@@ -55,7 +55,7 @@ func buildUserMessageFrame(threadID, surface, agentMode, thinkingEffort, customP
 		"web_search_enabled": false,
 		"chat_agent_id":      nil,
 		"user_timezone":      "UTC",
-		"user_locale":        "en-US",
+		"user_locale":        locale,
 		"surfaceType":        surface,
 	}
 	if customPrompt != "" {
@@ -74,8 +74,8 @@ func buildUserMessageFrame(threadID, surface, agentMode, thinkingEffort, customP
 
 const sampleUUID = "00000000-0000-4000-8000-000000000000"
 
-func measureUserMessageInnerBytes(surface, agentMode, thinkingEffort, customPrompt, text string, attachments []Attachment) (int, error) {
-	frame := buildUserMessageFrame(sampleUUID, surface, agentMode, thinkingEffort, customPrompt, text, attachments)
+func measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, customPrompt, text string, attachments []Attachment) (int, error) {
+	frame := buildUserMessageFrame(sampleUUID, surface, locale, agentMode, thinkingEffort, customPrompt, text, attachments)
 	b, err := MarshalAIDPInner(frame)
 	if err != nil {
 		return 0, err
@@ -90,7 +90,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	if maxInnerBytes <= 0 {
 		maxInnerBytes = MaxInnerUserMessageBytes
 	}
-	singleSize, err := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, req.Text, req.Attachments)
+	singleSize, err := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, req.Text, req.Attachments)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -120,7 +120,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	// custom_prompt budget.
 	stageAttachmentsOnFirst := len(req.Attachments) > 0
 	if stageAttachmentsOnFirst {
-		attOverhead, aerr := measureUserMessageInnerBytes(surface, req.AgentMode, "low", stagingSystemDirective, attPrefixSample+attOnlyBody, req.Attachments)
+		attOverhead, aerr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", stagingSystemDirective, attPrefixSample+attOnlyBody, req.Attachments)
 		if aerr != nil {
 			return nil, singleSize, aerr
 		}
@@ -138,7 +138,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		keepCustomPromptInline = true
 		finalCP = ""
 	} else {
-		probeSize, perr := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
+		probeSize, perr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
 		if perr == nil && probeSize <= maxInnerBytes {
 			keepCustomPromptInline = true
 			finalCP = req.CustomPrompt
@@ -155,17 +155,17 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				candidateBody = req.CustomPrompt
 			}
 			if toolCP := strings.TrimSpace(req.ToolInlineCustomPrompt); toolCP != "" {
-				if tsz, terr := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, toolCP, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil); terr == nil && tsz <= maxInnerBytes {
+				if tsz, terr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, toolCP, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil); terr == nil && tsz <= maxInnerBytes {
 					baseCP = toolCP
 					candidateBody = strings.TrimSpace(req.StageableSystemBody)
 				}
 			}
-			stageBody, finalCP = splitSuffixForInlineCP(baseCP, candidateBody, surface, req.AgentMode, req.ThinkingEffort, finalPrefixSample, maxInnerBytes)
+			stageBody, finalCP = splitSuffixForInlineCP(baseCP, candidateBody, surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalPrefixSample, maxInnerBytes)
 		}
 	}
 
 	// Ensure finalCustomPrompt itself isn't oversized.
-	finalOverhead, err := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
+	finalOverhead, err := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
 	if err != nil {
 		return nil, singleSize, err
 	}
@@ -176,7 +176,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		if stageBody == "" {
 			stageBody = req.CustomPrompt
 		}
-		finalOverhead, err = measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
+		finalOverhead, err = measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
 		if err != nil {
 			return nil, singleSize, err
 		}
@@ -204,7 +204,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		for len(rem) > 0 {
 			curAtts := attsForNextPart()
 			fit := func(n int) bool {
-				sz, merr := measureUserMessageInnerBytes(surface, req.AgentMode, effort, cp, prefixTpl+rem[:n], curAtts)
+				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, effort, cp, prefixTpl+rem[:n], curAtts)
 				return merr == nil && sz <= limit
 			}
 			if fit(len(rem)) {
@@ -263,7 +263,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			parts = append(parts, rawPart{kind: "attachments", body: attOnlyBody})
 		}
 		parts = append(parts, rawPart{kind: "conversation", body: "Continue."})
-	} else if sz, merr := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+req.Text, nil); merr == nil && sz <= maxInnerBytes {
+	} else if sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+req.Text, nil); merr == nil && sz <= maxInnerBytes {
 		// If singleSize exceeded maxInnerBytes only because of attachments (while Text+finalCP fits alone),
 		// put attachments on a dedicated Part 1 so the final turn stays strictly <= maxInnerBytes.
 		if stageAttachmentsOnFirst && len(parts) == 0 {
@@ -274,14 +274,14 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		rem := req.Text
 		for len(rem) > 0 {
 			if len(parts) > 0 || !stageAttachmentsOnFirst {
-				if sz, merr := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem, nil); merr == nil && sz <= maxInnerBytes {
+				if sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem, nil); merr == nil && sz <= maxInnerBytes {
 					parts = append(parts, rawPart{kind: "conversation", body: rem})
 					break
 				}
 			}
 			curAtts := attsForNextPart()
 			fit := func(n int) bool {
-				sz, merr := measureUserMessageInnerBytes(surface, req.AgentMode, "low", stagingSystemDirective, convPrefixSample+rem[:n], curAtts)
+				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", stagingSystemDirective, convPrefixSample+rem[:n], curAtts)
 				return merr == nil && sz <= maxInnerBytes
 			}
 			lo, hi, best := 1, len(rem), 0
@@ -321,7 +321,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 						tailHi = mid - 1
 						continue
 					}
-					sz, merr := measureUserMessageInnerBytes(surface, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem[start:], nil)
+					sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem[start:], nil)
 					if merr == nil && sz <= maxInnerBytes {
 						bestStart = start
 						tailLo = mid + 1
@@ -406,7 +406,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 // baseCP + "\n\n" + suffix so the combined final turn (with MinFinalTextHeadroom bytes
 // of text and nil attachments) stays strictly <= maxInnerBytes.
 // It returns (remainingPrefixToStage, combinedFinalCP).
-func splitSuffixForInlineCP(baseCP, body, surface, agentMode, thinkingEffort, finalPrefixSample string, maxInnerBytes int) (string, string) {
+func splitSuffixForInlineCP(baseCP, body, surface, locale, agentMode, thinkingEffort, finalPrefixSample string, maxInnerBytes int) (string, string) {
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return "", baseCP
@@ -419,7 +419,7 @@ func splitSuffixForInlineCP(baseCP, body, surface, agentMode, thinkingEffort, fi
 	}
 	fits := func(start int) bool {
 		cp := joinCP(body[start:])
-		sz, err := measureUserMessageInnerBytes(surface, agentMode, thinkingEffort, cp, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
+		sz, err := measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, cp, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
 		return err == nil && sz <= maxInnerBytes
 	}
 	if fits(0) {
