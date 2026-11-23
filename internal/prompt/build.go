@@ -51,7 +51,7 @@ func Build(req ChatCompletionRequest) (chat.Request, error) {
 		}
 	}
 	out.System = strings.Join(leading, "\n\n")
-	out.System = strings.TrimSpace(out.System + directives(out.Choice, req.ResponseFormat))
+	out.Directive = directives(out.Choice, req.ResponseFormat)
 
 	rest := req.Messages[index:]
 	for position, message := range rest {
@@ -275,10 +275,7 @@ func directives(choice chat.ToolChoice, format json.RawMessage) string {
 	if directive := responseFormatDirective(format); directive != "" {
 		parts = append(parts, directive)
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "\n\n" + strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n")
 }
 
 func responseFormatDirective(raw json.RawMessage) string {

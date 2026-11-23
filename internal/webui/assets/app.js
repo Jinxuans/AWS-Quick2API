@@ -998,6 +998,7 @@
     hit: "命中复用", dormant: "休眠后接回", new: "新对话", unknown_parent: "历史前缀未见过", account_changed: "换了账号",
     in_use: "会话正被占用", forked: "历史分叉", expired: "空闲超时", evicted: "容量淘汰",
     invalidated: "账号已失效", missed: "未命中", closed: "会话已关闭", reattach_failed: "休眠会话不可用",
+    directive: "工具结果轮带请求选项",
   };
   const RETRY_LABEL = { rotate_account: "换号重试", stale_conn: "新会话重试", auth_refresh: "刷新 Token 后重试", retry: "原账号重试" };
   const STOP_LABEL = { stop: "正常结束", tool_calls: "调用工具", stop_sequence: "命中停止词", content_filter: "内容过滤" };

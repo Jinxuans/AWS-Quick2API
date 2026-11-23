@@ -39,10 +39,10 @@ func TestBuildKeepsLenientOptionsAndDirectives(t *testing.T) {
 	if converted.Choice.Mode != chat.ChoiceRequired {
 		t.Fatalf("expected required tool choice, got %+v", converted.Choice)
 	}
-	if !strings.Contains(converted.System, "BASE") ||
-		!strings.Contains(converted.System, "[Tool Choice = REQUIRED]") ||
-		!strings.Contains(converted.System, "[Output Format]") {
-		t.Fatalf("directives missing from system prompt: %q", converted.System)
+	if converted.System != "BASE" ||
+		!strings.Contains(converted.Directive, "[Tool Choice = REQUIRED]") ||
+		!strings.Contains(converted.Directive, "[Output Format]") {
+		t.Fatalf("directives must stay out of the keyed system prompt: system=%q directive=%q", converted.System, converted.Directive)
 	}
 
 	// tool_choice=none drops declarations without failing.
@@ -54,16 +54,16 @@ func TestBuildKeepsLenientOptionsAndDirectives(t *testing.T) {
 	if len(converted.Tools) != 0 {
 		t.Fatalf("tool_choice=none must drop tools, got %+v", converted.Tools)
 	}
-	if strings.Contains(converted.System, "[Tool Choice") {
-		t.Fatalf("tool_choice=none must not add a directive: %q", converted.System)
+	if strings.Contains(converted.Directive, "[Tool Choice") {
+		t.Fatalf("tool_choice=none must not add a directive: %q", converted.Directive)
 	}
 
 	// Named tool choice becomes a directive.
 	request.ToolChoice = json.RawMessage(`{"type":"function","function":{"name":"read_file"}}`)
 	converted, _ = Build(request)
 	if converted.Choice.Mode != chat.ChoiceNamed || converted.Choice.Name != "read_file" ||
-		!strings.Contains(converted.System, "FORCED") {
-		t.Fatalf("unexpected named choice: %+v %q", converted.Choice, converted.System)
+		!strings.Contains(converted.Directive, "FORCED") {
+		t.Fatalf("unexpected named choice: %+v %q", converted.Choice, converted.Directive)
 	}
 
 	// Untouched defaults.

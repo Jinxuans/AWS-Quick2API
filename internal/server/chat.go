@@ -102,6 +102,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			SurfaceType:    s.cfg.DefaultSurface,
 			UserLocale:     s.cfg.UserLocale,
 			System:         request.System,
+			Directive:      request.Directive,
 			Messages:       request.Messages,
 			Tools:          request.Tools,
 			Images:         request.Images,

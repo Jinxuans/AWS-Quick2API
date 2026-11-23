@@ -979,3 +979,93 @@ func TestConversationImportedToolResultImageRidesContinuation(t *testing.T) {
 		t.Fatalf("continuation lacks the tool image: text=%q attachments=%v", text, attachments)
 	}
 }
+
+// directiveGateway calls read_file on the opening turn and finishes otherwise.
+func directiveGateway(t *testing.T) (*mockGateway, *Manager, []chat.Tool, []chat.Message) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	finish := func(ws *websocket.Conn) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Done."}})
+	}
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["text"] != "read a.go" {
+			finish(ws)
+			return
+		}
+		_ = emitInnerFrame(ws, map[string]any{
+			"type": "tool_call",
+			"payload": map[string]any{
+				"tool_call_id": "tc1",
+				"tool_name":    toolAlias("read_file"),
+				"arguments":    map[string]any{"params": map[string]any{"path": "a.go"}},
+			},
+		})
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) { finish(ws) }
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	history := []chat.Message{
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "read a.go"}}},
+		{Role: "assistant", Blocks: []chat.Block{{Type: "tool_use", ID: "tc1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)}}},
+		{Role: "user", Blocks: []chat.Block{{Type: "tool_result", ToolUseID: "tc1", Content: []chat.Block{{Type: "text", Text: "package main"}}}}},
+	}
+	return gateway, manager, tools, history
+}
+
+func runDirectiveTurn(t *testing.T, manager *Manager, gateway *mockGateway, req TurnRequest) Route {
+	t.Helper()
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected error: %+v", event)
+		}
+	}
+	return route
+}
+
+// A client forces the tool call, then sends its result without tool_choice:
+// the directive changed, yet the session must still be reused.
+func TestConversationPerTurnDirectiveKeepsSessionReuse(t *testing.T) {
+	gateway, manager, tools, history := directiveGateway(t)
+	first := toolTurn(history[:1], tools)
+	first.Directive = `[Tool Choice = FORCED] You MUST call the declared tool named "read_file" in this turn.`
+	runDirectiveTurn(t, manager, gateway, first)
+	if route := runDirectiveTurn(t, manager, gateway, toolTurn(history, tools)); route.Path != "reuse" || route.Reason != "hit" {
+		t.Fatalf("a dropped per-turn directive must not break reuse: route=%+v", route)
+	}
+
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	text, _ := gateway.userMessages[0]["text"].(string)
+	prompt, _ := gateway.userMessages[0]["custom_prompt"].(string)
+	if !strings.Contains(prompt, "[Tool Choice = FORCED]") || strings.Contains(text, "[Tool Choice") {
+		t.Fatalf("the directive belongs in this turn's custom_prompt: text=%q prompt=%q", text, prompt)
+	}
+}
+
+// A tool_result frame has no trusted slot for a directive, so a result turn
+// that carries one imports and puts it on the continuation's custom_prompt.
+func TestConversationToolResultDirectiveImportsFresh(t *testing.T) {
+	gateway, manager, tools, history := directiveGateway(t)
+	runDirectiveTurn(t, manager, gateway, toolTurn(history[:1], tools))
+	second := toolTurn(history, tools)
+	second.Directive = "[Output Format] Respond with JSON."
+	if route := runDirectiveTurn(t, manager, gateway, second); route.Path != "import" || route.Reason != "directive" {
+		t.Fatalf("route=%+v, want an import for the directive", route)
+	}
+
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.toolResults) != 0 || len(gateway.userMessages) != 2 {
+		t.Fatalf("toolResults=%d userMessages=%d", len(gateway.toolResults), len(gateway.userMessages))
+	}
+	prompt, _ := gateway.userMessages[1]["custom_prompt"].(string)
+	if !strings.Contains(prompt, "[Output Format] Respond with JSON.") {
+		t.Fatalf("continuation prompt lacks the directive: %q", prompt)
+	}
+	if manager.Sessions() != 1 {
+		t.Fatalf("the superseded session must be closed, pooled=%d", manager.Sessions())
+	}
+}

@@ -61,7 +61,8 @@ type Route struct {
 	// Reason says why no pooled session was reused: "hit" on reuse, "dormant"
 	// on reattach, otherwise "new", "unknown_parent", "account_changed",
 	// "in_use", "forked", "expired", "evicted", "invalidated", "missed",
-	// "closed" or "reattach_failed".
+	// "closed", "reattach_failed" or "directive" (a tool-result turn carrying
+	// per-turn options, which only a fresh session's prompt can deliver).
 	Reason string
 	// Detail qualifies Reason: the close reason for "closed" and "dormant",
 	// the previous account for "account_changed", why the dormant session was
@@ -115,6 +116,18 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 }
 
 func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req TurnRequest, key, stickKey string, messages []chat.Message, last chat.Message) (*conversation, Route, error) {
+	// A directive reaches the model only through a user_message's
+	// custom_prompt; resuming with tool_result frames would drop it. Such a
+	// turn imports into a fresh session, whose continuation message carries it.
+	if req.Directive != "" && len(last.ResultBlocks()) > 0 {
+		if entry := m.takeSession(key, acct.ID); entry != nil {
+			entry.conv.close("directive")
+		}
+		if rec := m.takeDormant(key, acct.ID); rec != nil {
+			m.queueDelete(rec.accountID, rec.thread)
+		}
+		return m.importConversation(ctx, acct, req, stickKey, messages, last, "directive", "")
+	}
 	if entry := m.takeSession(key, acct.ID); entry != nil {
 		conv := entry.conv
 		route := Route{Path: "reuse", Reason: "hit", Thread: conv.thread}
@@ -151,14 +164,20 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		fallback, fallbackDetail = "reattach_failed", stale.Error()
 	}
 
+	return m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail)
+}
+
+// importConversation opens a fresh cloud session and imports the history that
+// precedes the new turn. reason overrides the miss reason when set.
+func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req TurnRequest, stickKey string, messages []chat.Message, last chat.Message, reason, detail string) (*conversation, Route, error) {
 	imported := importableHistory(messages, last)
 	route := Route{Path: "import", Imported: len(imported)}
 	if len(imported) == 0 {
 		route.Path = "new"
 	}
 	route.Reason, route.Detail = m.missReason(stickKey, acct.ID)
-	if fallback != "" {
-		route.Reason, route.Detail = fallback, fallbackDetail
+	if reason != "" {
+		route.Reason, route.Detail = reason, detail
 	}
 	conv, err := m.dial(ctx, acct, req, dialOptions{})
 	if err != nil {
@@ -600,6 +619,11 @@ type promptSet struct {
 
 func (c *conversation) promptSet(req TurnRequest) promptSet {
 	custom := clientPresentation + req.System
+	if req.Directive != "" {
+		// Per-turn options ride on this turn's prompt only; the session key
+		// is computed from System alone.
+		custom += "\n\n" + req.Directive
+	}
 	if routing := c.registry.routingInstructions(c.outpost, outpostName(c.thread)); routing != "" {
 		custom += routing
 	}

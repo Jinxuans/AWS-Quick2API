@@ -84,6 +84,9 @@ type TurnRequest struct {
 	Tools      []chat.Tool
 	Images     []chat.Image
 
+	// Directive is appended to this turn only; it never enters the key.
+	Directive string
+
 	// Staging inputs, derived by Turn for oversized frames.
 	ThreadID               string
 	Text                   string

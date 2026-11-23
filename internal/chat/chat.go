@@ -84,8 +84,12 @@ func ImageDigest(image Image) string {
 // caller supplied. The transport decides whether that history is replayed,
 // imported into a fresh cloud session, or already present upstream.
 type Request struct {
-	Model     string
-	System    string
+	Model  string
+	System string
+	// Directive holds instructions derived from this request's options
+	// (tool_choice, response_format). Clients change them per turn, so they
+	// apply to the current turn only and stay out of the conversation key.
+	Directive string
 	Messages  []Message
 	Tools     []Tool
 	Choice    ToolChoice

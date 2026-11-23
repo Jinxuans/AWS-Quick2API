@@ -150,9 +150,7 @@ func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 		system = *request.Instructions
 	}
 	if request.Text != nil {
-		if directive := responsesFormatDirective(request.Text.Format); directive != "" {
-			system = strings.TrimSpace(system + "\n\n" + directive)
-		}
+		parsed.request.Directive = responsesFormatDirective(request.Text.Format)
 	}
 
 	var tools []chat.Tool

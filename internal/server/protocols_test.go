@@ -397,8 +397,8 @@ func TestResponsesRequestLeniency(t *testing.T) {
 	if len(parsed.request.Tools) != 1 || !parsed.custom["apply_patch"] {
 		t.Fatalf("expected the custom tool to be registered, got %+v custom=%v", parsed.request.Tools, parsed.custom)
 	}
-	if !strings.Contains(parsed.request.System, "[Output Format]") {
-		t.Fatalf("expected the output-format directive, got %q", parsed.request.System)
+	if !strings.Contains(parsed.request.Directive, "[Output Format]") || strings.Contains(parsed.request.System, "[Output Format]") {
+		t.Fatalf("expected the output-format directive outside the system prompt, got system=%q directive=%q", parsed.request.System, parsed.request.Directive)
 	}
 	var sawToolUse bool
 	for _, message := range parsed.request.Messages {
