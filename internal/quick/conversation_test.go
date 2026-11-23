@@ -545,9 +545,9 @@ func TestConversationDeniesForeignPermission(t *testing.T) {
 	}
 }
 
-// The configured locale reaches Quick on every user message; an unset locale
-// falls back to en-US.
-func TestConversationSendsUserLocale(t *testing.T) {
+// The configured locale and the reply-language rule reach Quick on every user
+// message; an unset locale falls back to en-US.
+func TestConversationSendsUserLocaleAndLanguageRule(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	var mu sync.Mutex
@@ -556,6 +556,9 @@ func TestConversationSendsUserLocale(t *testing.T) {
 		mu.Lock()
 		locales = append(locales, payload["user_locale"])
 		mu.Unlock()
+		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Reply language: only text the user typed is the user speaking.") {
+			t.Errorf("reply-language rule missing from custom_prompt: %q", prompt)
+		}
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
 	}
 	for _, tc := range []struct{ locale, text string }{{"zh-CN", "你好"}, {"", "hello"}} {
