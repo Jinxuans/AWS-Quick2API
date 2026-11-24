@@ -54,9 +54,11 @@ func buildUserMessageFrame(threadID, surface, locale, agentMode, thinkingEffort,
 		"auto_routing":       false,
 		"web_search_enabled": false,
 		"chat_agent_id":      nil,
-		"user_timezone":      "UTC",
-		"user_locale":        locale,
-		"surfaceType":        surface,
+		// Sizing only: the real zone name is at most ~30 bytes longer, well
+		// inside the headroom under Quick's frame limit.
+		"user_timezone": "UTC",
+		"user_locale":   locale,
+		"surfaceType":   surface,
 	}
 	if customPrompt != "" {
 		payload["custom_prompt"] = customPrompt

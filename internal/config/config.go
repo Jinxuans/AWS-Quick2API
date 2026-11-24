@@ -11,6 +11,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	// Embedded zone data so user_timezone validates on hosts without a
+	// system zoneinfo database (Windows without Go, minimal containers).
+	_ "time/tzdata"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -37,7 +40,10 @@ type Config struct {
 	DefaultSurface string   `yaml:"default_surface"`
 	// UserLocale is the user_locale reported to Quick, a BCP 47 tag such as
 	// "zh-CN": the reply language when no user-written message decides it.
-	UserLocale            string `yaml:"user_locale"`
+	UserLocale string `yaml:"user_locale"`
+	// UserTimezone is the user_timezone reported to Quick, an IANA zone such
+	// as "Asia/Tokyo": the model's notion of the user's local date and time.
+	UserTimezone          string `yaml:"user_timezone"`
 	DeleteSession         *bool  `yaml:"delete_session"`
 	RequestTimeoutSec     int    `yaml:"request_timeout_sec"`
 	StreamIdleTimeoutSec  int    `yaml:"stream_idle_timeout_sec"`
@@ -79,6 +85,7 @@ func Default() Config {
 		APIKeyFile:               "api_key.txt",
 		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
 		UserLocale:               "en-US",
+		UserTimezone:             "UTC",
 		DeleteSession:            boolPtr(true),
 		RequestTimeoutSec:        600,
 		StreamIdleTimeoutSec:     120,
@@ -156,6 +163,15 @@ func Load(path string) (Config, error) {
 	}
 	if !localeRe.MatchString(cfg.UserLocale) {
 		return cfg, fmt.Errorf("user_locale must be a BCP 47 language tag such as \"zh-CN\" or \"en-US\", got %q", cfg.UserLocale)
+	}
+	cfg.UserTimezone = strings.TrimSpace(cfg.UserTimezone)
+	if cfg.UserTimezone == "" {
+		cfg.UserTimezone = "UTC"
+	}
+	// "Local" names the host zone only inside this process; Quick needs an
+	// IANA name.
+	if _, err := time.LoadLocation(cfg.UserTimezone); err != nil || cfg.UserTimezone == "Local" {
+		return cfg, fmt.Errorf("user_timezone must be an IANA time zone such as \"Asia/Shanghai\" or \"UTC\", got %q", cfg.UserTimezone)
 	}
 	if cfg.DeleteSession == nil {
 		cfg.DeleteSession = boolPtr(true)

@@ -141,6 +141,7 @@ func configSummary(cfg config.Config, cfgPath string) map[string]any {
 		"proxy":                       proxySummary(cfg.ProxyURL),
 		"default_surface":             cfg.DefaultSurface,
 		"user_locale":                 cfg.UserLocale,
+		"user_timezone":               cfg.UserTimezone,
 		"max_concurrent_turns":        cfg.MaxConcurrentTurn,
 		"max_connections_per_account": cfg.MaxConnectionsPerAccount,
 		"max_sessions_per_account":    cfg.MaxSessionsPerAccount,

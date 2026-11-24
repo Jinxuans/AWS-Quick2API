@@ -72,6 +72,21 @@ func TestLoadUserLocale(t *testing.T) {
 	}
 }
 
+func TestLoadUserTimezone(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "user_timezone: Asia/Tokyo\n"))
+	if err != nil || cfg.UserTimezone != "Asia/Tokyo" {
+		t.Fatalf("user_timezone = %q, err %v", cfg.UserTimezone, err)
+	}
+	if cfg, err = Load(writeConfig(t, "# unset\n")); err != nil || cfg.UserTimezone != "UTC" {
+		t.Fatalf("default user_timezone = %q, err %v", cfg.UserTimezone, err)
+	}
+	for _, bad := range []string{"Asia/Tokio", "Local", "+09:00", "../etc/passwd"} {
+		if _, err = Load(writeConfig(t, "user_timezone: \""+bad+"\"\n")); err == nil || !strings.Contains(err.Error(), "user_timezone") {
+			t.Fatalf("expected user_timezone %q to be rejected, got %v", bad, err)
+		}
+	}
+}
+
 func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 	path := writeConfig(t, "# everything commented out\n")
 	cfg, err := Load(path)

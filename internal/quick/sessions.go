@@ -89,6 +89,9 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 	if req.UserLocale == "" {
 		req.UserLocale = DefaultUserLocale
 	}
+	if req.UserTimezone == "" {
+		req.UserTimezone = DefaultUserTimezone
+	}
 	last := messages[len(messages)-1]
 	prefix := messages[:len(messages)-1]
 	identity := accountIdentity(acct)
@@ -574,7 +577,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		return 0, err
 	}
 	for index, turn := range turns {
-		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
 			return index, err
 		}
 		if index+1 < len(turns) {

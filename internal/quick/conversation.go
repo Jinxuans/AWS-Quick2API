@@ -50,6 +50,9 @@ const clientPresentation = "\n\n# Quick2API API client\nThis conversation is dis
 // DefaultUserLocale is the user_locale reported to Quick when none is set.
 const DefaultUserLocale = "en-US"
 
+// DefaultUserTimezone is the user_timezone reported to Quick when none is set.
+const DefaultUserTimezone = "UTC"
+
 // InvalidRequestError marks a caller-caused problem that must surface as 400,
 // not as an upstream failure.
 type InvalidRequestError struct {
@@ -82,10 +85,13 @@ type TurnRequest struct {
 	// UserLocale is the user_locale Quick receives, its fallback reply
 	// language when no user-written message decides it.
 	UserLocale string
-	System     string
-	Messages   []chat.Message
-	Tools      []chat.Tool
-	Images     []chat.Image
+	// UserTimezone is the IANA zone Quick receives as user_timezone; the
+	// model reads the user's local date and time from it.
+	UserTimezone string
+	System       string
+	Messages     []chat.Message
+	Tools        []chat.Tool
+	Images       []chat.Image
 
 	// Directive is appended to this turn only; it never enters the key.
 	Directive string
@@ -886,7 +892,7 @@ func (c *conversation) attachSession() error {
 	})
 }
 
-func (c *conversation) userMessage(text, customPrompt, locale, agentMode, effort string, attachments []Attachment) error {
+func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMode, effort string, attachments []Attachment) error {
 	payload := map[string]any{
 		"surfaceType":        c.surface,
 		"outpostId":          c.outpost,
@@ -899,7 +905,7 @@ func (c *conversation) userMessage(text, customPrompt, locale, agentMode, effort
 		"thinking_effort":    effort,
 		"auto_routing":       false,
 		"web_search_enabled": false,
-		"user_timezone":      "UTC",
+		"user_timezone":      timezone,
 		"user_locale":        locale,
 	}
 	if len(attachments) > 0 {

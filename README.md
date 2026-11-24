@@ -154,6 +154,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
 | `default_surface` | `string` | `"QUICK_WORK_DESKTOP_WINDOWS"` | 上报给上游的客户端标识。 |
 | `user_locale` | `string` | `"en-US"` | 上报给上游的用户语言（BCP 47 标签，如 `zh-CN`）。没有用户亲自输入的消息可参照时（例如最近一条只有工具结果或系统通知），模型按它选择回复语言。 |
+| `user_timezone` | `string` | `"UTC"` | 上报给上游的用户时区（IANA 名称，如 `Asia/Shanghai`）。模型据此判断用户当地的日期和时间，例如“今天”“明天”；拼错的时区名会让启动报错。 |
 | `delete_session` | `bool` | `true` | 会话关闭（空闲到期、出错、换账号）时是否删除上游临时会话。 |
 | `request_timeout_sec` | `int` | `600` | 单次完整请求最大超时秒数。 |
 | `stream_idle_timeout_sec` | `int` | `120` | 流式响应无新帧时的空闲超时秒数（设为 `< 0` 关闭）。 |

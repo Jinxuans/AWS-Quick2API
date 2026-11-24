@@ -35,6 +35,9 @@ default_surface: QUICK_WORK_DESKTOP_WINDOWS
 # 上报给上游的用户语言（BCP 47，如 zh-CN、en-US）。没有用户亲自输入的消息可参照时，模型按它选择回复语言。
 user_locale: en-US
 
+# 上报给上游的用户时区（IANA 名称，如 Asia/Shanghai、Asia/Tokyo）。模型据此判断用户当地的日期和时间；默认 UTC。
+user_timezone: UTC
+
 # 会话关闭（空闲到期、出错、换账号）时是否删除上游临时会话。
 delete_session: true
 

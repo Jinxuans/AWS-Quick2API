@@ -564,25 +564,27 @@ func TestConversationDeniesForeignPermission(t *testing.T) {
 	}
 }
 
-// The configured locale and the reply-language rule reach Quick on every user
-// message; an unset locale falls back to en-US.
+// The configured locale, time zone and the reply-language rule reach Quick on
+// every user message; unset values fall back to en-US and UTC.
 func TestConversationSendsUserLocaleAndLanguageRule(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	var mu sync.Mutex
-	var locales []any
+	var locales, zones []any
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
 		mu.Lock()
 		locales = append(locales, payload["user_locale"])
+		zones = append(zones, payload["user_timezone"])
 		mu.Unlock()
 		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Reply language: only text the user typed is the user speaking.") {
 			t.Errorf("reply-language rule missing from custom_prompt: %q", prompt)
 		}
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
 	}
-	for _, tc := range []struct{ locale, text string }{{"zh-CN", "你好"}, {"", "hello"}} {
+	for _, tc := range []struct{ locale, zone, text string }{{"zh-CN", "Asia/Shanghai", "你好"}, {"", "", "hello"}} {
 		turn := toolTurn([]chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: tc.text}}}}, nil)
 		turn.UserLocale = tc.locale
+		turn.UserTimezone = tc.zone
 		events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), turn)
 		if err != nil {
 			t.Fatalf("turn failed: %v", err)
@@ -593,6 +595,9 @@ func TestConversationSendsUserLocaleAndLanguageRule(t *testing.T) {
 	defer mu.Unlock()
 	if len(locales) != 2 || locales[0] != "zh-CN" || locales[1] != DefaultUserLocale {
 		t.Fatalf("expected user_locale zh-CN then %s, got %v", DefaultUserLocale, locales)
+	}
+	if len(zones) != 2 || zones[0] != "Asia/Shanghai" || zones[1] != DefaultUserTimezone {
+		t.Fatalf("expected user_timezone Asia/Shanghai then %s, got %v", DefaultUserTimezone, zones)
 	}
 }
 
