@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
+	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 )
 
@@ -168,9 +169,13 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 	return m, nil
 }
 
+// imageHTTP is shared so remote image fetches reuse connections. Image URLs come from API
+// callers, so the client only dials public addresses (no loopback, LAN or metadata service).
+var imageHTTP = netguard.PublicHTTPClient(15 * time.Second)
+
 // imageClient fetches remote image URLs for attachment upload.
 func (m *Manager) imageClient() *http.Client {
-	return &http.Client{Timeout: 15 * time.Second}
+	return imageHTTP
 }
 
 func (m *Manager) effectiveProxy(acct auth.Account) string {
@@ -315,7 +320,7 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 	defer ws.Close()
 	stopWatch := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopWatch()
-	ws.SetReadLimit(maxBatchSize)
+	ws.SetReadLimit(wsReadLimit)
 	_ = ws.SetReadDeadline(time.Now().Add(25 * time.Second))
 
 	frame, err := EncodeAIDPFrame(map[string]any{
@@ -342,7 +347,8 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 		if messageType != websocket.BinaryMessage {
 			continue
 		}
-		for _, raw := range decoder.Feed(data) {
+		msgs, decodeErr := decoder.Feed(data)
+		for _, raw := range msgs {
 			event := DecodeAIDPEvent(raw)
 			if event == nil {
 				continue
@@ -362,6 +368,9 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 				m.store.UpdateProfile(acct.ID, email, name, awsAccountID, externalID)
 			}
 			return nil
+		}
+		if decodeErr != nil {
+			return fmt.Errorf("waiting for Quick connected frame: %w", decodeErr)
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"unicode/utf16"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/netguard"
 )
 
 var credChunkSuffixRe = regexp.MustCompile(`_chunk_\d+$`)
@@ -94,6 +95,23 @@ func parseDesktopAccountJSON(target, txt, proxyURL string) (auth.Account, bool) 
 		return auth.Account{}, false
 	}
 	if acct.TenantURL == "" || acct.AccessToken == "" {
+		return auth.Account{}, false
+	}
+	// The credential store is writable by any process of the user; only an
+	// official endpoint may receive the imported tokens.
+	tenant, err := netguard.TenantURL(acct.TenantURL)
+	if err != nil {
+		return auth.Account{}, false
+	}
+	acct.TenantURL = tenant
+	if acct.IssuerURL != "" {
+		issuer, err := netguard.IssuerURL(acct.IssuerURL)
+		if err != nil {
+			return auth.Account{}, false
+		}
+		acct.IssuerURL = issuer
+	}
+	if acct.Region != "" && netguard.Region(acct.Region) != nil {
 		return auth.Account{}, false
 	}
 	if acct.ID == "" {

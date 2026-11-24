@@ -214,6 +214,22 @@ func immediateRetry(code string) bool {
 	return false
 }
 
+// retryAfterSink adds the retry hint to a turn's 429: pumpTurn fails with it
+// only for an upstream rate limit or exhausted quota, after cooling the
+// account down.
+type retryAfterSink struct {
+	turnSink
+	s   *Server
+	out *sseWriter
+}
+
+func (r retryAfterSink) Fail(status int, code, message string) {
+	if status == http.StatusTooManyRequests {
+		message = r.s.announceRetryAfter(r.out, message)
+	}
+	r.turnSink.Fail(status, code, message)
+}
+
 // completionOptions describes one protocol request to be served.
 type completionOptions struct {
 	protocol  string // conversation log label: "openai_chat", "anthropic", "responses"
@@ -295,8 +311,13 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				continue
 			}
 			status, errCode := classifyStartError(err)
+			throttled := cooledDown(err)
 			if lastRotateErr != "" {
 				err = errors.New(lastRotateErr)
+			}
+			message := err.Error()
+			if throttled {
+				message = s.announceRetryAfter(out, message)
 			}
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
@@ -304,14 +325,14 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(),
 			})
 			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: err.Error()})
-			fail(status, errCode, err.Error())
+			fail(status, errCode, message)
 			return
 		}
 
 		canRetryStale := !retriedStale
 		canRetryAuth := !retriedAuth
 		canRotate := len(tried)+1 < maxRotate
-		sink := opts.newSink(out, id, created, opts.modelEcho)
+		sink := retryAfterSink{turnSink: opts.newSink(out, id, created, opts.modelEcho), s: s, out: out}
 		directive := s.pumpTurn(cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
 		cancel()
 		rl.attemptDone(directive)

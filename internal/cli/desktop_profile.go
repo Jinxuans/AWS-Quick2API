@@ -2,10 +2,11 @@ package cli
 
 import (
 	"encoding/json"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"quick2api/internal/netguard"
 )
 
 // desktopProfile is one account recorded by Amazon Quick Desktop in ~/.quickwork/profiles.json.
@@ -22,11 +23,6 @@ type desktopProfilesFile struct {
 	Entries []desktopProfile `json:"entries"`
 }
 
-func isValidHTTPSURL(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != ""
-}
-
 // desktopProfilesPath returns the Amazon Quick Desktop profile index for the current user.
 func desktopProfilesPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -36,8 +32,8 @@ func desktopProfilesPath() (string, error) {
 	return filepath.Join(home, ".quickwork", "profiles.json"), nil
 }
 
-// loadDesktopProfiles reads the Amazon Quick Desktop profile index, keeping valid HTTPS
-// social entries that carry both issuer_url and tenant_url. A missing file is not an error
+// loadDesktopProfiles reads the Amazon Quick Desktop profile index, keeping social entries
+// whose issuer_url and tenant_url are official endpoints. A missing file is not an error
 // for callers: login still works with browser discovery or an explicit issuer.
 func loadDesktopProfiles() ([]desktopProfile, error) {
 	path, err := desktopProfilesPath()
@@ -58,11 +54,12 @@ func loadDesktopProfiles() ([]desktopProfile, error) {
 		if e.Provider != "" && !strings.EqualFold(e.Provider, "social") {
 			continue
 		}
-		e.LoginMetadata.IssuerURL = strings.TrimRight(strings.TrimSpace(e.LoginMetadata.IssuerURL), "/")
-		e.LoginMetadata.TenantURL = strings.TrimRight(strings.TrimSpace(e.LoginMetadata.TenantURL), "/")
-		if !isValidHTTPSURL(e.LoginMetadata.IssuerURL) || !isValidHTTPSURL(e.LoginMetadata.TenantURL) {
+		issuer, issErr := netguard.IssuerURL(e.LoginMetadata.IssuerURL)
+		tenant, tenErr := netguard.TenantURL(e.LoginMetadata.TenantURL)
+		if issErr != nil || tenErr != nil {
 			continue
 		}
+		e.LoginMetadata.IssuerURL, e.LoginMetadata.TenantURL = issuer, tenant
 		out = append(out, e)
 	}
 	return out, nil

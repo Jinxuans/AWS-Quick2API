@@ -51,7 +51,7 @@ type requestDetail struct {
 func getDetail(t *testing.T, srv *Server, id string) (int, requestDetail, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/admin/requests/detail?id="+id, nil)
-	req.Header.Set("Authorization", "Bearer "+srv.cfg.APIKeys[0])
+	req.Header.Set("Authorization", "Bearer "+srv.cfg.AdminAPIKeys[0])
 	recorder := httptest.NewRecorder()
 	srv.ServeHTTP(recorder, req)
 	var detail requestDetail
@@ -147,7 +147,7 @@ func TestRequestDetailJoinsRequestsAndRuntimeLogs(t *testing.T) {
 
 	status := httptest.NewRecorder()
 	statusReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
-	statusReq.Header.Set("Authorization", "Bearer "+srv.cfg.APIKeys[0])
+	statusReq.Header.Set("Authorization", "Bearer "+srv.cfg.AdminAPIKeys[0])
 	srv.ServeHTTP(status, statusReq)
 	if !strings.Contains(status.Body.String(), `"request_log":true`) {
 		t.Fatalf("status must tell the console that details exist: %s", status.Body.String())

@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -45,7 +46,7 @@ type responsesParsed struct {
 	request chat.Request
 	effort  string
 	stream  bool
-	custom  map[string]bool
+	tools   responsesToolNames
 	echo    map[string]any
 	// reasoning: the client asked for reasoning summaries; encrypted: it also
 	// wants encrypted_content so it can replay the items statelessly.
@@ -127,7 +128,7 @@ func rawString(value string) json.RawMessage {
 func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 	parsed := responsesParsed{
 		stream: request.Stream,
-		custom: make(map[string]bool),
+		tools:  make(responsesToolNames),
 		echo:   map[string]any{},
 	}
 	if request.Reasoning != nil {
@@ -154,25 +155,32 @@ func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 	}
 
 	var tools []chat.Tool
-	seenTools := make(map[string]bool)
-	addTools := func(raws []json.RawMessage) {
+	// declared holds the flat names already sent upstream; history items
+	// register identities too, but only declarations become tools.
+	declared := make(map[string]bool)
+	addTools := func(raws []json.RawMessage) error {
 		for _, raw := range raws {
-			tool, freeform, ok := responsesTool(raw)
-			if !ok || seenTools[tool.Name] {
-				continue
+			converted, err := responsesTool(raw, "", parsed.tools)
+			if err != nil {
+				return err
 			}
-			seenTools[tool.Name] = true
-			tools = append(tools, tool)
-			if freeform {
-				parsed.custom[tool.Name] = true
+			for _, tool := range converted {
+				if declared[tool.Name] {
+					continue
+				}
+				declared[tool.Name] = true
+				tools = append(tools, tool)
 			}
 		}
+		return nil
 	}
-	addTools(request.Tools)
+	if err := addTools(request.Tools); err != nil {
+		return responsesParsed{}, err
+	}
 
-	messages, images, customErr := responsesInput(request.Input, addTools, parsed.custom)
-	if customErr != nil {
-		return responsesParsed{}, customErr
+	messages, images, err := responsesInput(request.Input, addTools, parsed.tools)
+	if err != nil {
+		return responsesParsed{}, err
 	}
 	parsed.request.System = system
 	parsed.request.Messages = chat.Normalize(messages)
@@ -208,8 +216,9 @@ func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 }
 
 // responsesInput converts input items into messages. Tools delivered through an
-// `additional_tools` item are registered through addTools.
-func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custom map[string]bool) ([]chat.Message, []chat.Image, error) {
+// `additional_tools` item are registered through addTools; replayed tool calls
+// register their identity in names and carry its flat upstream name.
+func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage) error, names responsesToolNames) ([]chat.Message, []chat.Image, error) {
 	if len(raw) == 0 {
 		return nil, nil, fmt.Errorf("input is required")
 	}
@@ -233,6 +242,7 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 			Role      string            `json:"role"`
 			Content   json.RawMessage   `json:"content"`
 			Name      string            `json:"name"`
+			Namespace string            `json:"namespace"`
 			CallID    string            `json:"call_id"`
 			ID        string            `json:"id"`
 			Input     json.RawMessage   `json:"input"`
@@ -245,7 +255,9 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 		}
 		switch item.Type {
 		case "additional_tools":
-			addTools(item.Tools)
+			if err := addTools(item.Tools); err != nil {
+				return nil, nil, err
+			}
 		case "message", "":
 			role := strings.ToLower(strings.TrimSpace(item.Role))
 			if role == "" {
@@ -286,15 +298,21 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 			if name == "" || callID == "" {
 				continue
 			}
+			custom := item.Type == "custom_tool_call"
+			flat, err := names.register(responsesToolIdentity{
+				namespace: responsesNamespace(item.Namespace), name: name, custom: custom,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
 			var input json.RawMessage
-			if item.Type == "custom_tool_call" {
+			if custom {
 				var rawInput string
 				if err := json.Unmarshal(item.Input, &rawInput); err != nil {
 					rawInput = strings.Trim(string(item.Input), `"`)
 				}
 				encoded, _ := json.Marshal(map[string]any{"input": rawInput})
 				input = encoded
-				custom[name] = true
 			} else if len(item.Arguments) > 0 && string(item.Arguments) != "null" {
 				input = functionArguments(item.Arguments)
 			} else {
@@ -304,7 +322,7 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage), custo
 				input = json.RawMessage("{}")
 			}
 			messages = append(messages, chat.Message{Role: "assistant", Blocks: []chat.Block{{
-				Type: "tool_use", ID: callID, Name: name, Input: input,
+				Type: "tool_use", ID: callID, Name: flat, Input: input,
 			}}})
 			lastUserImages = nil
 		case "function_call_output", "custom_tool_call_output":
@@ -488,37 +506,153 @@ func responsesOutput(raw json.RawMessage, imageIndex *int) []chat.Block {
 	return blocks
 }
 
-func responsesTool(raw json.RawMessage) (chat.Tool, bool, bool) {
+// responsesToolIdentity is a tool as the Responses client declared it.
+type responsesToolIdentity struct {
+	namespace string
+	name      string
+	custom    bool
+}
+
+// responsesToolNames maps each flat upstream tool name to the Responses
+// identity it stands for. Quick only takes plain functions with simple names,
+// so namespaced and freeform tools are flattened on the way in and their calls
+// restored to the client's name, namespace and item type on the way out.
+type responsesToolNames map[string]responsesToolIdentity
+
+func (n responsesToolNames) register(identity responsesToolIdentity) (string, error) {
+	flat := responsesFlatName(identity.namespace, identity.name)
+	if existing, ok := n[flat]; ok {
+		if existing != identity {
+			return "", fmt.Errorf("tool names collide after conversion: %s", flat)
+		}
+		return flat, nil
+	}
+	n[flat] = identity
+	return flat, nil
+}
+
+// original returns the client identity for an upstream tool name; names this
+// request never declared pass through as plain functions.
+func (n responsesToolNames) original(flat string) responsesToolIdentity {
+	if identity, ok := n[flat]; ok {
+		return identity
+	}
+	return responsesToolIdentity{name: flat}
+}
+
+// responsesTopLevelNamespace is the namespace OpenAI uses for ordinary
+// top-level tools; calls in it are plain function calls.
+const responsesTopLevelNamespace = "functions"
+
+func responsesNamespace(namespace string) string {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == responsesTopLevelNamespace {
+		return ""
+	}
+	return namespace
+}
+
+// responsesFlatName builds an upstream tool name matching
+// ^[a-zA-Z0-9_-]{1,64}$. Lossy rewrites get a hash suffix so distinct
+// identities stay distinct. Naming follows QuickWay (MIT) so both gateways
+// expose the same names.
+func responsesFlatName(namespace, name string) string {
+	joined := name
+	if namespace != "" {
+		if strings.HasSuffix(namespace, "_") {
+			joined = namespace + name
+		} else {
+			joined = namespace + "__" + name
+		}
+	}
+	clean := strings.Map(func(c rune) rune {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
+			return c
+		}
+		return '_'
+	}, joined)
+	if clean == joined && clean != "" && len(clean) <= 64 {
+		return clean
+	}
+	sum := sha256.Sum256([]byte(joined))
+	return clean[:min(len(clean), 55)] + "_" + hex.EncodeToString(sum[:])[:8]
+}
+
+const customToolInputHint = "Put the raw tool input in the `input` string as plain text, not JSON-encoded."
+
+// responsesTool converts one Responses tool definition into flat upstream
+// tools, registering each identity in names. Hosted tools (web search, image
+// generation, shell, ...) are executed by OpenAI, not by this gateway, and are
+// left out.
+func responsesTool(raw json.RawMessage, namespace string, names responsesToolNames) ([]chat.Tool, error) {
 	var tool struct {
-		Type        string          `json:"type"`
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		Parameters  json.RawMessage `json:"parameters"`
+		Type        string            `json:"type"`
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		Parameters  json.RawMessage   `json:"parameters"`
+		Format      json.RawMessage   `json:"format"`
+		Tools       []json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(raw, &tool); err != nil || strings.TrimSpace(tool.Name) == "" {
-		return chat.Tool{}, false, false
+		return nil, nil
 	}
+	name := strings.TrimSpace(tool.Name)
 	switch tool.Type {
 	case "function":
+		flat, err := names.register(responsesToolIdentity{namespace: namespace, name: name})
+		if err != nil {
+			return nil, err
+		}
 		schema := tool.Parameters
 		if len(schema) == 0 || !json.Valid(schema) {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
-		return chat.Tool{Name: tool.Name, Description: tool.Description, Schema: schema}, false, true
+		return []chat.Tool{{Name: flat, Description: tool.Description, Schema: schema}}, nil
 	case "custom":
+		flat, err := names.register(responsesToolIdentity{namespace: namespace, name: name, custom: true})
+		if err != nil {
+			return nil, err
+		}
 		schema := json.RawMessage(`{"type":"object","properties":{"input":{"type":"string","description":"Raw tool input as plain text"}},"required":["input"]}`)
 		description := tool.Description
 		if !strings.Contains(description, "plain text") {
-			description = strings.TrimSpace(description + "\nPut the raw tool input in the `input` string as plain text, not JSON-encoded.")
+			description = strings.TrimSpace(description + "\n" + customToolInputHint)
 		}
-		return chat.Tool{Name: tool.Name, Description: description, Schema: schema}, true, true
+		// Quick cannot constrain decoding, so a grammar is the model's to follow.
+		var format struct {
+			Type       string `json:"type"`
+			Syntax     string `json:"syntax"`
+			Definition string `json:"definition"`
+		}
+		if json.Unmarshal(tool.Format, &format) == nil && format.Type == "grammar" {
+			syntax := format.Syntax
+			if syntax == "" {
+				syntax = "lark"
+			}
+			description += fmt.Sprintf("\nThe input must match this %s grammar exactly:\n```\n%s\n```", syntax, format.Definition)
+		}
+		return []chat.Tool{{Name: flat, Description: description, Schema: schema}}, nil
+	case "namespace":
+		if namespace != "" {
+			return nil, fmt.Errorf("namespaces cannot be nested")
+		}
+		inner := responsesNamespace(name)
+		var out []chat.Tool
+		for _, nested := range tool.Tools {
+			converted, err := responsesTool(nested, inner, names)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, converted...)
+		}
+		return out, nil
 	default:
-		// Hosted tools (web search, image generation, shell, ...) are executed
-		// by OpenAI, not by this gateway.
-		return chat.Tool{}, false, false
+		return nil, nil
 	}
 }
 
+// responsesToolChoice names tools by their flat upstream name, the name they
+// were registered under.
 func responsesToolChoice(raw json.RawMessage) chat.ToolChoice {
 	if len(raw) == 0 || string(raw) == "null" {
 		return chat.ToolChoice{Mode: chat.ChoiceAuto}
@@ -535,15 +669,14 @@ func responsesToolChoice(raw json.RawMessage) chat.ToolChoice {
 		}
 	}
 	var object struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
+		Type      string `json:"type"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
 	}
 	if err := json.Unmarshal(raw, &object); err == nil {
-		if object.Type == "function" && object.Name != "" {
-			return chat.ToolChoice{Mode: chat.ChoiceNamed, Name: object.Name}
-		}
-		if object.Type == "custom" && object.Name != "" {
-			return chat.ToolChoice{Mode: chat.ChoiceNamed, Name: object.Name}
+		name := strings.TrimSpace(object.Name)
+		if (object.Type == "function" || object.Type == "custom") && name != "" {
+			return chat.ToolChoice{Mode: chat.ChoiceNamed, Name: responsesFlatName(responsesNamespace(object.Namespace), name)}
 		}
 	}
 	return chat.ToolChoice{Mode: chat.ChoiceAuto}
@@ -631,7 +764,7 @@ type responsesStreamSink struct {
 	id          string
 	created     int64
 	model       string
-	custom      map[string]bool
+	tools       responsesToolNames
 	echo        map[string]any
 	reasoning   bool
 	encrypted   bool
@@ -661,7 +794,7 @@ func (r *responsesStreamSink) emit(name string, payload map[string]any) {
 
 func newResponsesStreamSink(out *sseWriter, id string, created int64, model string, parsed responsesParsed) *responsesStreamSink {
 	return &responsesStreamSink{
-		out: out, id: id, created: created, model: model, custom: parsed.custom, echo: parsed.echo,
+		out: out, id: id, created: created, model: model, tools: parsed.tools, echo: parsed.echo,
 		reasoning: parsed.reasoning, encrypted: parsed.encrypted,
 	}
 }
@@ -809,51 +942,61 @@ func (r *responsesStreamSink) Tool(tool *quick.ToolUse) {
 	r.closeReasoning()
 	r.closeMessage()
 	index := r.outputIndex
-	if r.custom[tool.Name] {
-		input := customToolInput(tool.Input)
-		itemID := responseID("ctc_")
-		item := map[string]any{
-			"type": "custom_tool_call", "id": itemID, "call_id": tool.ID,
-			"name": tool.Name, "input": input, "status": "in_progress",
-		}
+	item := responsesCallItem(*tool, r.tools)
+	item["status"] = "in_progress"
+	if item["type"] == "function_call" {
+		arguments := item["arguments"]
+		item["arguments"] = ""
 		r.emit("response.output_item.added", map[string]any{
 			"type": "response.output_item.added", "output_index": index, "item": item,
 		})
-		item["status"] = "completed"
-		r.emit("response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "output_index": index, "item": item,
+		r.emit("response.function_call_arguments.delta", map[string]any{
+			"type": "response.function_call_arguments.delta", "item_id": item["id"],
+			"output_index": index, "delta": arguments,
 		})
-		r.outputs = append(r.outputs, item)
-		r.outputIndex = index + 1
-		return
+		r.emit("response.function_call_arguments.done", map[string]any{
+			"type": "response.function_call_arguments.done", "item_id": item["id"],
+			"output_index": index, "arguments": arguments,
+		})
+		item["arguments"] = arguments
+	} else {
+		r.emit("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": index, "item": item,
+		})
 	}
-	itemID := responseID("fc_")
-	arguments := string(tool.Input)
-	if arguments == "" {
-		arguments = "{}"
-	}
-	item := map[string]any{
-		"type": "function_call", "id": itemID, "call_id": tool.ID,
-		"name": tool.Name, "arguments": "", "status": "in_progress",
-	}
-	r.emit("response.output_item.added", map[string]any{
-		"type": "response.output_item.added", "output_index": index, "item": item,
-	})
-	r.emit("response.function_call_arguments.delta", map[string]any{
-		"type": "response.function_call_arguments.delta", "item_id": itemID,
-		"output_index": index, "delta": arguments,
-	})
-	r.emit("response.function_call_arguments.done", map[string]any{
-		"type": "response.function_call_arguments.done", "item_id": itemID,
-		"output_index": index, "arguments": arguments,
-	})
-	item["arguments"] = arguments
 	item["status"] = "completed"
 	r.emit("response.output_item.done", map[string]any{
 		"type": "response.output_item.done", "output_index": index, "item": item,
 	})
 	r.outputs = append(r.outputs, item)
 	r.outputIndex = index + 1
+}
+
+// responsesCallItem renders an upstream tool call under the identity the
+// client declared: a custom_tool_call carries the raw text input, a
+// function_call its JSON arguments, and either keeps its namespace.
+func responsesCallItem(tool quick.ToolUse, names responsesToolNames) map[string]any {
+	identity := names.original(tool.Name)
+	var item map[string]any
+	if identity.custom {
+		item = map[string]any{
+			"type": "custom_tool_call", "id": responseID("ctc_"), "call_id": tool.ID,
+			"name": identity.name, "input": customToolInput(tool.Input), "status": "completed",
+		}
+	} else {
+		arguments := string(tool.Input)
+		if arguments == "" {
+			arguments = "{}"
+		}
+		item = map[string]any{
+			"type": "function_call", "id": responseID("fc_"), "call_id": tool.ID,
+			"name": identity.name, "arguments": arguments, "status": "completed",
+		}
+	}
+	if identity.namespace != "" {
+		item["namespace"] = identity.namespace
+	}
+	return item
 }
 
 func (r *responsesStreamSink) Usage(usage *quick.TurnUsage) { r.usage = usage }
@@ -890,7 +1033,7 @@ type responsesJSONSink struct {
 	id        string
 	created   int64
 	model     string
-	custom    map[string]bool
+	tools     responsesToolNames
 	echo      map[string]any
 	reasoning bool
 	encrypted bool
@@ -900,7 +1043,7 @@ type responsesJSONSink struct {
 
 func newResponsesJSONSink(w http.ResponseWriter, id string, created int64, model string, parsed responsesParsed) *responsesJSONSink {
 	return &responsesJSONSink{
-		w: w, id: id, created: created, model: model, custom: parsed.custom, echo: parsed.echo,
+		w: w, id: id, created: created, model: model, tools: parsed.tools, echo: parsed.echo,
 		reasoning: parsed.reasoning, encrypted: parsed.encrypted,
 	}
 }
@@ -935,22 +1078,7 @@ func (r *responsesJSONSink) Finish(reason string) {
 				"content": []any{map[string]any{"type": "output_text", "text": part.buffer.String(), "annotations": []any{}}},
 			})
 		case "tool":
-			tool := part.call
-			if r.custom[tool.Name] {
-				outputs = append(outputs, map[string]any{
-					"type": "custom_tool_call", "id": responseID("ctc_"), "call_id": tool.ID,
-					"name": tool.Name, "input": customToolInput(tool.Input), "status": "completed",
-				})
-				continue
-			}
-			arguments := string(tool.Input)
-			if arguments == "" {
-				arguments = "{}"
-			}
-			outputs = append(outputs, map[string]any{
-				"type": "function_call", "id": responseID("fc_"), "call_id": tool.ID,
-				"name": tool.Name, "arguments": arguments, "status": "completed",
-			})
+			outputs = append(outputs, responsesCallItem(part.call, r.tools))
 		}
 	}
 	status := "completed"

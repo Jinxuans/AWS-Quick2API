@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,7 @@ func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
 	t.Cleanup(manager.Close)
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test"}
+	cfg.AdminAPIKeys = []string{"sk-test-admin"}
 	cfg.SSEKeepAliveSec = -1
 	cfg.AccountsFile = accounts
 	return New(cfg, store, manager)
@@ -233,6 +235,31 @@ func TestStickyConversationSkipsCoolingAccount(t *testing.T) {
 	defer stub.mu.Unlock()
 	if stub.dials != 2 {
 		t.Fatalf("expected a new connection rather than reusing the cooled account's session, got %d dials", stub.dials)
+	}
+}
+
+// With every account cooling down, the client learns when the earliest one
+// frees up instead of retrying blindly.
+func TestAllAccountsCoolingReturnsRetryAfter(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { complete(ws, "ok") }
+	srv.store.MarkCooldownWithKind("a1", auth.CooldownMonthlyQuota, 72*time.Hour, "monthly quota exhausted")
+	srv.store.MarkCooldownWithKind("a2", auth.CooldownRateLimited, 90*time.Second, "throttled")
+
+	for _, stream := range []bool{false, true} {
+		body := `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"one"}]}`
+		if stream {
+			body = strings.Replace(body, `{`, `{"stream":true,`, 1)
+		}
+		w := postAPI(srv, "/v1/chat/completions", body)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"code":"rate_limit_exceeded"`) {
+			t.Fatalf("stream=%v: expected a 429 rate limit error, got %d %s", stream, w.Code, w.Body.String())
+		}
+		secs, err := strconv.Atoi(w.Header().Get("Retry-After"))
+		if err != nil || secs < 85 || secs > 90 {
+			t.Fatalf("stream=%v: expected Retry-After to count down a2's 90s cooldown, got %q", stream, w.Header().Get("Retry-After"))
+		}
 	}
 }
 

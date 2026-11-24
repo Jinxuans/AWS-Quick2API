@@ -24,6 +24,7 @@ import (
 
 	"quick2api/internal/auth"
 	"quick2api/internal/config"
+	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 )
 
@@ -139,17 +140,29 @@ func ParseDiscoveryCallback(rawInput string) (DiscoveryParams, error) {
 		// User pasted a direct https://<cell>.dp.appintegrations... tenant_url.
 		out.TenantURL = "https://" + u.Host
 	}
-	if out.TenantURL != "" && !strings.Contains(out.TenantURL, "://") {
+	if out.TenantURL == "" {
+		return DiscoveryParams{}, errors.New("callback URL does not contain a tenant_url (make sure you copied the full 127.0.0.1 redirect URL after signing in on quick.aws.com)")
+	}
+	if !strings.Contains(out.TenantURL, "://") {
 		out.TenantURL = "https://" + out.TenantURL
 	}
-	if parsedT, err := url.Parse(out.TenantURL); err != nil || parsedT.Scheme != "https" || parsedT.Host == "" {
-		return DiscoveryParams{}, errors.New("callback URL does not contain a valid https:// tenant_url (make sure you copied the full 127.0.0.1 redirect URL after signing in on quick.aws.com)")
+	tenant, err := netguard.TenantURL(out.TenantURL)
+	if err != nil {
+		return DiscoveryParams{}, err
 	}
+	out.TenantURL = tenant
 	if out.IssuerURL == "" && out.IDCInstanceID != "" {
 		out.IssuerURL = "https://identitycenter.amazonaws.com/" + out.IDCInstanceID
 	}
+	if out.IssuerURL != "" {
+		if out.IssuerURL, err = netguard.IssuerURL(out.IssuerURL); err != nil {
+			return DiscoveryParams{}, err
+		}
+	}
 	if out.Region == "" {
 		out.Region = InferRegionFromTenantURL(out.TenantURL)
+	} else if err := netguard.Region(out.Region); err != nil {
+		return DiscoveryParams{}, err
 	}
 	return out, nil
 }
@@ -165,7 +178,7 @@ func InferRegionFromTenantURL(tenantURL string) string {
 		if len(p) >= 9 && strings.Count(p, "-") == 2 &&
 			(strings.HasPrefix(p, "us-") || strings.HasPrefix(p, "eu-") || strings.HasPrefix(p, "ap-") ||
 				strings.HasPrefix(p, "ca-") || strings.HasPrefix(p, "sa-") || strings.HasPrefix(p, "me-") ||
-				strings.HasPrefix(p, "af-")) {
+				strings.HasPrefix(p, "af-")) && netguard.Region(p) == nil {
 			return p
 		}
 	}
@@ -190,8 +203,8 @@ func discoverIssuerFromAccountsFile(path, tenantURL string) (string, bool) {
 		if a == nil || !strings.EqualFold(strings.TrimRight(strings.TrimSpace(a.TenantURL), "/"), tenantURL) {
 			continue
 		}
-		iss := strings.TrimRight(strings.TrimSpace(a.IssuerURL), "/")
-		if !isValidHTTPSURL(iss) {
+		iss, err := netguard.IssuerURL(a.IssuerURL)
+		if err != nil {
 			continue
 		}
 		if found != "" && !strings.EqualFold(found, iss) {
@@ -279,17 +292,23 @@ func RunLogin(args []string) error {
 			}
 		}
 	}
-	if parsed, err := url.Parse(tURL); err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
-		return errors.New("invalid tenant_url: must be a valid https:// URL")
+	var err error
+	if tURL, err = netguard.TenantURL(tURL); err != nil {
+		return err
 	}
-	if issuer != "" && !isValidHTTPSURL(issuer) {
-		return errors.New("invalid issuer_url: must be a valid https:// URL")
+	if issuer != "" {
+		if issuer, err = netguard.IssuerURL(issuer); err != nil {
+			return err
+		}
 	}
 	if reg == "" {
 		reg = InferRegionFromTenantURL(tURL)
 	}
 	if reg == "" {
 		reg = "us-east-1"
+	}
+	if err := netguard.Region(reg); err != nil {
+		return err
 	}
 	if issuer == "" {
 		if discovered, ok := discoverIssuerFromAccountsFile(targetAccounts, tURL); ok {

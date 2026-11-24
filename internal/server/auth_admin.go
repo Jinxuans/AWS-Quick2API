@@ -216,23 +216,35 @@ func isHTTPSRequest(r *http.Request) bool {
 	return isLoopbackRemote(r.RemoteAddr) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
-func (s *Server) hasValidAPIKey(r *http.Request) bool {
-	if len(s.cfg.APIKeys) == 0 {
+// requestAPIKey is the key a client presented: OpenAI-style Bearer or
+// Anthropic-style x-api-key.
+func requestAPIKey(r *http.Request) string {
+	if got := extractBearer(r.Header.Get("Authorization")); got != "" {
+		return got
+	}
+	return strings.TrimSpace(r.Header.Get("x-api-key"))
+}
+
+// keyListed reports whether got is one of keys in constant time per key. An
+// empty list admits nothing: every caller fails closed.
+func keyListed(got string, keys []string) bool {
+	if got == "" {
 		return false
 	}
-	got := extractBearer(r.Header.Get("Authorization"))
-	if got == "" {
-		got = strings.TrimSpace(r.Header.Get("x-api-key"))
-	}
-	if got == "" {
-		return false
-	}
-	for _, k := range s.cfg.APIKeys {
-		if subtle.ConstantTimeCompare([]byte(got), []byte(k)) == 1 {
-			return true
+	ok := false
+	for _, k := range keys {
+		if k != "" && subtle.ConstantTimeCompare([]byte(got), []byte(k)) == 1 {
+			ok = true
 		}
 	}
-	return false
+	return ok
+}
+
+// hasAdminAPIKey admits scripted admin calls. Only admin_api_keys count:
+// inference keys are handed to every API client and must not manage the
+// gateway.
+func (s *Server) hasAdminAPIKey(r *http.Request) bool {
+	return keyListed(requestAPIKey(r), s.cfg.AdminAPIKeys)
 }
 
 func (s *Server) sessionFromRequest(r *http.Request) (username string, rawToken string, ok bool) {
@@ -258,11 +270,11 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		if s.hasValidAPIKey(r) {
+		if s.hasAdminAPIKey(r) {
 			next(w, r)
 			return
 		}
-		writeOpenAIError(w, http.StatusUnauthorized, "admin_auth_required", "authentication_error", "Administrator sign-in or valid API key required.")
+		writeOpenAIError(w, http.StatusUnauthorized, "admin_auth_required", "authentication_error", "Administrator sign-in or valid admin API key required.")
 	}
 }
 
@@ -381,7 +393,7 @@ func (s *Server) handleAdminAuthMe(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if s.hasValidAPIKey(r) {
+	if s.hasAdminAPIKey(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
 			"username":      s.adminAuth.username,

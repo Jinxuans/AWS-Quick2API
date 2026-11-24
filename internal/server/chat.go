@@ -8,7 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
+	"strconv"
 	"time"
 
 	"quick2api/internal/auth"
@@ -155,6 +155,42 @@ func (s *Server) coolDownAfter(acct auth.Account, err error, req string) {
 	}
 }
 
+// cooledDown reports a failure that waiting out an account cooldown resolves.
+// A connection-limit failure is not one: the request already queued for a
+// free connection, and no cooldown tells when the next one frees up.
+func cooledDown(err error) bool {
+	var upstream *quick.UpstreamError
+	return errors.Is(err, auth.ErrAllCoolingDown) ||
+		!quick.IsConnectionLimit(err) && errors.As(err, &upstream) && (upstream.Kind == "rate_limited" || upstream.Kind == "usage_blocked")
+}
+
+// maxRetryAfter caps the retry hint: a monthly cooldown can last days, and a
+// client told to wait that long would miss an administrator resetting it.
+const maxRetryAfter = time.Hour
+
+// retryAfterSeconds is the wait until the earliest account cooldown ends,
+// rounded up to whole seconds within [1s, maxRetryAfter].
+func (s *Server) retryAfterSeconds() int {
+	wait := time.Second
+	if at, ok := s.store.NextAvailable(); ok {
+		wait = max(wait, time.Until(at))
+	}
+	wait = min(wait, maxRetryAfter)
+	return int((wait + time.Second - 1) / time.Second)
+}
+
+// announceRetryAfter tells a throttled client when an account frees up: a
+// Retry-After header while the response status can still change, else a hint
+// in the error message of the already committed stream.
+func (s *Server) announceRetryAfter(out *sseWriter, message string) string {
+	secs := s.retryAfterSeconds()
+	if !out.started {
+		out.w.Header().Set("Retry-After", strconv.Itoa(secs))
+		return message
+	}
+	return fmt.Sprintf("%s (retry after %ds)", message, secs)
+}
+
 type requestIDKey struct{}
 
 // withRequestID carries the gateway's request ID to the turn, so runtime log
@@ -190,7 +226,7 @@ func classifyStartError(err error) (int, string) {
 	case errors.As(err, &upstream) && upstream.Code == "stream_idle_timeout",
 		errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "stream_idle_timeout"
-	case strings.Contains(strings.ToLower(err.Error()), "cooldown"):
+	case errors.Is(err, auth.ErrAllCoolingDown):
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	}
 	return http.StatusBadGateway, "upstream_error"

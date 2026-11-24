@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +33,6 @@ type Server struct {
 	oauthSessions *oauthSessionManager
 	sem           chan struct{}
 	mux           *http.ServeMux
-	imgHTTP       *http.Client
 	convlog       *convlog.Logger // nil when conversation logging is off
 	probeURL      string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	oauthBaseURL  string          // optional sso-oidc override for unit tests
@@ -53,7 +51,6 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		oauthSessions: newOAuthSessionManager(),
 		sem:           make(chan struct{}, cfg.MaxConcurrentTurn),
 		mux:           http.NewServeMux(),
-		imgHTTP:       &http.Client{Timeout: 15 * time.Second},
 		probeURL:      "https://api.ipify.org?format=json",
 	}
 	uiHandler := webui.Handler()
@@ -133,24 +130,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// withAuth requires an inference key. Startup always configures one
+// (EnsureAPIKey), so a Server without keys admits nobody rather than everyone;
+// admin_api_keys are a separate set and do not open /v1.
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if len(s.cfg.APIKeys) > 0 {
-			got := extractBearer(r.Header.Get("Authorization"))
-			if got == "" {
-				got = strings.TrimSpace(r.Header.Get("x-api-key"))
-			}
-			ok := false
-			for _, k := range s.cfg.APIKeys {
-				if subtle.ConstantTimeCompare([]byte(got), []byte(k)) == 1 {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "authentication_error", "Invalid or missing API key.")
-				return
-			}
+		if !keyListed(requestAPIKey(r), s.cfg.APIKeys) {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "authentication_error", "Invalid or missing API key.")
+			return
 		}
 		next(w, r)
 	}

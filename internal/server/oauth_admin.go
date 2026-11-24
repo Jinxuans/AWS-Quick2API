@@ -15,6 +15,7 @@ import (
 
 	"quick2api/internal/auth"
 	"quick2api/internal/cli"
+	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 	"quick2api/internal/quick"
 )
@@ -144,16 +145,14 @@ func matchPoolMetaForTenant(accounts []auth.Account, tenantURL string) (issuer s
 		if !strings.EqualFold(strings.TrimRight(strings.TrimSpace(a.TenantURL), "/"), tenant) {
 			continue
 		}
-		if iss := strings.TrimRight(strings.TrimSpace(a.IssuerURL), "/"); iss != "" {
-			if u, err := url.Parse(iss); err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != "" {
-				if foundIssuer != "" && !strings.EqualFold(foundIssuer, iss) {
-					issuerConflict = true
-				} else {
-					foundIssuer = iss
-				}
+		if iss, err := netguard.IssuerURL(a.IssuerURL); err == nil {
+			if foundIssuer != "" && !strings.EqualFold(foundIssuer, iss) {
+				issuerConflict = true
+			} else {
+				foundIssuer = iss
 			}
 		}
-		if reg := strings.TrimSpace(a.Region); reg != "" {
+		if reg := strings.TrimSpace(a.Region); reg != "" && netguard.Region(reg) == nil {
 			if foundRegion != "" && !strings.EqualFold(foundRegion, reg) {
 				regionConflict = true
 			} else {
@@ -234,10 +233,12 @@ func (s *Server) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request) {
 	region := strings.TrimSpace(req.Region)
 	issuer := strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
 	if issuer != "" {
-		if parsedIss, err := url.Parse(issuer); err != nil || !strings.EqualFold(parsedIss.Scheme, "https") || parsedIss.Host == "" {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_issuer_url", "invalid_request_error", "issuer_url must be a valid https:// URL.")
+		canonIssuer, err := netguard.IssuerURL(issuer)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_issuer_url", "invalid_request_error", err.Error())
 			return
 		}
+		issuer = canonIssuer
 	}
 
 	if discRaw := strings.TrimSpace(req.DiscoveryCallbackURL); discRaw != "" {
@@ -264,10 +265,16 @@ func (s *Server) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if parsed, err := url.Parse(tenantURL); err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+	if tenantURL == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", "A valid https:// tenant_url (or discovery_callback_url from quick.aws.com) is required.")
 		return
 	}
+	canonTenant, err := netguard.TenantURL(tenantURL)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", err.Error())
+		return
+	}
+	tenantURL = canonTenant
 
 	poolIssuer, poolRegion := matchPoolMetaForTenant(snapshot, tenantURL)
 	if issuer == "" && poolIssuer != "" {
@@ -289,6 +296,10 @@ func (s *Server) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if region == "" {
 		region = "us-east-1"
+	}
+	if err := netguard.Region(region); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_region", "invalid_request_error", err.Error())
+		return
 	}
 	port := req.CallbackPort
 	if port == 0 {
@@ -429,6 +440,14 @@ func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request
 		writeOpenAIError(w, http.StatusBadRequest, "missing_code", "invalid_request_error", "Callback URL is missing the authorization `code` parameter.")
 		return
 	}
+	if overrideTenant != "" {
+		canon, err := netguard.TenantURL(overrideTenant)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", err.Error())
+			return
+		}
+		overrideTenant = canon
+	}
 
 	sess, reason := s.oauthSessions.acquire(state, time.Now())
 	if reason != "" {
@@ -452,9 +471,7 @@ func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request
 
 	tenantURL := sess.tenantURL
 	if overrideTenant != "" {
-		if parsed, err := url.Parse(overrideTenant); err == nil && parsed.Scheme == "https" && parsed.Host != "" {
-			tenantURL = overrideTenant
-		}
+		tenantURL = overrideTenant
 	}
 
 	tr, err := netproxy.NewTransport(nil, sess.effProxy)
@@ -580,6 +597,10 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 			writeOpenAIError(w, http.StatusBadRequest, "missing_tokens", "invalid_request_error", fmt.Sprintf("Account %s missing access_token and refresh_token.", a.ID))
 			return
 		}
+		if err := guardAccountEndpoints(&a); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_account_endpoint", "invalid_request_error", fmt.Sprintf("Account %s: %v.", a.ID, err))
+			return
+		}
 		if overrideProxy != "" {
 			a.ProxyURL = overrideProxy
 		}
@@ -614,6 +635,25 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 		"updated":  updated,
 		"accounts": s.store.Statuses(),
 	})
+}
+
+// guardAccountEndpoints canonicalizes an imported account's endpoints and rejects any that
+// are not official: tokens are sent to tenant_url and region selects the sso-oidc host.
+func guardAccountEndpoints(a *auth.Account) error {
+	tenant, err := netguard.TenantURL(a.TenantURL)
+	if err != nil {
+		return err
+	}
+	a.TenantURL = tenant
+	if a.IssuerURL != "" {
+		if a.IssuerURL, err = netguard.IssuerURL(a.IssuerURL); err != nil {
+			return err
+		}
+	}
+	if a.Region != "" {
+		return netguard.Region(a.Region)
+	}
+	return nil
 }
 
 func (s *Server) handleAdminAccountToggle(w http.ResponseWriter, r *http.Request) {

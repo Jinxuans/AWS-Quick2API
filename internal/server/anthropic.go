@@ -33,6 +33,9 @@ type anthropicRequest struct {
 type anthropicMessage struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
+	// ClearAt on a system turn limits it to the turns before the next user
+	// message (Claude Code's "next_user_message").
+	ClearAt string `json:"clear_at"`
 }
 
 type anthropicTool struct {
@@ -109,26 +112,35 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 	if len(request.Messages) == 0 {
 		return chat.Request{}, fmt.Errorf("messages must be a non-empty array")
 	}
+	messages, addedTools, images, err := anthropicMessages(request.Messages)
+	if err != nil {
+		return chat.Request{}, err
+	}
 	out := chat.Request{
 		Model:     strings.TrimSpace(request.Model),
 		MaxTokens: request.MaxTokens,
 		System:    anthropicSystem(request.System),
 		Choice:    anthropicToolChoice(request.ToolChoice),
+		Images:    images,
 	}
-	for _, tool := range request.Tools {
-		if tool.Name == "" {
-			continue
+	seenTools := make(map[string]bool)
+	for _, tools := range [][]anthropicTool{request.Tools, addedTools} {
+		for _, tool := range tools {
+			if tool.Name == "" || seenTools[tool.Name] {
+				continue
+			}
+			if tool.Type != "" && tool.Type != "custom" {
+				// Quick's server-side tools (web search and friends) cannot be
+				// executed by this client; leave them out.
+				continue
+			}
+			seenTools[tool.Name] = true
+			schema := tool.InputSchema
+			if len(schema) == 0 || !json.Valid(schema) {
+				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			out.Tools = append(out.Tools, chat.Tool{Name: tool.Name, Description: tool.Description, Schema: schema})
 		}
-		if tool.Type != "" && tool.Type != "custom" {
-			// Quick's server-side tools (web search and friends) cannot be
-			// executed by this client; leave them out.
-			continue
-		}
-		schema := tool.InputSchema
-		if len(schema) == 0 || !json.Valid(schema) {
-			schema = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		out.Tools = append(out.Tools, chat.Tool{Name: tool.Name, Description: tool.Description, Schema: schema})
 	}
 	if len(out.Tools) == 0 && (out.Choice.Mode == chat.ChoiceRequired || out.Choice.Mode == chat.ChoiceNamed) {
 		out.Choice = chat.ToolChoice{Mode: chat.ChoiceAuto}
@@ -136,30 +148,144 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 	if out.Choice.Mode == chat.ChoiceNone {
 		out.Tools = nil
 	}
-
-	imageIndex := 0
-	for position, message := range request.Messages {
-		role := strings.ToLower(strings.TrimSpace(message.Role))
-		if role != "user" && role != "assistant" {
-			return chat.Request{}, fmt.Errorf("invalid message role %q", message.Role)
-		}
-		blocks, images, err := anthropicBlocks(role, message.Content, &imageIndex)
-		if err != nil {
-			return chat.Request{}, err
-		}
-		if position == len(request.Messages)-1 && role == "user" {
-			out.Images = images
-		}
-		if len(blocks) == 0 {
-			continue
-		}
-		out.Messages = append(out.Messages, chat.Message{Role: role, Blocks: blocks})
-	}
-	out.Messages = chat.Normalize(out.Messages)
+	out.Messages = chat.Normalize(messages)
 	if len(out.Messages) == 0 {
 		return chat.Request{}, fmt.Errorf("messages must contain text, images or tool results")
 	}
 	return out, nil
+}
+
+// anthropicMessages converts the conversation and returns the images of the
+// latest user turn plus tools announced inside it.
+//
+// Claude Code sends mid-conversation `system` turns. They become
+// <system-reminder> text in the adjacent user turn, the form Claude Code used
+// before system turns existed (folding follows QuickWay, MIT). Folding them
+// into the system prompt instead would change it every turn and defeat
+// session reuse.
+func anthropicMessages(source []anthropicMessage) ([]chat.Message, []anthropicTool, []chat.Image, error) {
+	// laterUser[i]: a user turn follows message i.
+	laterUser := make([]bool, len(source))
+	seenUser := false
+	for i := len(source) - 1; i >= 0; i-- {
+		laterUser[i] = seenUser
+		seenUser = seenUser || strings.EqualFold(strings.TrimSpace(source[i].Role), "user")
+	}
+	messages := make([]chat.Message, 0, len(source))
+	var addedTools []anthropicTool
+	var images []chat.Image
+	// pending holds reminders from system turns that followed an assistant
+	// turn; they open the next user turn, after its tool results.
+	var pending []chat.Block
+	imageIndex := 0
+	for i, message := range source {
+		role := strings.ToLower(strings.TrimSpace(message.Role))
+		switch role {
+		case "system":
+			if message.ClearAt == "next_user_message" && laterUser[i] {
+				continue
+			}
+			blocks, tools := anthropicSystemTurn(message.Content)
+			addedTools = append(addedTools, tools...)
+			if len(blocks) == 0 {
+				continue
+			}
+			if n := len(messages); n > 0 && messages[n-1].Role == "user" {
+				messages = append(messages, chat.Message{Role: "user", Blocks: blocks})
+			} else {
+				pending = append(pending, blocks...)
+			}
+			continue
+		case "user", "assistant":
+		default:
+			return nil, nil, nil, fmt.Errorf("invalid message role %q", message.Role)
+		}
+		blocks, turnImages, err := anthropicBlocks(role, message.Content, &imageIndex)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if role == "assistant" {
+			images = nil
+			if len(blocks) > 0 {
+				messages = append(messages, chat.Message{Role: role, Blocks: blocks})
+			}
+			continue
+		}
+		images = turnImages
+		if len(pending) > 0 {
+			// tool_result blocks must stay first in a user turn; the split
+			// parts merge back into one turn during normalization.
+			at := 0
+			for at < len(blocks) && blocks[at].Type == "tool_result" {
+				at++
+			}
+			if at > 0 {
+				messages = append(messages, chat.Message{Role: role, Blocks: blocks[:at]})
+			}
+			messages = append(messages, chat.Message{Role: role, Blocks: pending})
+			blocks = blocks[at:]
+			pending = nil
+		}
+		if len(blocks) > 0 {
+			messages = append(messages, chat.Message{Role: role, Blocks: blocks})
+		}
+	}
+	if len(pending) > 0 {
+		messages = append(messages, chat.Message{Role: "user", Blocks: pending})
+	}
+	return messages, addedTools, images, nil
+}
+
+// anthropicSystemTurn converts a mid-conversation system turn into reminder
+// text and the tool definitions its tool_addition blocks announce. Tool
+// removals and other first-party system blocks have no equivalent here; tools
+// stay declared for the conversation.
+func anthropicSystemTurn(raw json.RawMessage) ([]chat.Block, []anthropicTool) {
+	var blocks []json.RawMessage
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		encoded, _ := json.Marshal(map[string]string{"type": "text", "text": text})
+		blocks = []json.RawMessage{encoded}
+	} else if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil, nil
+	}
+	var out []chat.Block
+	var tools []anthropicTool
+	for _, rawBlock := range blocks {
+		var block struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Tool struct {
+				Definition anthropicTool `json:"definition"`
+			} `json:"tool"`
+		}
+		if err := json.Unmarshal(rawBlock, &block); err != nil {
+			continue
+		}
+		switch block.Type {
+		case "text":
+			// The run budget Claude Code appends after tool results is client
+			// bookkeeping Quick cannot enforce, and it would change every turn.
+			if strings.TrimSpace(block.Text) == "" || isClientTokenCounter(block.Text) {
+				continue
+			}
+			out = append(out, chat.Block{Type: "text", Text: "<system-reminder>\n" + block.Text + "\n</system-reminder>"})
+		case "tool_addition":
+			if block.Tool.Definition.Name != "" {
+				tools = append(tools, block.Tool.Definition)
+			}
+		}
+	}
+	return out, tools
+}
+
+func isClientTokenCounter(text string) bool {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "<total_tokens>") || !strings.HasSuffix(text, " tokens left</total_tokens>") {
+		return false
+	}
+	count := strings.TrimSuffix(strings.TrimPrefix(text, "<total_tokens>"), " tokens left</total_tokens>")
+	return count != "" && strings.Trim(count, "0123456789") == ""
 }
 
 func anthropicSystem(raw json.RawMessage) string {
@@ -263,7 +389,7 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			// Reasoning is not replayable through Quick's transport, and the
 			// signatures this gateway emits carry no upstream state.
 		case "document":
-			out = append(out, chat.Block{Type: "text", Text: "[document omitted: Quick cloud cannot read documents]"})
+			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
 		default:
 			// Server-tool blocks and other first-party extensions have no
 			// equivalent in this transport.
@@ -342,11 +468,43 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 				continue
 			}
 			out = append(out, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+		case "document":
+			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
 		default:
 			out = append(out, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
 		}
 	}
 	return out
+}
+
+// anthropicDocumentText renders a document whose source is plain text or text
+// blocks; PDFs and file references cannot be read by Quick cloud, so they keep
+// a placeholder.
+func anthropicDocumentText(raw json.RawMessage) string {
+	var block struct {
+		Title  string `json:"title"`
+		Source struct {
+			Type    string          `json:"type"`
+			Data    string          `json:"data"`
+			Content json.RawMessage `json:"content"`
+		} `json:"source"`
+	}
+	var text string
+	if json.Unmarshal(raw, &block) == nil {
+		switch block.Source.Type {
+		case "text":
+			text = block.Source.Data
+		case "content":
+			text = anthropicSystem(block.Source.Content)
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		return "[document omitted: Quick cloud cannot read documents]"
+	}
+	if block.Title != "" {
+		return "[document: " + block.Title + "]\n" + text
+	}
+	return text
 }
 
 func anthropicToolChoice(raw json.RawMessage) chat.ToolChoice {

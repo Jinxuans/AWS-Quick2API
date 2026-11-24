@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -48,6 +49,11 @@ type mockGateway struct {
 	closeFrames int      // normal-closure frames received
 	rejectDials int      // next dials answered with LimitExceededException
 	sockets     map[string]*websocket.Conn
+
+	// Next putOutpost / unregisterOutpost calls that take effect but whose
+	// response fails with HTTP 500, as when the response is lost.
+	failPuts        int
+	failUnregisters int
 
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
 	onToolResult  func(ws *websocket.Conn, payload map[string]any)
@@ -173,11 +179,20 @@ func newMockGateway(t *testing.T) *mockGateway {
 		}
 		g.mu.Lock()
 		response := map[string]any{"status": 200, "body": "{}"}
+		lost := false
 		switch envelope.EventType {
 		case "putOutpost":
 			g.puts = append(g.puts, envelope.EventBody["putOutpost"].(map[string]any))
+			if g.failPuts > 0 {
+				g.failPuts--
+				lost = true
+			}
 		case "unregisterOutpost":
 			g.unregisters++
+			if g.failUnregisters > 0 {
+				g.failUnregisters--
+				lost = true
+			}
 		case "invokeAgent":
 			invoke := envelope.EventBody["invokeAgent"].(map[string]any)
 			path, _ := invoke["path"].(string)
@@ -218,6 +233,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		}
 		g.mu.Unlock()
+		if lost {
+			http.Error(w, "response lost", http.StatusInternalServerError)
+			return
+		}
 		writeTestJSON(w, map[string]any{
 			"eventResponse": map[string]any{
 				envelope.EventType + "Response": response,
@@ -1070,5 +1089,49 @@ func TestConversationToolResultDirectiveImportsFresh(t *testing.T) {
 	}
 	if manager.Sessions() != 1 {
 		t.Fatalf("the superseded session must be closed, pooled=%d", manager.Sessions())
+	}
+}
+
+// A putOutpost whose response is lost may still have created the device, so
+// the failed dial removes it; a failed removal is retried once.
+func TestConversationRemovesDeviceAfterLostRegistration(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.mu.Lock()
+	gateway.failPuts = 1
+	gateway.failUnregisters = 1
+	gateway.mu.Unlock()
+
+	_, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL),
+		toolTurn([]chat.Message{userText("hi")}, []chat.Tool{{Name: "read_file"}}))
+	if err == nil {
+		t.Fatal("turn succeeded although the tool registration failed")
+	}
+	waitFor(t, "the device removal and its retry", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.puts) == 1 && gateway.unregisters == 2
+	})
+}
+
+// An unimportable history is the caller's error on every account: it is
+// refused before a connection is spent on it.
+func TestConversationRejectsUnimportableHistoryBeforeDialing(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	history := []chat.Message{
+		userText("go"),
+		{Role: "assistant", Blocks: []chat.Block{toolUse("t1", "read_file")}},
+		userText("never mind"),
+	}
+	_, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, nil))
+	var invalid *InvalidRequestError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("error = %v, want InvalidRequestError", err)
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.dials != 0 {
+		t.Fatalf("dials = %d, want none for a rejected history", gateway.dials)
 	}
 }

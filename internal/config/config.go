@@ -24,8 +24,13 @@ var localeRe = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
 
 // Config holds runtime settings for quick2api, read from a YAML file.
 type Config struct {
-	ListenAddrs    []string `yaml:"listen_addrs"`
-	APIKeys        []string `yaml:"api_keys"`
+	ListenAddrs []string `yaml:"listen_addrs"`
+	// APIKeys authorize /v1/*. When empty, the key in APIKeyFile is used,
+	// generated on first start.
+	APIKeys []string `yaml:"api_keys"`
+	// AdminAPIKeys authorize scripted /admin/* calls; api_keys never do.
+	AdminAPIKeys   []string `yaml:"admin_api_keys"`
+	APIKeyFile     string   `yaml:"api_key_file"`
 	AdminPassword  string   `yaml:"admin_password"`
 	AccountsFile   string   `yaml:"accounts_file"`
 	ProxyURL       string   `yaml:"proxy_url"`
@@ -50,7 +55,10 @@ type Config struct {
 	DormantTTLSec int `yaml:"dormant_ttl_sec"`
 	// QueueWaitSec is how long a request waits for a free connection when
 	// every account is full; < 0 fails at once.
-	QueueWaitSec     int    `yaml:"queue_wait_sec"`
+	QueueWaitSec int `yaml:"queue_wait_sec"`
+	// QuotaStopPercent cools an account down once its session or monthly
+	// usage reaches this percent, before Quick refuses it; 0 disables.
+	QuotaStopPercent int    `yaml:"quota_stop_percent"`
 	RequestLog       *bool  `yaml:"request_log"`
 	RequestLogDir    string `yaml:"request_log_dir"`
 	LogRetentionDays int    `yaml:"log_retention_days"`
@@ -68,6 +76,7 @@ func Default() Config {
 	return Config{
 		ListenAddrs:              []string{"127.0.0.1:18082"},
 		AccountsFile:             "accounts.json",
+		APIKeyFile:               "api_key.txt",
 		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
 		UserLocale:               "en-US",
 		DeleteSession:            boolPtr(true),
@@ -110,6 +119,9 @@ func Load(path string) (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("QUICK2API_API_KEYS")); v != "" {
 		cfg.APIKeys = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("QUICK2API_ADMIN_API_KEYS")); v != "" {
+		cfg.AdminAPIKeys = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("QUICK2API_ADMIN_PASSWORD")); v != "" {
 		cfg.AdminPassword = v
@@ -180,6 +192,12 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.QueueWaitSec == 0 {
 		cfg.QueueWaitSec = 60
+	}
+	if cfg.QuotaStopPercent < 0 || cfg.QuotaStopPercent > 100 {
+		return cfg, fmt.Errorf("quota_stop_percent must be between 0 (off) and 100, got %d", cfg.QuotaStopPercent)
+	}
+	if strings.TrimSpace(cfg.APIKeyFile) == "" {
+		cfg.APIKeyFile = "api_key.txt"
 	}
 	if cfg.RequestLog == nil {
 		cfg.RequestLog = boolPtr(true)

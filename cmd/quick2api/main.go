@@ -51,13 +51,18 @@ func main() {
 				log.Fatalf("[quick2api] import-desktop: %v", err)
 			}
 			return
+		case "doctor":
+			if err := cli.RunDoctor(os.Args[2:]); err != nil {
+				log.Fatalf("[quick2api] doctor: %v", err)
+			}
+			return
 		}
 	}
 
 	configPath := flag.String("config", defaultConfigPath, "Path to YAML config file")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n\nServer flags:\n"))
+		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n\nServer flags:\n"))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -88,10 +93,30 @@ func main() {
 	} else {
 		log.Printf("[quick2api] admin console auth enabled (username=%s, password=configured)", config.AdminUsername)
 	}
+	apiKey, generatedKey, err := cfg.EnsureAPIKey()
+	if err != nil {
+		log.Fatalf("[quick2api] api key: %v", err)
+	}
+	switch {
+	case generatedKey:
+		// Like the admin password: the key goes to stderr only, never into the /admin/logs buffer.
+		_, _ = fmt.Fprintf(os.Stderr, "[quick2api] WARNING: api_keys not set (QUICK2API_API_KEYS or api_keys); generated API key -> %s\n", apiKey)
+		log.Printf("[quick2api] /v1 auth: generated API key saved to %s (check stderr)", cfg.APIKeyFile)
+	case apiKey != "":
+		log.Printf("[quick2api] /v1 auth: API key from %s", cfg.APIKeyFile)
+	default:
+		log.Printf("[quick2api] /v1 auth: %d configured API key(s)", len(cfg.APIKeys))
+	}
+	if len(cfg.AdminAPIKeys) > 0 {
+		log.Printf("[quick2api] /admin auth: console session or %d admin API key(s)", len(cfg.AdminAPIKeys))
+	} else {
+		log.Printf("[quick2api] /admin auth: console session only (admin_api_keys not set)")
+	}
 	store, err := auth.NewStore(cfg.AccountsFile, cfg.RefreshLead(), cfg.ProxyURL)
 	if err != nil {
 		log.Fatalf("[quick2api] init account store: %v", err)
 	}
+	store.SetQuotaStopPercent(cfg.QuotaStopPercent)
 	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsFile)
 
 	manager, err := quick.NewManager(store, cfg.DefaultSurface, cfg.ShouldDeleteSession(), cfg.ProxyURL, cfg.Debug)

@@ -179,6 +179,12 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	if reason != "" {
 		route.Reason, route.Detail = reason, detail
 	}
+	// Reject an unimportable history before it costs a connection: a dial
+	// failure first would surface as an account error and rotate accounts
+	// for a request that every account must refuse.
+	if err := validateHistory(imported); err != nil {
+		return nil, route, err
+	}
 	conv, err := m.dial(ctx, acct, req, dialOptions{})
 	if err != nil {
 		return nil, route, err

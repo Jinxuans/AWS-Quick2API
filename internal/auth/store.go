@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"quick2api/internal/filelock"
 	"quick2api/internal/netproxy"
 )
 
@@ -30,6 +31,10 @@ const (
 	CooldownSubscriptionExpired = "subscription_expired"
 	CooldownAuthFailed          = "auth_failed"
 )
+
+// ErrAllCoolingDown reports that every enabled account is cooling down or was
+// excluded by the caller, so no account can take the turn right now.
+var ErrAllCoolingDown = errors.New("all quick accounts are currently in cooldown")
 
 // Account stores one Amazon Quick social (AWS sso-oidc) account credential.
 type Account struct {
@@ -51,6 +56,7 @@ type Account struct {
 	AWSAccountID          string  `json:"aws_account_id,omitempty"`
 	ExternalID            string  `json:"external_id,omitempty"`
 }
+
 // QuotaInfo holds the latest parsed profile/usage snapshot for an account.
 type QuotaInfo struct {
 	MonthlyUsed      int    `json:"monthly_used"`
@@ -85,6 +91,7 @@ type AccountStatus struct {
 	HasRefreshToken      bool       `json:"has_refresh_token"`
 	Quota                *QuotaInfo `json:"quota,omitempty"`
 }
+
 // ReloadResult summarizes changes detected during an atomic accounts.json hot reload.
 type ReloadResult struct {
 	Total        int      `json:"total"`
@@ -120,6 +127,12 @@ type Store struct {
 	accounts []*Account
 	runtime  map[string]*accountRuntime
 	rr       atomic.Uint64
+	// deleted holds IDs removed by DeleteAccount whose removal is not yet on
+	// disk, so the merging save drops them instead of keeping the file entry.
+	deleted map[string]struct{}
+	// quotaStopPercent (0 = off) cools an account down at this session or
+	// monthly usage percentage, before Quick itself starts refusing turns.
+	quotaStopPercent atomic.Int32
 }
 
 type accountsFileEnvelope struct {
@@ -146,6 +159,7 @@ func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Stor
 		baseTr:      baseTr,
 		httpClients: make(map[string]*http.Client),
 		runtime:     make(map[string]*accountRuntime),
+		deleted:     make(map[string]struct{}),
 	}
 	if err := s.Load(); err != nil {
 		return nil, err
@@ -291,6 +305,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 	var res ReloadResult
 	for _, a := range incoming {
 		newByID[a.ID] = a
+		delete(s.deleted, a.ID)
 		old, existed := oldByID[a.ID]
 		if !existed {
 			res.Added = append(res.Added, a.ID)
@@ -426,8 +441,10 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 	oldSlice := make([]*Account, len(s.accounts))
 	copy(oldSlice, s.accounts)
 	s.accounts = append(s.accounts[:idx], s.accounts[idx+1:]...)
+	s.deleted[id] = struct{}{}
 	if saveErr := s.saveLocked(); saveErr != nil {
 		s.accounts = oldSlice
+		delete(s.deleted, id)
 		s.mu.Unlock()
 		return false, fmt.Errorf("persist account deletion: %w", saveErr)
 	}
@@ -583,7 +600,7 @@ func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]boo
 		return Account{}, errors.New("no enabled quick accounts")
 	}
 	if len(ready) == 0 {
-		return Account{}, errors.New("all quick accounts are currently in cooldown")
+		return Account{}, ErrAllCoolingDown
 	}
 
 	idx := int(s.rr.Add(1)-1) % len(ready)
@@ -621,6 +638,27 @@ func (s *Store) isAvailable(id string) bool {
 func (s *Store) availableLocked(a *Account, now time.Time) bool {
 	rt := s.runtime[a.ID]
 	return !a.Disabled && (rt == nil || !now.Before(rt.cooldownUntil))
+}
+
+// NextAvailable reports the earliest moment an enabled account is out of
+// cooldown: now or earlier when one is already available. ok is false when no
+// account is enabled, so no wait will help.
+func (s *Store) NextAvailable() (at time.Time, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, a := range s.accounts {
+		if a.Disabled {
+			continue
+		}
+		var until time.Time
+		if rt := s.runtime[a.ID]; rt != nil {
+			until = rt.cooldownUntil
+		}
+		if !ok || until.Before(at) {
+			at, ok = until, true
+		}
+	}
+	return at, ok
 }
 
 // EnsureFresh returns a specific account with a valid token (optionally forcing refresh).
@@ -853,8 +891,15 @@ func (s *Store) UpdateProfile(id, email, displayName, awsAccountID, externalID s
 	return true
 }
 
+// SetQuotaStopPercent sets the usage percentage at which UpdateQuota cools an
+// account down as if its session or monthly quota were exhausted; 0 disables it.
+func (s *Store) SetQuotaStopPercent(percent int) {
+	s.quotaStopPercent.Store(int32(percent))
+}
+
 // UpdateQuota records the latest Quick profile/usage snapshot and proactively applies
-// quota-appropriate cooldowns when monthly, session, or free-trial limits are exhausted.
+// quota-appropriate cooldowns when monthly, session, or free-trial limits are exhausted,
+// or when monthly/session usage reaches the configured quota stop percentage.
 func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Duration) {
 	if q == nil {
 		return "", 0
@@ -865,6 +910,9 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		qc.UpdatedAt = now.Unix()
 	}
 
+	stop := int(s.quotaStopPercent.Load())
+	monthlyFull := qc.MonthlyLimit > 0 && (qc.MonthlyUsed >= qc.MonthlyLimit || qc.MonthlyPercent >= 100)
+	sessionFull := qc.SessionLimit > 0 && (qc.SessionUsed >= qc.SessionLimit || qc.SessionPercent >= 100)
 	var reason string
 	switch {
 	case qc.TrialStatus != "" && !strings.EqualFold(qc.TrialStatus, "ACTIVE"):
@@ -872,7 +920,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		dur = 24 * time.Hour
 		reason = fmt.Sprintf("subscription trial status=%s", qc.TrialStatus)
 
-	case qc.MonthlyLimit > 0 && (qc.MonthlyUsed >= qc.MonthlyLimit || qc.MonthlyPercent >= 100):
+	case monthlyFull || reachedQuotaStop(qc.MonthlyUsed, qc.MonthlyLimit, qc.MonthlyPercent, stop):
 		kind = CooldownMonthlyQuota
 		dur = 6 * time.Hour
 		if qc.MonthlyResetsAt > now.Unix() {
@@ -884,9 +932,9 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 			}
 			dur = untilReset
 		}
-		reason = fmt.Sprintf("monthly quota exhausted (%d/%d)", qc.MonthlyUsed, qc.MonthlyLimit)
+		reason = quotaCooldownReason("monthly", qc.MonthlyUsed, qc.MonthlyLimit, monthlyFull, stop)
 
-	case qc.SessionLimit > 0 && (qc.SessionUsed >= qc.SessionLimit || qc.SessionPercent >= 100):
+	case sessionFull || reachedQuotaStop(qc.SessionUsed, qc.SessionLimit, qc.SessionPercent, stop):
 		kind = CooldownSessionQuota
 		dur = 30 * time.Minute
 		if qc.SessionResetsAt > now.Unix() {
@@ -906,7 +954,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 			}
 			dur = d
 		}
-		reason = fmt.Sprintf("session quota exhausted (%d/%d)", qc.SessionUsed, qc.SessionLimit)
+		reason = quotaCooldownReason("session", qc.SessionUsed, qc.SessionLimit, sessionFull, stop)
 	}
 
 	s.mu.Lock()
@@ -923,6 +971,19 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		}
 	}
 	return kind, dur
+}
+
+// reachedQuotaStop reports usage at or past stop percent. Quick may omit the
+// percentage, so used/limit counts as well when the limit is known.
+func reachedQuotaStop(used, limit, percent, stop int) bool {
+	return stop > 0 && (percent >= stop || (limit > 0 && used*100 >= stop*limit))
+}
+
+func quotaCooldownReason(window string, used, limit int, exhausted bool, stop int) string {
+	if exhausted {
+		return fmt.Sprintf("%s quota exhausted (%d/%d)", window, used, limit)
+	}
+	return fmt.Sprintf("%s quota reached quota_stop_percent=%d (%d/%d)", window, stop, used, limit)
 }
 
 // StartBackgroundRefresher periodically refreshes tokens before expiry.
@@ -1050,9 +1111,83 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 	return out, nil
 }
 
-// saveLocked atomically writes accounts.json (caller must hold s.mu write lock).
+// accountsLockTimeout bounds the wait for another process (CLI login/import or
+// a second server) to finish its read-modify-write of the accounts file.
+const accountsLockTimeout = 10 * time.Second
+
+// lockAccountsFile serializes read-modify-write cycles of path across
+// processes; the file itself is replaced by rename, so the lock is a sidecar.
+func lockAccountsFile(path string) (*filelock.Lock, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	lock, err := filelock.Acquire(path, accountsLockTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("lock accounts file: %w", err)
+	}
+	return lock, nil
+}
+
+// readAccountsFileIfExists parses path, or returns no accounts when it is absent.
+func readAccountsFileIfExists(path string) ([]*Account, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseAccountsFile(path)
+}
+
+// saveLocked persists the pool (caller must hold s.mu write lock). Another
+// process may have added accounts since this Store last loaded, so the file
+// is merged rather than overwritten: every ID held in memory is written from
+// memory, IDs deleted here are dropped, and every other file entry is kept.
 func (s *Store) saveLocked() error {
-	return writeAccountsAtomic(s.path, s.accounts)
+	lock, err := lockAccountsFile(s.path)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	merged := s.accounts
+	if onDisk, err := readAccountsFileIfExists(s.path); err != nil {
+		log.Printf("[auth] WARNING: cannot re-read %s before saving; writing only in-memory accounts: %v", s.path, err)
+	} else {
+		merged = mergeAccounts(s.accounts, onDisk, s.deleted)
+	}
+	if err := writeAccountsAtomic(s.path, merged); err != nil {
+		return err
+	}
+	clear(s.deleted)
+	return nil
+}
+
+// mergeAccounts keeps the file's order, replacing held IDs with the in-memory
+// account, then appends held accounts the file lacks.
+func mergeAccounts(held, onDisk []*Account, deleted map[string]struct{}) []*Account {
+	pending := make(map[string]*Account, len(held))
+	for _, a := range held {
+		pending[a.ID] = a
+	}
+	out := make([]*Account, 0, len(held)+len(onDisk))
+	for _, d := range onDisk {
+		if a, ok := pending[d.ID]; ok {
+			out = append(out, a)
+			delete(pending, d.ID)
+			continue
+		}
+		if _, gone := deleted[d.ID]; gone {
+			continue
+		}
+		out = append(out, d)
+	}
+	for _, a := range held {
+		if _, ok := pending[a.ID]; ok {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func writeAccountsAtomic(path string, accounts []*Account) error {
@@ -1105,14 +1240,14 @@ func UpsertAccountsFile(path string, incoming []Account) (added []string, update
 	if len(incoming) == 0 {
 		return nil, nil, errors.New("no accounts to upsert")
 	}
-	var existing []*Account
-	if _, statErr := os.Stat(path); statErr == nil {
-		existing, err = parseAccountsFile(path)
-		if err != nil {
-			return nil, nil, err
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, nil, statErr
+	lock, err := lockAccountsFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lock.Release()
+	existing, err := readAccountsFileIfExists(path)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	for _, cand := range incoming {

@@ -351,7 +351,7 @@ func TestToolResultImagesSurviveParsing(t *testing.T) {
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"data:image/png;base64,b2xk"}]},
 		{"type":"function_call","call_id":"t1","name":"read","arguments":"{}"},
 		{"type":"function_call_output","call_id":"t1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,aGVsbG8="}]}
-	]`), func([]json.RawMessage) {}, map[string]bool{})
+	]`), func([]json.RawMessage) error { return nil }, responsesToolNames{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestToolResultImagesSurviveParsing(t *testing.T) {
 		{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,b2xk"}]},
 		{"type":"function_call","call_id":"t1","name":"read","arguments":"{}"},
 		{"type":"function_call_output","call_id":"t1","output":"done"}
-	]`), func([]json.RawMessage) {}, map[string]bool{})
+	]`), func([]json.RawMessage) error { return nil }, responsesToolNames{})
 	if len(staleImages) != 0 {
 		t.Fatalf("an already-answered user image must not upload again: %+v", staleImages)
 	}
@@ -394,8 +394,8 @@ func TestResponsesRequestLeniency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.request.Tools) != 1 || !parsed.custom["apply_patch"] {
-		t.Fatalf("expected the custom tool to be registered, got %+v custom=%v", parsed.request.Tools, parsed.custom)
+	if len(parsed.request.Tools) != 1 || !parsed.tools["apply_patch"].custom {
+		t.Fatalf("expected the custom tool to be registered, got %+v tools=%v", parsed.request.Tools, parsed.tools)
 	}
 	if !strings.Contains(parsed.request.Directive, "[Output Format]") || strings.Contains(parsed.request.System, "[Output Format]") {
 		t.Fatalf("expected the output-format directive outside the system prompt, got system=%q directive=%q", parsed.request.System, parsed.request.Directive)
@@ -410,5 +410,155 @@ func TestResponsesRequestLeniency(t *testing.T) {
 	}
 	if !sawToolUse {
 		t.Fatalf("custom tool call was not converted: %+v", parsed.request.Messages)
+	}
+}
+
+func TestResponsesNamespaceToolRoundTrip(t *testing.T) {
+	tools := `[
+		{"type":"namespace","name":"mcp__fs__","description":"Filesystem","tools":[
+			{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+			{"type":"custom","name":"patch","description":"Patch files"}
+		]},
+		{"type":"namespace","name":"docs.v2","tools":[{"type":"function","name":"search"}]},
+		{"type":"web_search"}
+	]`
+	request := `{"model":"quick-opus-5.5","tools":` + tools + `,"input":[
+		{"type":"message","role":"user","content":"read a.go"},
+		{"type":"function_call","call_id":"c1","namespace":"mcp__fs__","name":"read_file","arguments":"{\"path\":\"a.go\"}"},
+		{"type":"function_call_output","call_id":"c1","output":"package a"}
+	]}`
+	var decoded responsesRequest
+	if err := json.Unmarshal([]byte(request), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseResponsesRequest(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range parsed.request.Tools {
+		names = append(names, tool.Name)
+	}
+	if len(names) != 3 || names[0] != "mcp__fs__read_file" || names[1] != "mcp__fs__patch" {
+		t.Fatalf("namespace tools must register flat and hosted tools stay out, got %v", names)
+	}
+	docs := parsed.tools.original(names[2])
+	if docs.namespace != "docs.v2" || docs.name != "search" || strings.ContainsAny(names[2], ".") || len(names[2]) > 64 {
+		t.Fatalf("unsafe namespace must flatten to a valid name that maps back, got %q -> %+v", names[2], docs)
+	}
+	if replay := parsed.request.Messages[1].Blocks[0]; replay.Type != "tool_use" || replay.Name != "mcp__fs__read_file" {
+		t.Fatalf("replayed namespaced call must use the flat name, got %+v", replay)
+	}
+
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		stub.mu.Lock()
+		alias := stub.toolAlias
+		stub.mu.Unlock()
+		_ = emitGatewayFrame(ws, map[string]any{
+			"type": "tool_call",
+			"payload": map[string]any{
+				"tool_call_id": "call_2",
+				"tool_name":    alias,
+				"arguments":    map[string]any{"params": map[string]any{"path": "b.go"}},
+			},
+		})
+	}
+	response := postJSONTo(t, srv, "/v1/responses", `{"model":"quick-opus-5.5","input":"read b.go","tools":`+tools+`}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("responses failed: %d %s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Output []map[string]any `json:"output"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Output) != 1 {
+		t.Fatalf("expected one call item: %s", response.Body.String())
+	}
+	call := body.Output[0]
+	if call["type"] != "function_call" || call["name"] != "read_file" || call["namespace"] != "mcp__fs__" ||
+		call["call_id"] != "call_2" || call["arguments"] != `{"path":"b.go"}` {
+		t.Fatalf("call must carry the namespaced identity, got %+v", call)
+	}
+}
+
+func TestResponsesCustomToolGrammarInDescription(t *testing.T) {
+	parsed, err := parseResponsesRequest(responsesRequest{
+		Model: "quick-opus-5.5",
+		Input: json.RawMessage(`"edit"`),
+		Tools: []json.RawMessage{json.RawMessage(`{"type":"custom","name":"apply_patch","description":"Patch files",
+			"format":{"type":"grammar","syntax":"lark","definition":"start: \"*** Begin Patch\" /.+/"}}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.request.Tools) != 1 {
+		t.Fatalf("expected one tool, got %+v", parsed.request.Tools)
+	}
+	description := parsed.request.Tools[0].Description
+	if !strings.Contains(description, "lark grammar") || !strings.Contains(description, `start: "*** Begin Patch" /.+/`) ||
+		!strings.HasPrefix(description, "Patch files") {
+		t.Fatalf("grammar missing from the registered description: %q", description)
+	}
+}
+
+func TestAnthropicSystemTurnsFoldIntoUserTurns(t *testing.T) {
+	var request anthropicRequest
+	if err := json.Unmarshal([]byte(`{
+		"model":"quick-opus-5.5","max_tokens":100,
+		"context_management":{"edits":[]},"mcp_servers":[],"container":"c1","diagnostics":{},
+		"system":[{"type":"text","text":"base","cache_control":{"type":"ephemeral"}}],
+		"tools":[{"name":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"},"defer_loading":true}],
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]},
+			{"role":"system","content":"stale","clear_at":"next_user_message"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{},"cache_control":{"type":"ephemeral"}}]},
+			{"role":"system","content":[
+				{"type":"text","text":"note","cache_control":{"type":"ephemeral"}},
+				{"type":"text","text":"<total_tokens>900 tokens left</total_tokens>"},
+				{"type":"tool_addition","tool":{"definition":{"name":"grep","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"t1","content":"ok","cache_control":{"type":"ephemeral"}},
+				{"type":"text","text":"go on"},
+				{"type":"document","title":"spec","source":{"type":"text","media_type":"text/plain","data":"be exact"}}
+			]},
+			{"role":"system","content":"after"}
+		]
+	}`), &request); err != nil {
+		t.Fatal(err)
+	}
+	converted, err := parseAnthropicRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if converted.System != "base" {
+		t.Fatalf("system turns must not change the system prompt, got %q", converted.System)
+	}
+	if len(converted.Tools) != 2 || converted.Tools[0].Name != "read" || converted.Tools[1].Name != "grep" {
+		t.Fatalf("expected declared and announced tools, got %+v", converted.Tools)
+	}
+	if len(converted.Messages) != 3 || converted.Messages[0].Text() != "hi" {
+		t.Fatalf("a cleared system turn must disappear, got %+v", converted.Messages)
+	}
+	var got []string
+	for _, block := range converted.Messages[2].Blocks {
+		if block.Type == "tool_result" {
+			got = append(got, "result:"+block.ToolUseID)
+			continue
+		}
+		got = append(got, block.Text)
+	}
+	want := []string{
+		"result:t1",
+		"<system-reminder>\nnote\n</system-reminder>",
+		"go on[document: spec]\nbe exact",
+		"<system-reminder>\nafter\n</system-reminder>",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected folded user turn:\n got %q\nwant %q", got, want)
 	}
 }

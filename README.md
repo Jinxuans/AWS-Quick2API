@@ -38,7 +38,9 @@
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
 - **高可靠多账号池与调度**
   - 多账号轮询分发，自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。
-  - **差异化冷却策略**：区分瞬时限流 `rate_limited`（1m–15m 指数退避）与配额受限 `usage_blocked`（自动查询 `profile/usage` 接口，精准识别会话配额、月度配额耗尽或试用订阅过期并设置对应冷却时长）。
+  - **多进程安全写入**：服务端与 `quick2api login` / `import-desktop` / Web 导入对 `accounts.json` 的每次读改写都持有旁路文件 `accounts.json.lock` 上的排他锁（最多等待 10 秒，超时报错）；服务端保存时先重读文件再合并，只覆盖自己持有的账号、删除自己删掉的账号，命令行刚添加而尚未热重载的账号不会被 Token 刷新覆盖丢失。
+  - **差异化冷却策略**：区分瞬时限流 `rate_limited`（1m–15m 指数退避）与配额受限 `usage_blocked`（自动查询 `profile/usage` 接口，精准识别会话配额、月度配额耗尽或试用订阅过期并设置对应冷却时长）。可用 `quota_stop_percent` 在用量达到指定百分比时提前冷却账号。
+  - **429 + `Retry-After`**：没有账号可用（全部冷却、配额耗尽或限流），或请求因上游限流 / 配额受限而失败时返回 `429`，`Retry-After` 为最早一个账号冷却结束的秒数（向上取整，最少 1、最多 3600）；流式响应头已发出（已有输出或心跳）时改为在错误事件消息末尾附加 `(retry after Ns)`。连接数超限排队超时的 `429` 不带该头。
   - **单账号独立出口代理**：支持全局代理及单账号级 `proxy_url` 覆盖（`http` / `https` / `socks5` / `socks5h` / `direct` 强制直连），各账号的 OIDC 刷新、WebSocket 聊天、配额查询与出口探测均严格走各自代理通道。
   - **零停机热重载**：支持 `kill -HUP <pid>` 或 `POST /admin/reload`，平滑应用新增/禁用/删除及代理变更，同时保留运行中更鲜活的 Token 与配额状态。
 - **多种账号接入方式**
@@ -123,6 +125,8 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 ```
 
 > **提示**：如果未在环境变量或 `config.yaml` 中设置管理密码，程序启动时会自动生成 20 位随机强密码，并**仅输出到标准错误 `stderr`**（不会进入 Web 日志缓冲区），可在终端或 `journalctl` 中查看。
+>
+> 同理，未配置 `api_keys`（环境变量与 `config.yaml` 均为空）时，首次启动会生成 `sk-q2a-` 开头的随机 API Key 写入 `api_key.txt`（权限 `0600`），Key 本身**仅输出到 `stderr`**；之后每次启动复用该文件，也可直接 `cat api_key.txt` 查看。`/v1/*` 永远不会在无 Key 的情况下对外开放。
 
 启动后：
 - OpenAI API 地址：`http://127.0.0.1:18082/v1`
@@ -142,7 +146,9 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `listen_addrs` | `string[]` | `["127.0.0.1:18082"]` | 监听地址列表，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。 |
-| `api_keys` | `string[]` | `[]` | 访问 `/v1/*`（以及作为管理 API Bearer Key）的鉴权密钥列表；留空则 `/v1/*` 不校验 Key（生产环境务必配置）。 |
+| `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用 `api_key_file` 中的 Key（不存在则自动生成）。 |
+| `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件，只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
+| `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`。留空则 `/admin/*` 只接受控制台登录会话。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
 | `accounts_file` | `string` | `"accounts.json"` | 账号池凭证文件路径。 |
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
@@ -160,6 +166,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `max_connections_per_account` | `int` | `5` | 每个账号最多同时持有的 Quick 连接数（含拨号中、处理中与空闲）。Quick 限制为 5 且与该账号其他客户端共享；收到连接超限时按网关实际持有数临时下调 2 分钟。 |
 | `dormant_ttl_sec` | `int` | `1800` | 休眠会话可被接回的时长。接回前校验云端会话（不存在或消息数不足则改为导入历史）；到期后在该账号的活连接上删除云端会话。设为 `< 0` 关闭休眠。 |
 | `queue_wait_sec` | `int` | `60` | 所有账号连接都在用时，请求排队等待空闲连接的最长时间（流式请求期间发送心跳）；设为 `< 0` 直接返回 429。 |
+| `quota_stop_percent` | `int` | `0` | 会话或月度用量达到该百分比（`0`–`100`）时提前冷却账号，冷却类型与时长同配额耗尽；`0` 关闭（仅在 100% 耗尽时冷却）。 |
 | `request_log` | `bool` | `true` | 是否按会话记录请求日志（默认只记元数据，不记对话正文），见下文「请求日志」。 |
 | `request_log_dir` | `string` | `"logs"` | 请求日志目录。 |
 | `log_retention_days` | `int` | `14` | 会话日志最后一次写入后保留的天数；设为 `< 0` 永久保留。 |
@@ -216,7 +223,8 @@ logs/sessions/2026/11/23/
 | 环境变量 | 对应配置 | 说明 |
 | :--- | :--- | :--- |
 | `QUICK2API_LISTEN` | `listen_addrs` | 逗号分隔的监听地址，如 `127.0.0.1:18082,172.17.0.1:18082` |
-| `QUICK2API_API_KEYS` | `api_keys` | 逗号分隔的 API Key 列表 |
+| `QUICK2API_API_KEYS` | `api_keys` | 逗号分隔的推理 API Key 列表 |
+| `QUICK2API_ADMIN_API_KEYS` | `admin_api_keys` | 逗号分隔的管理 API Key 列表 |
 | `QUICK2API_ADMIN_PASSWORD` | `admin_password` | Web 控制台 `root` 登录密码（推荐使用 `EnvironmentFile` 注入） |
 | `QUICK2API_ACCOUNTS_FILE` | `accounts_file` | `accounts.json` 路径 |
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
@@ -298,6 +306,8 @@ logs/sessions/2026/11/23/
 4. 本机 Amazon Quick 桌面端配置（`~/.quickwork/profiles.json`）中为同一 `tenant_url` 记录的 `social` 账号；
 5. 以上均未命中时回退默认值并输出警告提示。若命令行未传 `-tenant-url` 且本机桌面端仅存在唯一 `social` 账号，可直接按回车复用该桌面配置，或粘贴新的 `quick.aws.com` 发现回调添加其他账号。
 
+> **官方端点校验**：命令行与 Web 控制台的 OAuth 登录（含发现回调解析、桌面端配置复用）以及「导入 JSON」只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的 `accounts.json` 不做此校验。
+
 ### 方式三：Windows 桌面端一键导入（`quick2api import-desktop`）
 
 若你的 Windows 电脑已登录官方 Amazon Quick 桌面客户端，可直接从 Windows 凭据管理器读取并重组分片凭证，安全写入 `accounts.json`（不向终端输出任何明文 Token 或邮箱信息）：
@@ -319,10 +329,21 @@ kill -HUP $(pidof quick2api)
 # 或配合 systemd：
 systemctl reload quick2api
 
-# 方式 B：调用管理接口或点击 Web 控制台「热重载账号」按钮
+# 方式 B：调用管理接口（需 admin_api_keys 中的管理 Key）或点击 Web 控制台「热重载账号」按钮
 curl -X POST http://127.0.0.1:18082/admin/reload \
-  -H "Authorization: Bearer sk-replace-with-your-key"
+  -H "Authorization: Bearer sk-replace-with-your-admin-key"
 ```
+
+### 故障诊断（`quick2api doctor`）
+
+排查登录或上游问题时，可生成一份可直接贴到 issue 的 JSON 诊断报告：
+
+```bash
+./quick2api doctor -config config.yaml          # 只读本地配置与 accounts.json
+./quick2api doctor -config config.yaml -online  # 另对每个启用账号发一次只读的 profile/usage 请求
+```
+
+报告包含版本与平台、配置摘要（Key 只给数量）、每个账号的端点形状、区域、代理类型、各凭证是否存在及剩余有效期，`-online` 时附上请求状态、延迟与配额百分比。报告不含任何 Token、client_secret、API Key、密码、邮箱或显示名；租户与 issuer 的专属部分会截短，上游错误信息会脱敏并截断。`doctor` 不刷新 Token，也不写任何文件；Token 已过期的账号会标注跳过。
 
 ---
 
@@ -340,7 +361,7 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 **安全机制**：
 - 登录成功后下发 `HttpOnly; SameSite=Strict; Path=/admin/` 会话 Cookie（HTTPS 下自动启用 `Secure`），支持默认 24 小时或勾选 14 天保持登录。
 - 同一 IP 连续 8 次登录失败触发 5 分钟 `429` 锁定；基于 Cookie 的写操作强制校验 `X-Requested-With: quick2api-ui` 请求头防范 CSRF；`/admin/*` 严禁通配 CORS 且固定返回 `Cache-Control: no-store`。
-- 自动化脚本仍可通过 `Authorization: Bearer <api_key>` 直接调用所有 `/admin/*` 接口。
+- 自动化脚本需使用 `admin_api_keys` 中的管理 Key（`Authorization: Bearer <admin_api_key>`）调用 `/admin/*`；`api_keys` 中的推理 Key 一律返回 `401`。未配置 `admin_api_keys` 时只能通过控制台登录管理。
 
 ---
 
@@ -538,6 +559,8 @@ sudo systemctl reload nginx
 
 三个对话接口共用同一条会话通道：工具调用是 Quick 的结构化 `tool_call`，历史前缀命中后复用同一个云端会话。
 
+未命中时历史导入新的云端会话。Quick 的历史只能表示「助手先文本后工具调用、下一条用户消息先给出全部工具结果再写文本」的形状：有 `tool_use` 却缺对应 `tool_result`、同一轮助手消息在 `tool_use` 之后还有文本、用户文本插在工具结果之前、工具结果含文本和图片以外的块、同一轮重复的 `tool_use` ID，都会直接返回 400（`invalid_request`）而不是改写历史，也不会换账号重试。思考块（含签名 / `redacted_thinking`）照常丢弃；历史中的图片无法回放，纯图片的用户消息以占位文本导入。
+
 ### 客户端接入
 
 **Claude Code**（`~/.claude/settings.json` 或环境变量）：
@@ -556,6 +579,8 @@ sudo systemctl reload nginx
 
 Claude Code 的默认模型名（`claude-*-sonnet-*` 等）也会按家族映射到 `balanced` / `smart` / `fast`，不配置模型别名也能用。
 
+Claude Code 新版本的兼容处理：对话中的 `role: "system"` 消息会以 `<system-reminder>` 文本并入相邻的 user 轮（位于 `tool_result` 之后），不改动系统提示词以保持会话复用；带 `clear_at: "next_user_message"` 且之后已有 user 轮的会被丢弃，剩余运行预算（`<total_tokens>…`）提示被忽略，`tool_addition` 声明的工具会追加注册。`cache_control`、`context_management`、`mcp_servers`、`container` 等第一方字段被忽略；纯文本 `document` 转为正文，PDF 等无法读取的文档保留占位提示；`thinking` / `redacted_thinking` 与服务端工具块（`server_tool_use`、`web_search_tool_result` 等）不回放。
+
 **Codex**（`~/.codex/config.toml`）：
 
 ```toml
@@ -569,11 +594,13 @@ wire_api = "responses"
 env_key = "QUICK2API_API_KEY"
 ```
 
-启动 Codex 前设置 `QUICK2API_API_KEY` 为 `api_keys` 中的值。`previous_response_id` / `conversation` / `prompt` 这类依赖服务端状态的字段会返回 400，Codex 默认发送完整输入，不受影响。
+启动 Codex 前设置 `QUICK2API_API_KEY` 为 `api_keys` 中的值（未配置时为 `api_key.txt` 中自动生成的 Key）。`previous_response_id` / `conversation` / `prompt` 这类依赖服务端状态的字段会返回 400，Codex 默认发送完整输入，不受影响。
+
+Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工具（如 MCP 服务器）中的每个子工具扁平化为 `<namespace>__<name>`（命名空间以 `_` 结尾时直接拼接；含非法字符或超过 64 字符的名字会替换字符并追加哈希后缀），模型发起的调用会还原为原始的 `name` + `namespace` 与 `function_call` / `custom_tool_call` 类型；`custom`（自由格式）工具改为单个 `input` 字符串参数，其 `format` 中的语法（如 lark grammar）会写入工具描述供模型遵循。`web_search`、`file_search` 等托管工具由 OpenAI 服务端执行，会被直接忽略；扁平化后名字冲突、嵌套命名空间返回 400。
 
 ### Web 控制台与管理接口
 
-以下 `/admin/*` 接口支持 **管理员会话 Cookie（非 GET 需附带 `X-Requested-With: quick2api-ui`）** 或 **`Authorization: Bearer <api_key>`**：
+以下 `/admin/*` 接口支持 **管理员会话 Cookie（非 GET 需附带 `X-Requested-With: quick2api-ui`）** 或 **`Authorization: Bearer <admin_api_key>`**（`x-api-key` 亦可，Key 来自 `admin_api_keys`）。`api_keys` 中的推理 Key 不能调用这些接口：旧版本允许，升级后脚本需改用 `admin_api_keys`。
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
@@ -610,3 +637,4 @@ env_key = "QUICK2API_API_KEY"
 
 - 本项目基于 [anon0v0/quick2api](https://github.com/anon0v0/quick2api)（MIT）二次开发，保留其原始版权声明。
 - 云端会话传输（每会话独立连接 + 虚拟设备工具注册与路由、历史导入、会话复用）的设计与部分实现移植自 [hnewcity/QuickWay](https://github.com/hnewcity/QuickWay)（MIT），其许可证全文见 [NOTICE](NOTICE)。
+- Responses 命名空间 / 自由格式工具的扁平化命名与 Claude Code 请求兼容处理参考 QuickWay 的 `src/openai.rs` 与 `src/compat.rs`（MIT）。

@@ -5,26 +5,69 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"quick2api/internal/chat"
 )
 
+// historyImagePlaceholder stands in for a history user turn that consisted
+// only of images; it matches the marker the OpenAI converter writes.
+const historyImagePlaceholder = "[image attached earlier in this conversation]"
+
 // historyEvents converts a completed conversation prefix into Quick's native
-// session events. Images are intentionally not replayed: Quick's stored history
-// has no image blocks, and the caller's uploadable bytes only exist for the
-// current turn.
+// session events.
+//
+// Quick's stored history is narrower than the client protocols: an assistant
+// turn is text followed by tool calls, every call is answered by the next user
+// turn, and that turn's tool results precede its text. A history outside that
+// shape fails with an InvalidRequestError instead of being reordered or
+// trimmed, because a reshaped transcript changes what the model believes
+// happened. Two omissions are safe and kept: reasoning blocks, whose
+// signatures Quick cannot use, and image bytes, which exist only for the
+// current turn (tool-result images become "[image]"; runTurn attaches the
+// latest results' images to the continuation message).
 func historyEvents(messages []chat.Message, thread string) ([]map[string]any, error) {
 	if thread == "" {
 		return nil, fmt.Errorf("history import requires a session id")
 	}
+	return convertHistory(messages, thread)
+}
+
+// validateHistory applies historyEvents' checks without building events, so a
+// caller can reject an unimportable history before it costs a connection.
+func validateHistory(messages []chat.Message) error {
+	_, err := convertHistory(messages, "")
+	return err
+}
+
+// convertHistory builds the events for thread; an empty thread only validates.
+func convertHistory(messages []chat.Message, thread string) ([]map[string]any, error) {
+	build := thread != ""
 	device := outpostName(thread)
 	type call struct {
 		messageID string
 		wireName  string
 	}
 	pending := make(map[string]call)
-	events := make([]map[string]any, 0, len(messages)*2)
+	// order lists the current turn's calls in request order for error messages.
+	var order []string
+	unanswered := func() string {
+		ids := make([]string, 0, len(pending))
+		for _, id := range order {
+			if _, ok := pending[id]; ok {
+				ids = append(ids, fmt.Sprintf("%q", id))
+			}
+		}
+		return strings.Join(ids, ", ")
+	}
+	var events []map[string]any
+	if build {
+		events = make([]map[string]any, 0, len(messages)*2)
+	}
 	push := func(kind, messageID string, data map[string]any) {
+		if !build {
+			return
+		}
 		seed := fmt.Sprintf("%d:%s:%s:%v", len(events), kind, messageID, data)
 		events = append(events, map[string]any{
 			"id":                     identity("evt", thread, seed),
@@ -40,42 +83,50 @@ func historyEvents(messages []chat.Message, thread string) ([]map[string]any, er
 
 	for index, message := range messages {
 		if index == 0 && message.Role != "user" {
-			return nil, fmt.Errorf("imported history must start with a user message")
+			return nil, invalidRequest("cannot import history: it must start with a user message")
 		}
-		encoded, _ := json.Marshal(message)
-		messageID := identity("msg", thread, fmt.Sprintf("%d:%s", index, encoded))
+		messageID := ""
+		if build {
+			encoded, _ := json.Marshal(message)
+			messageID = identity("msg", thread, fmt.Sprintf("%d:%s", index, encoded))
+		}
 		switch message.Role {
 		case "user":
 			text := ""
 			results := 0
-			sawText := false
+			images := 0
 			for _, block := range message.Blocks {
 				switch block.Type {
 				case "text":
-					if text != "" && sawText {
+					if block.Text == "" {
+						continue
+					}
+					if text != "" {
 						text += "\n"
 					}
 					text += block.Text
-					sawText = true
 				case "image":
-					// Not replayable; nothing to import.
+					images++
 				case "tool_result":
-					if sawText {
-						return nil, fmt.Errorf("cannot import user text before tool results; Quick history places results first")
+					if text != "" {
+						return nil, invalidRequest(fmt.Sprintf("cannot import history: user text precedes tool_result %q in the same turn; Quick history places tool results before user text", block.ToolUseID))
 					}
 					previous, ok := pending[block.ToolUseID]
 					if !ok {
-						return nil, fmt.Errorf("history tool_result has no matching tool_use")
+						return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_result %q does not answer a tool_use from the preceding assistant turn", block.ToolUseID))
 					}
 					delete(pending, block.ToolUseID)
 					content := make([]map[string]any, 0, len(block.Content))
 					fallback := ""
 					for _, part := range block.Content {
-						text := part.Text
-						if part.Type == "image" {
-							// The bytes cannot be imported; runTurn attaches the
-							// latest results' images to the continuation message.
+						var text string
+						switch part.Type {
+						case "text":
+							text = part.Text
+						case "image":
 							text = "[image]"
+						default:
+							return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_result %q contains a %q block; Quick history holds only text and image tool output", block.ToolUseID, part.Type))
 						}
 						content = append(content, map[string]any{"text": text})
 						fallback += text
@@ -102,63 +153,85 @@ func historyEvents(messages []chat.Message, thread string) ([]map[string]any, er
 					})
 					results++
 				default:
-					return nil, fmt.Errorf("unsupported user block %q in imported history", block.Type)
+					return nil, invalidRequest(fmt.Sprintf("cannot import history: unsupported user block %q", block.Type))
 				}
 			}
 			if len(pending) > 0 {
-				return nil, fmt.Errorf("imported user history is missing tool results")
+				return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %s has no tool_result in the following user turn", unanswered()))
+			}
+			if text == "" && results == 0 && images > 0 {
+				text = historyImagePlaceholder
 			}
 			if text != "" {
 				push("message_user", messageID, map[string]any{"content": text, "attachments": []any{}})
 			} else if results == 0 {
-				return nil, fmt.Errorf("imported user message has no text or tool results")
+				return nil, invalidRequest("cannot import history: a user message has no text or tool results")
 			}
 		case "assistant":
-			if len(pending) > 0 {
-				return nil, fmt.Errorf("assistant history appears before all required tool results")
+			blocks := make([]chat.Block, 0, len(message.Blocks))
+			for _, block := range message.Blocks {
+				switch block.Type {
+				case "thinking", "redacted_thinking", "image":
+					// Reasoning signatures mean nothing to Quick, and an
+					// assistant image cannot be replayed.
+				case "text":
+					if block.Text != "" {
+						blocks = append(blocks, block)
+					}
+				case "tool_use":
+					blocks = append(blocks, block)
+				default:
+					return nil, invalidRequest(fmt.Sprintf("cannot import history: unsupported assistant block %q", block.Type))
+				}
 			}
+			if len(blocks) == 0 {
+				// Only reasoning: the turn told the model nothing to replay.
+				continue
+			}
+			if len(pending) > 0 {
+				return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %s is followed by another assistant turn before its tool_result; Quick history places assistant text before tool calls", unanswered()))
+			}
+			order = order[:0]
 			text := ""
 			toolsStarted := false
 			push("message_assistant_start", messageID, map[string]any{})
-			for _, block := range message.Blocks {
-				switch block.Type {
-				case "text":
-					if toolsStarted && block.Text != "" {
-						return nil, fmt.Errorf("cannot import assistant text after a tool_use; Quick history places text before tools")
+			for _, block := range blocks {
+				if block.Type == "text" {
+					if toolsStarted {
+						return nil, invalidRequest("cannot import history: assistant text follows a tool_use in the same turn; Quick history places assistant text before tool calls")
 					}
 					text += block.Text
-				case "tool_use":
-					toolsStarted = true
-					if block.ID == "" || block.Name == "" {
-						return nil, fmt.Errorf("imported tool_use is missing an id or name")
-					}
-					input := block.Input
-					if len(input) == 0 || !json.Valid(input) {
-						input = json.RawMessage("{}")
-					}
-					var object map[string]any
-					if err := json.Unmarshal(input, &object); err != nil {
-						return nil, fmt.Errorf("imported tool_use input is not an object")
-					}
-					wire := modelToolName(device, block.Name)
-					push("tool_start", messageID, map[string]any{"tool_use_id": block.ID, "tool_name": wire})
-					push("tool_arguments", messageID, map[string]any{"tool_use_id": block.ID, "arguments": object})
-					pending[block.ID] = call{messageID: messageID, wireName: wire}
-				case "image":
-				default:
-					return nil, fmt.Errorf("unsupported assistant block %q in imported history", block.Type)
+					continue
 				}
-			}
-			if text == "" && !toolsStarted {
-				return nil, fmt.Errorf("imported assistant message has no text or tools")
+				toolsStarted = true
+				if block.ID == "" || block.Name == "" {
+					return nil, invalidRequest("cannot import history: a tool_use is missing its id or name")
+				}
+				// Two calls sharing an id in one turn would collapse into one
+				// pending call, pairing a single result with both. Reuse
+				// across turns is unambiguous: each pair keeps its message.
+				if _, ok := pending[block.ID]; ok {
+					return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use id %q appears more than once in one assistant turn", block.ID))
+				}
+				arguments := map[string]any{}
+				if len(block.Input) > 0 && string(block.Input) != "null" {
+					if err := json.Unmarshal(block.Input, &arguments); err != nil {
+						return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %q input is not a JSON object", block.ID))
+					}
+				}
+				wire := modelToolName(device, block.Name)
+				push("tool_start", messageID, map[string]any{"tool_use_id": block.ID, "tool_name": wire})
+				push("tool_arguments", messageID, map[string]any{"tool_use_id": block.ID, "arguments": arguments})
+				pending[block.ID] = call{messageID: messageID, wireName: wire}
+				order = append(order, block.ID)
 			}
 			push("message_assistant_complete", messageID, map[string]any{"full_content": text})
 		default:
-			return nil, fmt.Errorf("imported history supports user and assistant roles only")
+			return nil, invalidRequest(fmt.Sprintf("cannot import history: unsupported role %q; only user and assistant turns can be imported", message.Role))
 		}
 	}
 	if len(pending) > 0 {
-		return nil, fmt.Errorf("cannot import history with unresolved tool calls")
+		return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %s has no tool_result; a fresh Quick session cannot resume another session's pending tool calls", unanswered()))
 	}
 	return events, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 )
@@ -21,7 +22,12 @@ const (
 	hvTimestamp = 8
 	hvUUID      = 9
 
+	// Event-stream framing: 4-byte total length, 4-byte headers length,
+	// prelude CRC32, headers, payload, message CRC32.
+	eventStreamPreludeLen     = 12
+	minEventStreamMessageSize = eventStreamPreludeLen + 4
 	maxEventStreamMessageSize = 16 * 1024 * 1024
+	maxEventStreamHeadersSize = 128 * 1024
 )
 
 // RawEventStreamMessage is one decoded AWS EventStream binary message.
@@ -78,13 +84,26 @@ func EncodeAIDPFrame(inner any) ([]byte, error) {
 	return json.Marshal(env)
 }
 
+// ErrCorruptEventStream marks a frame that failed its length or CRC32 checks.
+var ErrCorruptEventStream = errors.New("corrupt AWS event-stream frame")
+
 // EventStreamDecoder drains AWS EventStream binary messages from a byte buffer.
 type EventStreamDecoder struct {
 	buf []byte
+	err error
 }
 
 // Feed appends incoming bytes and drains all complete AWS EventStream messages.
-func (d *EventStreamDecoder) Feed(chunk []byte) []RawEventStreamMessage {
+// Event-stream has no resync marker, so one bad frame poisons the stream: Feed
+// returns the messages decoded before it with an error wrapping
+// ErrCorruptEventStream, drops its buffer, and returns that error on every
+// later call. Lengths are checked against the caps as soon as the prelude
+// arrives, so a forged length never makes the decoder wait for or buffer more
+// than one capped message.
+func (d *EventStreamDecoder) Feed(chunk []byte) ([]RawEventStreamMessage, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
 	if len(chunk) > 0 {
 		d.buf = append(d.buf, chunk...)
 	}
@@ -92,51 +111,52 @@ func (d *EventStreamDecoder) Feed(chunk []byte) []RawEventStreamMessage {
 	pos := 0
 	n := len(d.buf)
 
-	for pos+16 <= n {
-		totalLen := int(binary.BigEndian.Uint32(d.buf[pos : pos+4]))
-		if totalLen < 16 || totalLen > maxEventStreamMessageSize {
-			pos++
-			continue
+	for n-pos >= eventStreamPreludeLen {
+		p := d.buf[pos:]
+		totalLen := binary.BigEndian.Uint32(p[0:4])
+		headersLen := binary.BigEndian.Uint32(p[4:8])
+		if crc32.ChecksumIEEE(p[:8]) != binary.BigEndian.Uint32(p[8:12]) {
+			return out, d.fail("prelude CRC32 mismatch")
 		}
-		if pos+totalLen > n {
+		switch {
+		case totalLen < minEventStreamMessageSize:
+			return out, d.fail(fmt.Sprintf("total length %d below minimum %d", totalLen, minEventStreamMessageSize))
+		case totalLen > maxEventStreamMessageSize:
+			return out, d.fail(fmt.Sprintf("total length %d exceeds %d", totalLen, maxEventStreamMessageSize))
+		case headersLen > maxEventStreamHeadersSize:
+			return out, d.fail(fmt.Sprintf("headers length %d exceeds %d", headersLen, maxEventStreamHeadersSize))
+		case headersLen > totalLen-minEventStreamMessageSize:
+			return out, d.fail(fmt.Sprintf("headers length %d does not fit total length %d", headersLen, totalLen))
+		}
+		if int(totalLen) > n-pos {
 			break
 		}
-		headersLen := int(binary.BigEndian.Uint32(d.buf[pos+4 : pos+8]))
-		preludeCRC := binary.BigEndian.Uint32(d.buf[pos+8 : pos+12])
-		if crc32.ChecksumIEEE(d.buf[pos:pos+8]) != preludeCRC {
-			pos++
-			continue
-		}
-		if 12+headersLen+4 > totalLen {
-			pos++
-			continue
-		}
-		msgCRC := binary.BigEndian.Uint32(d.buf[pos+totalLen-4 : pos+totalLen])
-		if crc32.ChecksumIEEE(d.buf[pos:pos+totalLen-4]) != msgCRC {
-			pos += totalLen
-			continue
+		msg := p[:totalLen]
+		if crc32.ChecksumIEEE(msg[:totalLen-4]) != binary.BigEndian.Uint32(msg[totalLen-4:]) {
+			return out, d.fail("message CRC32 mismatch")
 		}
 
-		headers := parseEventStreamHeaders(d.buf[pos+12 : pos+12+headersLen])
-		payload := make([]byte, totalLen-16-headersLen)
-		copy(payload, d.buf[pos+12+headersLen:pos+totalLen-4])
+		headersEnd := eventStreamPreludeLen + headersLen
+		payload := make([]byte, totalLen-minEventStreamMessageSize-headersLen)
+		copy(payload, msg[headersEnd:totalLen-4])
 		out = append(out, RawEventStreamMessage{
-			Headers: headers,
+			Headers: parseEventStreamHeaders(msg[eventStreamPreludeLen:headersEnd]),
 			Payload: payload,
 		})
-		pos += totalLen
+		pos += int(totalLen)
 	}
 
 	if pos > 0 {
-		remaining := n - pos
-		if remaining > 0 {
-			copy(d.buf, d.buf[pos:])
-			d.buf = d.buf[:remaining]
-		} else {
-			d.buf = d.buf[:0]
-		}
+		remaining := copy(d.buf, d.buf[pos:])
+		d.buf = d.buf[:remaining]
 	}
-	return out
+	return out, nil
+}
+
+func (d *EventStreamDecoder) fail(reason string) error {
+	d.buf = nil
+	d.err = fmt.Errorf("%w: %s", ErrCorruptEventStream, reason)
+	return d.err
 }
 
 func parseEventStreamHeaders(b []byte) map[string]any {

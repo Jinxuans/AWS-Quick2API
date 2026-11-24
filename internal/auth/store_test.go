@@ -260,6 +260,34 @@ func TestStoreDifferentiatedCooldownsAndQuota(t *testing.T) {
 	}
 }
 
+func TestStoreQuotaStopPercent(t *testing.T) {
+	accPath := filepath.Join(t.TempDir(), "accounts.json")
+	_ = os.WriteFile(accPath, []byte(`{"accounts":[
+		{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at1","access_token_expiry":2000000000}
+	]}`), 0o600)
+	store, err := NewStore(accPath, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nearlyFull := &QuotaInfo{MonthlyUsed: 552, MonthlyLimit: 600, MonthlyPercent: 92, SessionUsed: 10, SessionLimit: 100, SessionPercent: 10}
+	cooling := func() int64 { return store.Statuses()[0].CooldownRemainingSec }
+
+	if kind, _ := store.UpdateQuota("a1", nearlyFull); kind != "" || cooling() != 0 {
+		t.Fatalf("with quota_stop_percent off, 92%% usage must leave the account available: kind=%q cooldown=%ds", kind, cooling())
+	}
+
+	store.SetQuotaStopPercent(90)
+	if kind, dur := store.UpdateQuota("a1", nearlyFull); kind != CooldownMonthlyQuota || dur != 6*time.Hour || cooling() <= 0 {
+		t.Fatalf("expected a 6h monthly cooldown at 92%% >= 90%%, got kind=%q dur=%v cooldown=%ds", kind, dur, cooling())
+	}
+
+	store.ResetCooldown("a1")
+	session := &QuotaInfo{MonthlyUsed: 10, MonthlyLimit: 600, SessionUsed: 95, SessionLimit: 100, SessionResumeMin: 20}
+	if kind, dur := store.UpdateQuota("a1", session); kind != CooldownSessionQuota || dur != 20*time.Minute {
+		t.Fatalf("expected the session stop to apply from used/limit when Quick omits the percentage, got kind=%q dur=%v", kind, dur)
+	}
+}
+
 func TestStoreHotReloadPreservesStateAndUpsert(t *testing.T) {
 	dir := t.TempDir()
 	accPath := filepath.Join(dir, "accounts.json")
@@ -434,5 +462,75 @@ func TestStoreUpdateProfileAndPreservation(t *testing.T) {
 	reloaded2, _ := NewStore(accPath, 5*time.Minute, "")
 	if acct, ok := reloaded2.GetAccount("social-1"); !ok || acct.DisplayName != "Alice Chen" || acct.AccessToken != "at-new" {
 		t.Fatalf("expected preserved display_name and updated token, got ok=%v acct=%+v", ok, acct)
+	}
+}
+
+func TestStoreSaveMergesConcurrentFileWrites(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "aoa_refreshed", "expiresIn": 3600})
+	}))
+	defer srv.Close()
+
+	accPath := filepath.Join(t.TempDir(), "accounts.json")
+	tenant := "https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"
+	raw := `{"accounts":[
+		{"id":"a1","tenant_url":"` + tenant + `","client_id":"cid","client_secret":"csec","refresh_token":"aor","access_token":"t1","access_token_expiry":2000000000},
+		{"id":"a2","tenant_url":"https://c2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t2","access_token_expiry":2000000000}
+	]}`
+	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(accPath, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.oidcBaseURL = srv.URL
+
+	fileIDs := func() map[string]Account {
+		t.Helper()
+		list, err := parseAccountsFile(accPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]Account, len(list))
+		for _, a := range list {
+			out[a.ID] = *a
+		}
+		return out
+	}
+	refresh := func() {
+		t.Helper()
+		if _, err := store.EnsureFresh(context.Background(), "a1", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A CLI login appends a3 after the server loaded; the server's next token
+	// refresh must not drop it.
+	if _, _, err := UpsertAccountsFile(accPath, []Account{{ID: "a3", TenantURL: "https://c3.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"}}); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	got := fileIDs()
+	if len(got) != 3 || got["a1"].AccessToken != "aoa_refreshed" {
+		t.Fatalf("refresh save lost the CLI account or the new token: %+v", got)
+	}
+	if _, held := store.GetAccount("a3"); held {
+		t.Fatal("save must not load file-only accounts into the pool")
+	}
+
+	// A server-side delete must remove the file entry even though the merge
+	// keeps entries the server does not hold, and stay removed afterwards.
+	if ok, err := store.DeleteAccount("a2"); err != nil || !ok {
+		t.Fatalf("delete a2: ok=%v err=%v", ok, err)
+	}
+	if _, ok := fileIDs()["a2"]; ok {
+		t.Fatal("deleted account a2 still in the file")
+	}
+	refresh()
+	got = fileIDs()
+	if _, ok := got["a2"]; ok || len(got) != 2 {
+		t.Fatalf("after the next save want a1+a3, got %+v", got)
 	}
 }

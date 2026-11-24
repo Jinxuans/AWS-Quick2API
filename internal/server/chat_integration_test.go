@@ -178,6 +178,7 @@ func newGatewayServer(t *testing.T, tenantURL string) *Server {
 	t.Cleanup(manager.Close)
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test"}
+	cfg.AdminAPIKeys = []string{"sk-test-admin"}
 	cfg.SSEKeepAliveSec = -1
 	cfg.AccountsFile = accounts
 	return New(cfg, store, manager)

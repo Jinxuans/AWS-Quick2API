@@ -25,10 +25,13 @@ import (
 const (
 	// appVersion and surface mirror the official desktop client. Quick's cloud
 	// gateway gates parts of the agent protocol on them.
-	appVersion   = "1.2.4308"
-	channelName  = "prod"
-	turnTimeout  = 180 * time.Second
-	maxBatchSize = 16 * 1024 * 1024
+	appVersion  = "1.2.4308"
+	channelName = "prod"
+	turnTimeout = 180 * time.Second
+
+	// wsReadLimit admits one maximal event-stream message plus slack for a
+	// WebSocket message that also carries the start of the next frame.
+	wsReadLimit = maxEventStreamMessageSize + 64*1024
 
 	// defaultHeartbeat keeps idle conversations alive through proxies and load
 	// balancers that drop silent connections (commonly after 60 s).
@@ -264,7 +267,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		}
 		return nil, networkFailure(fmt.Errorf("ws dial failed: %w", sanitized))
 	}
-	ws.SetReadLimit(maxBatchSize)
+	ws.SetReadLimit(wsReadLimit)
 
 	conv := &conversation{
 		mgr:      m,
@@ -415,8 +418,9 @@ func (c *conversation) readLoop() {
 		if messageType != websocket.BinaryMessage || len(data) == 0 {
 			continue
 		}
+		msgs, decodeErr := decoder.Feed(data)
 		batch := make([]inbound, 0, 4)
-		for _, raw := range decoder.Feed(data) {
+		for _, raw := range msgs {
 			frame := DecodeAIDPEvent(raw)
 			if frame == nil {
 				continue
@@ -453,15 +457,21 @@ func (c *conversation) readLoop() {
 			}
 			batch = append(batch, inbound{kind: envelope.Type, payload: envelope.Payload})
 		}
-		if len(batch) == 0 {
-			continue
+		if len(batch) > 0 {
+			// Block instead of dropping: losing a batch silently truncates the
+			// reply. A stalled turn is bounded by its own deadlines, and an idle
+			// pooled conversation by the session TTL; both end in close().
+			select {
+			case c.batches <- batch:
+			case <-c.stop:
+				return
+			}
 		}
-		// Block instead of dropping: losing a batch silently truncates the
-		// reply. A stalled turn is bounded by its own deadlines, and an idle
-		// pooled conversation by the session TTL; both end in close().
-		select {
-		case c.batches <- batch:
-		case <-c.stop:
+		if decodeErr != nil {
+			// The stream cannot resync past a corrupt frame; end it as a lost
+			// socket so the turn fails over instead of waiting on a dead stream.
+			log.Printf("[quick-ws] conversation stream corrupt %s: %v", c.logTag(), decodeErr)
+			_ = c.ws.Close()
 			return
 		}
 	}
@@ -761,16 +771,35 @@ func operationStatus(raw json.RawMessage) int {
 	return 0
 }
 
+// unregisterRetryDelay spaces the one retry of a failed device removal, so a
+// brief gateway hiccup does not fail both attempts.
+const unregisterRetryDelay = 250 * time.Millisecond
+
+// unregister removes the temporary device. Removal is idempotent and touches
+// only this conversation's own outpost ID, so one retry is safe; ctx bounds
+// both attempts and the wait between them.
 func (c *conversation) unregister(ctx context.Context) {
 	if !c.registered.Load() {
 		return
 	}
-	for range 2 {
-		if _, err := c.api(ctx, "unregisterOutpost", map[string]any{"outpostId": c.outpost}); err == nil {
+	remove := func() error {
+		_, err := c.api(ctx, "unregisterOutpost", map[string]any{"outpostId": c.outpost})
+		return err
+	}
+	err := remove()
+	if err == nil {
+		return
+	}
+	retry := time.NewTimer(unregisterRetryDelay)
+	defer retry.Stop()
+	select {
+	case <-ctx.Done():
+	case <-retry.C:
+		if err = remove(); err == nil {
 			return
 		}
 	}
-	log.Printf("[quick-ws] could not remove temporary device %s", c.logTag())
+	log.Printf("[quick-ws] could not remove temporary device %s: %v", c.logTag(), err)
 }
 
 // logTag identifies the conversation in runtime log lines.

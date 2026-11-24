@@ -37,6 +37,7 @@ func newTestServer(t *testing.T) *Server {
 	}
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test-secret"}
+	cfg.AdminAPIKeys = []string{"sk-test-admin"}
 	cfg.AccountsFile = accPath
 	return New(cfg, store, mgr)
 }
@@ -286,7 +287,7 @@ func TestAdminReloadProxyProbeAndResetCooldown(t *testing.T) {
 
 	authReq := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer sk-test-secret")
+		req.Header.Set("Authorization", "Bearer sk-test-admin")
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		return w
@@ -452,7 +453,7 @@ func TestWebUIRoutesAndTelemetryEndpoints(t *testing.T) {
 
 	authReq := func(method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
-		req.Header.Set("Authorization", "Bearer sk-test-secret")
+		req.Header.Set("Authorization", "Bearer sk-test-admin")
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		return w
@@ -585,7 +586,16 @@ func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 
 func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.APIKeys = []string{"admin-secret"}
+	srv.cfg.AdminAPIKeys = []string{"admin-secret"}
+	// Login and import only accept official tenant hosts; a dead global proxy keeps the
+	// post-login usage/identity probes off the network.
+	deadProxyMgr, mgrErr := quick.NewManager(srv.store, "QUICK_WORK_DESKTOP_WINDOWS", true, "socks5h://127.0.0.1:1", false)
+	if mgrErr != nil {
+		t.Fatal(mgrErr)
+	}
+	srv.manager.Close()
+	srv.manager = deadProxyMgr
+	defer deadProxyMgr.Close()
 
 	// Mock AWS sso-oidc endpoints (/client/register and /token).
 	var gotVerifier string
@@ -670,8 +680,8 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 		t.Fatalf("expected 400 on discovery URL missing tenant_url, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// 2. Start OAuth flow via discovery_callback_url (uses fast-fail local tenant_url so best-effort usage probe finishes immediately).
-	wStart := postJSON("/admin/oauth/start", `{"id":"web-oauth-1","discovery_callback_url":"http://127.0.0.1:19090/?tenantUrl=https%3A%2F%2F127.0.0.1%3A1&idcRegion=us-east-1","proxy_url":"direct","callback_port":19090}`)
+	// 2. Start OAuth flow via discovery_callback_url (no account proxy: the dead global proxy makes the best-effort usage probe fail immediately).
+	wStart := postJSON("/admin/oauth/start", `{"id":"web-oauth-1","discovery_callback_url":"http://127.0.0.1:19090/?tenantUrl=https%3A%2F%2Fcell-web.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev&idcRegion=us-east-1","callback_port":19090}`)
 	if wStart.Code != http.StatusOK {
 		t.Fatalf("oauth/start failed: %d %s", wStart.Code, wStart.Body.String())
 	}
@@ -714,7 +724,7 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 		t.Fatalf("unexpected token exchange params: verifier=%q redirect=%q", gotVerifier, gotRedirect)
 	}
 	acct, ok := srv.store.GetAccount("web-oauth-1")
-	if !ok || acct.AccessToken != "aoa_mock_access" || acct.RefreshToken != "aor_mock_refresh" || acct.ProxyURL != "direct" {
+	if !ok || acct.AccessToken != "aoa_mock_access" || acct.RefreshToken != "aor_mock_refresh" || acct.ProxyURL != "" {
 		t.Fatalf("expected persisted oauth account, got ok=%v acct=%+v", ok, acct)
 	}
 
@@ -723,16 +733,20 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 		t.Fatalf("expected 404 on callback replay, got %d", wReplay.Code)
 	}
 
-	// 6. Manual JSON import adds account with proxy override and rejects missing tokens.
-	wBadImp := postJSON("/admin/accounts/import", `{"payload":{"id":"no-tok","tenant_url":"https://127.0.0.1:1"}}`)
+	// 6. Manual JSON import adds account with proxy override and rejects missing tokens and non-official tenants.
+	wBadImp := postJSON("/admin/accounts/import", `{"payload":{"id":"no-tok","tenant_url":"https://cell-imp.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"}}`)
 	if wBadImp.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on import missing tokens, got %d", wBadImp.Code)
 	}
-	wImp := postJSON("/admin/accounts/import", `{"payload":{"id":"imp-1","tenant_url":"https://127.0.0.1:1","access_token":"at_imp","access_token_expiry":2000000000},"proxy_url":"socks5h://127.0.0.1:1080"}`)
+	wEvilImp := postJSON("/admin/accounts/import", `{"payload":{"id":"evil","tenant_url":"https://evil.example.com","access_token":"at_evil","access_token_expiry":2000000000}}`)
+	if wEvilImp.Code != http.StatusBadRequest || !strings.Contains(wEvilImp.Body.String(), "is not an Amazon Quick endpoint") {
+		t.Fatalf("expected 400 on non-official tenant_url import, got %d %s", wEvilImp.Code, wEvilImp.Body.String())
+	}
+	wImp := postJSON("/admin/accounts/import", `{"payload":{"id":"imp-1","tenant_url":"https://cell-imp.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at_imp","access_token_expiry":2000000000},"proxy_url":"socks5h://127.0.0.1:1"}`)
 	if wImp.Code != http.StatusOK {
 		t.Fatalf("accounts/import failed: %d %s", wImp.Code, wImp.Body.String())
 	}
-	if impAcct, ok := srv.store.GetAccount("imp-1"); !ok || impAcct.ProxyURL != "socks5h://127.0.0.1:1080" {
+	if impAcct, ok := srv.store.GetAccount("imp-1"); !ok || impAcct.ProxyURL != "socks5h://127.0.0.1:1" {
 		t.Fatalf("expected imported account with proxy override, got ok=%v acct=%+v", ok, impAcct)
 	}
 
@@ -837,7 +851,7 @@ func TestAdminOAuthStartIssuerAndRegionResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	cfg.APIKeys = []string{"admin-secret"}
+	cfg.AdminAPIKeys = []string{"admin-secret"}
 	cfg.AccountsFile = accPath
 	srv := New(cfg, store, mgr)
 
