@@ -474,6 +474,66 @@ func TestConversationNativeToolTurnAndSessionReuse(t *testing.T) {
 	}
 }
 
+// A multi-step turn sends one message per step; only the message_complete
+// without continuation_expected ends it. Ending at the first would truncate
+// the reply and leave the later steps on the pooled socket for the next turn.
+func TestConversationMultiStepTurnEndsAtFinalMessage(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	turns := 0
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		turns++
+		if turns == 1 {
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
+			_ = emitInnerFrame(ws, map[string]any{"type": "text_delta", "message_id": "m1", "payload": map[string]any{"delta": "Looking it up."}})
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "message_id": "m1", "payload": map[string]any{"text": "Looking it up.", "continuation_expected": true}})
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m2", "payload": map[string]any{"role": "assistant"}})
+			// The second message's snapshot covers that message only.
+			_ = emitInnerFrame(ws, map[string]any{"type": "text_complete", "message_id": "m2", "payload": map[string]any{"text": "It is 42."}})
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "message_id": "m2", "payload": map[string]any{"text": "It is 42."}})
+			return
+		}
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m3", "payload": map[string]any{"role": "assistant"}})
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "message_id": "m3", "payload": map[string]any{"text": "You're welcome."}})
+	}
+	replyText := func(events <-chan StreamEvent) string {
+		var text string
+		for _, event := range collectEvents(t, events) {
+			switch event.Kind {
+			case "text_delta":
+				text += event.Text
+			case "error":
+				t.Fatalf("unexpected error event: %+v", event)
+			}
+		}
+		return text
+	}
+
+	history := []chat.Message{userText("what is the answer?")}
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, nil))
+	if err != nil {
+		t.Fatalf("first turn failed: %v", err)
+	}
+	first := replyText(events)
+	if first != "Looking it up.\n\nIt is 42." {
+		t.Fatalf("the reply must hold every step, got %q", first)
+	}
+
+	history = append(history,
+		chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: first}}},
+		userText("thanks"))
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, nil))
+	if err != nil {
+		t.Fatalf("second turn failed: %v", err)
+	}
+	if route.Path != "reuse" {
+		t.Fatalf("second turn route = %+v, want reuse", route)
+	}
+	if second := replyText(events); second != "You're welcome." {
+		t.Fatalf("the next turn must not inherit the previous turn's frames, got %q", second)
+	}
+}
+
 func TestConversationImportsHistoryOnce(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
@@ -736,7 +796,8 @@ func TestConversationStopsGenerationWhenClientLeaves(t *testing.T) {
 		// Emit from a goroutine so the gateway keeps reading, like the real one,
 		// and sees stop_generation while the reply is still streaming.
 		go func() {
-			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "payload": map[string]any{"message_id": "m1"}})
+			// Quick puts message_id beside the payload, not inside it.
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
 			// More deltas than the client buffers, so the turn blocks on the client.
 			for range 200 {
 				if emitInnerFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "x"}}) != nil {

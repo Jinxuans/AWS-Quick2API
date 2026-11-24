@@ -477,8 +477,8 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				case "error":
 					send(StreamEvent{Kind: "diagnostic", Diag: c.errorDiag(event)})
 				}
-				if event.kind == "message_start" {
-					c.current = stringField(event.payload, "message_id", "messageId")
+				if event.kind == "message_start" && event.messageID != "" {
+					c.current = event.messageID
 				}
 				events, done, err := translator.ingest(event)
 				if err != nil {
@@ -606,7 +606,9 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 			}
 			for _, event := range batch {
 				switch event.kind {
-				case "text_delta", "text_complete", "message_complete", "turn_usage", "usage_blocked", "rate_limited", "guardrail_blocked", "error":
+				case "message_start", "text_delta", "text_complete", "message_complete", "turn_usage", "usage_blocked", "rate_limited", "guardrail_blocked", "error",
+					"turn_ended", "turn_completed", "chat_complete",
+					"turn_aborted", "stream_truncated", "turn_failed", "session_error", "stream_error":
 					_, done, err := reply.ingest(event)
 					if err != nil || done {
 						return err

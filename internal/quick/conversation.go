@@ -110,6 +110,9 @@ type TurnRequest struct {
 type inbound struct {
 	kind    string
 	payload map[string]any
+	// messageID is the frame's top-level message_id: Quick sends it beside
+	// the payload, not inside it.
+	messageID string
 	// err classifies an "error" event; set by readLoop for every one.
 	err *UpstreamError
 }
@@ -436,8 +439,9 @@ func (c *conversation) readLoop() {
 				continue
 			}
 			var envelope struct {
-				Type    string         `json:"type"`
-				Payload map[string]any `json:"payload"`
+				Type      string         `json:"type"`
+				Payload   map[string]any `json:"payload"`
+				MessageID string         `json:"message_id"`
 			}
 			if err := json.Unmarshal(frame.RawJSON, &envelope); err != nil {
 				continue
@@ -461,7 +465,7 @@ func (c *conversation) readLoop() {
 				batch = append(batch, inbound{kind: "error", err: failure})
 				continue
 			}
-			batch = append(batch, inbound{kind: envelope.Type, payload: envelope.Payload})
+			batch = append(batch, inbound{kind: envelope.Type, payload: envelope.Payload, messageID: envelope.MessageID})
 		}
 		if len(batch) > 0 {
 			// Block instead of dropping: losing a batch silently truncates the

@@ -30,6 +30,18 @@ type replyTranslator struct {
 	finished     bool
 	sawThinking  bool
 	textReleased bool
+
+	// A multi-step turn sends one message_start…message_complete per step;
+	// every message_complete but the last carries continuation_expected.
+	// Text snapshots cover only their own message, so reconciliation runs
+	// from messageFrom, where the current message's text starts.
+	messageID   string
+	messageFrom int
+	continuing  bool // the last message_complete announced another message
+	later       bool // past the turn's first message, so textPrefix is spent
+	// active is set by the first frame of this turn; terminal frames before
+	// it can only be the tail of an earlier turn on the same socket.
+	active bool
 }
 
 func newReplyTranslator(model, textPrefix string, registry *toolRegistry) *replyTranslator {
@@ -44,8 +56,18 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 	payload := event.payload
 	switch event.kind {
 	case "message_start":
+		t.active = true
+		if t.continuing || (event.messageID != "" && t.messageID != "" && event.messageID != t.messageID) {
+			events := t.nextMessage()
+			t.messageID = event.messageID
+			return events, false, nil
+		}
+		if t.messageID == "" {
+			t.messageID = event.messageID
+		}
 		return nil, false, nil
 	case "text_delta":
+		t.active = true
 		delta := stringField(payload, "delta")
 		if delta == "" {
 			return nil, false, nil
@@ -53,6 +75,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		t.text += delta
 		return t.emit(delta, false), false, nil
 	case "text_complete":
+		t.active = true
 		snapshot := stringField(payload, "text")
 		if snapshot == "" {
 			return nil, false, nil
@@ -67,6 +90,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		t.text += suffix
 		return t.emit(suffix, false), false, nil
 	case "thinking_delta":
+		t.active = true
 		delta := stringField(payload, "delta", "text")
 		if delta == "" {
 			return nil, false, nil
@@ -81,6 +105,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		t.addUsage(*usage)
 		return []StreamEvent{{Kind: "turn_usage", Usage: usage}}, false, nil
 	case "tool_call":
+		t.active = true
 		block, err := t.decodeTool(payload)
 		if err != nil {
 			return nil, false, err
@@ -96,7 +121,9 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 			Tool: &ToolUse{ID: block.ID, Name: block.Name, Input: encoded},
 		}), false, nil
 	case "message_complete":
-		if len(t.tools) > 0 {
+		t.active = true
+		more := payload["continuation_expected"] == true
+		if len(t.tools) > 0 && !more {
 			return nil, false, errors.New("Quick cloud completed while client tools are awaiting results")
 		}
 		suffix := ""
@@ -107,13 +134,29 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 			}
 			t.text += suffix
 		}
+		if more {
+			t.continuing = true
+			return t.emit(suffix, false), false, nil
+		}
 		if !t.textReleased && !t.hasUsage && strings.TrimSpace(t.text) == usageLimitNotice {
 			return nil, false, &UpstreamError{Kind: "usage_blocked", Code: "usage_blocked", Msg: usageLimitNotice}
 		}
 		t.finished = true
 		return t.emit(suffix, true), true, nil
-	case "stream_ended":
+	case "stream_ended", "turn_ended", "turn_completed", "chat_complete":
+		if event.kind != "stream_ended" && !t.active {
+			// Names other clients treat as terminal; at the start of a turn
+			// such a frame can only close the previous one.
+			return nil, false, nil
+		}
 		return nil, false, errors.New("Quick cloud stream ended without message_complete")
+	case "turn_aborted", "stream_truncated", "turn_failed", "session_error", "stream_error":
+		// Quick ended the turn without a reply; a fresh session may not.
+		message := stringField(payload, "message", "error", "reason")
+		if message == "" {
+			message = "Quick cloud ended the turn: " + event.kind
+		}
+		return nil, false, &UpstreamError{Kind: "error", Code: event.kind, Msg: message, Retryable: true}
 	case "guardrail_blocked":
 		message := stringField(payload, "message", "error")
 		if message == "" {
@@ -136,6 +179,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		return nil, false, event.failure()
 	case "tool_start", "tool_arguments", "tool_result", "tool_result_projection":
 		// Quick's own workspace tools are not caller tools.
+		t.active = true
 		return nil, false, nil
 	default:
 		return nil, false, nil
@@ -166,25 +210,45 @@ func (t *replyTranslator) decodeTool(payload map[string]any) (chat.Block, error)
 	return block, nil
 }
 
-// reconcile turns a cumulative text snapshot into the not-yet-emitted suffix.
+// reconcile turns the current message's cumulative text snapshot into the
+// not-yet-emitted suffix.
 func (t *replyTranslator) reconcile(snapshot string) (string, error) {
-	if suffix, ok := strings.CutPrefix(snapshot, t.text); ok {
+	current := t.text[t.messageFrom:]
+	if suffix, ok := strings.CutPrefix(snapshot, current); ok {
 		return suffix, nil
 	}
-	if t.textPrefix != "" {
+	if t.textPrefix != "" && !t.later {
 		if rest, ok := strings.CutPrefix(snapshot, t.textPrefix); ok {
-			if suffix, ok := strings.CutPrefix(rest, t.text); ok {
+			if suffix, ok := strings.CutPrefix(rest, current); ok {
 				return suffix, nil
 			}
-			if t.text == "" {
+			if current == "" {
 				return rest, nil
 			}
 		}
 	}
-	if strings.HasPrefix(t.text, snapshot) {
+	if strings.HasPrefix(current, snapshot) {
 		return "", nil
 	}
 	return "", errors.New("Quick cloud text snapshot conflicts with streamed text")
+}
+
+// nextMessage opens the next message of a multi-step turn. Its text follows
+// the previous message's after a blank line, as separate bubbles would read.
+func (t *replyTranslator) nextMessage() []StreamEvent {
+	t.continuing = false
+	t.later = true
+	var events []StreamEvent
+	if strings.TrimSpace(t.text) != "" && !strings.HasSuffix(t.text, "\n\n") {
+		separator := "\n\n"
+		if strings.HasSuffix(t.text, "\n") {
+			separator = "\n"
+		}
+		t.text += separator
+		events = t.emit(separator, false)
+	}
+	t.messageFrom = len(t.text)
+	return events
 }
 
 func (t *replyTranslator) addUsage(usage TurnUsage) {
