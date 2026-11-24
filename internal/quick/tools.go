@@ -18,6 +18,13 @@ const maxToolDescription = 8192
 // device; permission requests for any other connector are denied.
 const connectorName = "mcp__quick2api"
 
+// preloadedSkills names the skill Quick groups this connector's tools under:
+// the connector name without its "mcp__" prefix. Until the skill is loaded
+// the model's first call to a device tool fails with "Unknown tool" and it
+// must call load_skill; in a fresh or imported session it often gives up
+// instead and replies with text (docs/preload-skills-experiment.md).
+var preloadedSkills = []string{strings.TrimPrefix(connectorName, "mcp__")}
+
 // toolAlias is the stable wire name Quick registers for a caller tool. The
 // original name is restored on every tool_call, so clients keep their own
 // naming even when it is not a valid Quick identifier.

@@ -911,6 +911,9 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
 	}
+	if c.registry != nil && !c.registry.empty() {
+		payload["preload_skills"] = preloadedSkills
+	}
 	if err := c.write(map[string]any{"type": "user_message", "payload": payload}); err != nil {
 		return err
 	}

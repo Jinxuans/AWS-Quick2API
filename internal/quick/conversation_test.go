@@ -362,6 +362,9 @@ func TestConversationNativeToolTurnAndSessionReuse(t *testing.T) {
 		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Quick2API tool routing") {
 			t.Errorf("routing instructions missing from custom_prompt: %q", prompt)
 		}
+		if skills, _ := payload["preload_skills"].([]any); len(skills) != 1 || skills[0] != "quick2api" {
+			t.Errorf("a tool turn must preload the device-tool skill, got preload_skills=%v", payload["preload_skills"])
+		}
 		_ = emitInnerFrame(ws, map[string]any{
 			"type":    "text_delta",
 			"payload": map[string]any{"delta": "Reading it."},
@@ -578,6 +581,9 @@ func TestConversationSendsUserLocaleAndLanguageRule(t *testing.T) {
 		mu.Unlock()
 		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Reply language: only text the user typed is the user speaking.") {
 			t.Errorf("reply-language rule missing from custom_prompt: %q", prompt)
+		}
+		if _, ok := payload["preload_skills"]; ok {
+			t.Errorf("a turn without tools must not preload a skill, got %v", payload["preload_skills"])
 		}
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
 	}
