@@ -200,9 +200,15 @@ func TestUsageNoticeAppliesCooldown(t *testing.T) {
 			} else if first.Code != http.StatusTooManyRequests || !strings.Contains(first.Body.String(), `"code":"rate_limit_exceeded"`) {
 				t.Fatalf("expected a quota error, got %d %s", first.Code, first.Body.String())
 			}
-			status := srv.store.Statuses()[0]
-			if status.ID != "a1" || status.CooldownKind != auth.CooldownSessionQuota || status.CooldownRemainingSec <= 0 {
-				t.Fatalf("expected the exhausted account to cool down: %+v", status)
+			// Selection is a weighted draw, so either account may take the first turn.
+			var cooled []string
+			for _, status := range srv.store.Statuses() {
+				if status.CooldownKind == auth.CooldownSessionQuota && status.CooldownRemainingSec > 0 {
+					cooled = append(cooled, status.ID)
+				}
+			}
+			if len(cooled) != 1 {
+				t.Fatalf("expected exactly the exhausted account to cool down, cooled=%v", cooled)
 			}
 
 			next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"two"}]}`)
@@ -224,7 +230,17 @@ func TestStickyConversationSkipsCoolingAccount(t *testing.T) {
 	if first := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"one"}]}`); first.Code != http.StatusOK {
 		t.Fatalf("could not seed a sticky session: %d %s", first.Code, first.Body.String())
 	}
-	srv.store.MarkCooldownWithKind("a1", auth.CooldownMonthlyQuota, time.Hour, "monthly quota exhausted")
+	// Selection is a weighted draw: cool whichever account holds the pooled session.
+	seeded := ""
+	for _, id := range []string{"a1", "a2"} {
+		if free, capacity := srv.manager.ConnectionLoad(id); free < capacity {
+			seeded = id
+		}
+	}
+	if seeded == "" {
+		t.Fatal("no account holds the seeded session")
+	}
+	srv.store.MarkCooldownWithKind(seeded, auth.CooldownMonthlyQuota, time.Hour, "monthly quota exhausted")
 
 	next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[
 		{"role":"user","content":"one"},{"role":"assistant","content":"ok"},{"role":"user","content":"two"}]}`)

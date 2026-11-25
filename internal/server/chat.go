@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"quick2api/internal/auth"
@@ -71,7 +72,8 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	}
 
 	// Prefer an account with a free connection; fall back to the plain pick so
-	// a full pool still rotates and queues.
+	// a full pool still rotates and queues. Among the candidates the store
+	// draws by quota left, free connections and recent health.
 	busy := make(map[string]bool, len(exclude))
 	for id := range exclude {
 		busy[id] = true
@@ -81,9 +83,9 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 			busy[status.ID] = true
 		}
 	}
-	acct, err := s.store.PickAccountExcluding(ctx, busy)
+	acct, err := s.store.PickAccountExcluding(ctx, busy, s.manager.ConnectionLoad)
 	if err != nil && len(busy) > len(exclude) {
-		acct, err = s.store.PickAccountExcluding(ctx, exclude)
+		acct, err = s.store.PickAccountExcluding(ctx, exclude, s.manager.ConnectionLoad)
 	}
 	if err != nil {
 		return auth.Account{}, nil, err
@@ -145,6 +147,28 @@ func rotatable(err error) bool {
 func transient(err error) bool {
 	var upstream *quick.UpstreamError
 	return errors.As(err, &upstream) && upstream.Retryable
+}
+
+// accountFault reports an attempt that failed on the account's connection,
+// not on the request, a quota or Quick's connection limit: the account gets
+// fewer new conversations until the failures decay.
+func accountFault(code string) bool {
+	switch strings.ToLower(code) {
+	case "connect_failed", "connect_timeout", "stream_closed", "stream_idle_timeout",
+		"delivery_failure", "service_overloaded", "service_error", "empty_stream":
+		return true
+	}
+	return false
+}
+
+// upstreamCode is a session-setup failure's normalized Quick code, "" when
+// the failure is not Quick's.
+func upstreamCode(err error) string {
+	var upstream *quick.UpstreamError
+	if errors.As(err, &upstream) {
+		return upstream.Code
+	}
+	return ""
 }
 
 // coolDownAfter applies the account cooldown a rate-limit or quota failure

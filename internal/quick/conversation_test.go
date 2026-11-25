@@ -55,6 +55,10 @@ type mockGateway struct {
 	failPuts        int
 	failUnregisters int
 
+	// usage answers profile/usage; usageFetches counts the requests.
+	usage        map[string]any
+	usageFetches int
+
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
 	onToolResult  func(ws *websocket.Conn, payload map[string]any)
 }
@@ -201,6 +205,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 				method, _ = params["_method"].(string)
 			}
 			switch {
+			case method == "GET" && path == "profile/usage":
+				g.usageFetches++
+				body, _ := json.Marshal(g.usage)
+				response = map[string]any{"type": "api_response", "status": 200, "body": string(body)}
 			case method == "GET" && strings.HasPrefix(path, "store/sessions/"):
 				sessionID := strings.TrimPrefix(path, "store/sessions/")
 				g.lookups = append(g.lookups, sessionID)

@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,9 +113,16 @@ type accountRuntime struct {
 	rateStreak    int
 	lastError     string
 	quota         *QuotaInfo
+	// turns counts completed turns since quota was last recorded, so busy
+	// accounts are re-measured sooner than idle ones.
+	turns int
+	// failures is a decaying count of attempts that failed on the account's
+	// connection, as of failedAt.
+	failures float64
+	failedAt time.Time
 }
 
-// Store manages the account pool, round-robin selection, cooldowns, per-account proxies, and OIDC refresh.
+// Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
 type Store struct {
 	path        string
 	refreshLead time.Duration
@@ -126,7 +136,8 @@ type Store struct {
 	mu       sync.RWMutex
 	accounts []*Account
 	runtime  map[string]*accountRuntime
-	rr       atomic.Uint64
+	// random draws account selections; tests make it deterministic.
+	random func() float64
 	// deleted holds IDs removed by DeleteAccount whose removal is not yet on
 	// disk, so the merging save drops them instead of keeping the file entry.
 	deleted map[string]struct{}
@@ -159,6 +170,7 @@ func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Stor
 		baseTr:      baseTr,
 		httpClients: make(map[string]*http.Client),
 		runtime:     make(map[string]*accountRuntime),
+		random:      rand.Float64,
 		deleted:     make(map[string]struct{}),
 	}
 	if err := s.Load(); err != nil {
@@ -574,24 +586,36 @@ func (s *Store) Statuses() []AccountStatus {
 	return out
 }
 
-// PickAccount selects an available account via round-robin and ensures its access token is fresh.
+// PickAccount selects an available account and ensures its access token is fresh.
 func (s *Store) PickAccount(ctx context.Context) (Account, error) {
-	return s.PickAccountExcluding(ctx, nil)
+	return s.PickAccountExcluding(ctx, nil, nil)
 }
 
-// PickAccountExcluding selects an available account not present in exclude via round-robin.
-func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]bool) (Account, error) {
+// LoadFunc reports how many of an account's Quick connections are free and
+// how many it may hold.
+type LoadFunc func(accountID string) (free, capacity int)
+
+// PickAccountExcluding selects an available account not in exclude. Each
+// candidate is drawn with probability proportional to its weight: quota
+// left, free connections (from load, when given) and recent health. A
+// weighted draw, not the best account, so that concurrent new conversations
+// spread over the good accounts instead of piling onto one.
+func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]bool, load LoadFunc) (Account, error) {
+	type candidate struct {
+		id     string
+		weight float64
+	}
 	s.mu.RLock()
 	hasEnabled := false
 	now := time.Now()
-	ready := make([]*Account, 0, len(s.accounts))
+	ready := make([]candidate, 0, len(s.accounts))
 	for _, a := range s.accounts {
 		if a.Disabled {
 			continue
 		}
 		hasEnabled = true
 		if !exclude[a.ID] && s.availableLocked(a, now) {
-			ready = append(ready, a)
+			ready = append(ready, candidate{id: a.ID, weight: s.weightLocked(a.ID, now)})
 		}
 	}
 	s.mu.RUnlock()
@@ -603,9 +627,126 @@ func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]boo
 		return Account{}, ErrAllCoolingDown
 	}
 
-	idx := int(s.rr.Add(1)-1) % len(ready)
-	chosen := ready[idx]
-	return s.EnsureFresh(ctx, chosen.ID, false)
+	total := 0.0
+	for i := range ready {
+		// Outside s.mu: load reads the connection manager's own lock.
+		if load != nil {
+			ready[i].weight *= loadFactor(load(ready[i].id))
+		}
+		total += ready[i].weight
+	}
+	chosen := ready[len(ready)-1].id
+	draw := s.random() * total
+	for _, c := range ready {
+		if draw < c.weight {
+			chosen = c.id
+			break
+		}
+		draw -= c.weight
+	}
+	return s.EnsureFresh(ctx, chosen, false)
+}
+
+const (
+	// unknownQuotaWeight stands in for an account whose quota has not been
+	// measured yet: average, so it gets traffic until its numbers arrive.
+	unknownQuotaWeight = 0.5
+	// minPickWeight keeps every available account drawable.
+	minPickWeight = 0.01
+	// failureHalfLife is how fast recorded connection failures are forgiven.
+	failureHalfLife = 10 * time.Minute
+)
+
+// weightLocked is an account's selection weight before connection load: the
+// share of its session quota left times the share of its monthly quota
+// left, so usage evens out across the pool, discounted by recent failures.
+func (s *Store) weightLocked(id string, now time.Time) float64 {
+	rt := s.runtime[id]
+	if rt == nil {
+		return unknownQuotaWeight
+	}
+	weight := unknownQuotaWeight
+	if q := rt.quota; q != nil {
+		weight = quotaLeft(q.SessionUsed, q.SessionLimit, q.SessionPercent) *
+			quotaLeft(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent)
+	}
+	weight /= 1 + decayedFailures(rt.failures, rt.failedAt, now)
+	return max(weight, minPickWeight)
+}
+
+// quotaLeft is the unused share of a quota window, from whichever of
+// percent and used/limit Quick reported (the larger use wins). A window
+// Quick reports nothing for counts as unused.
+func quotaLeft(used, limit, percent int) float64 {
+	share := float64(percent) / 100
+	if limit > 0 {
+		share = max(share, float64(used)/float64(limit))
+	}
+	return 1 - min(max(share, 0), 1)
+}
+
+// loadFactor scales an account's weight by its free connections; an account
+// with none left still counts a little, since an idle session can be retired
+// for one.
+func loadFactor(free, capacity int) float64 {
+	if capacity <= 0 {
+		return 1
+	}
+	return float64(min(max(free, 0), capacity)+1) / float64(capacity+1)
+}
+
+// decayedFailures halves a failure count every failureHalfLife since at.
+func decayedFailures(count float64, at, now time.Time) float64 {
+	if count == 0 || at.IsZero() {
+		return 0
+	}
+	return count * math.Exp2(-now.Sub(at).Seconds()/failureHalfLife.Seconds())
+}
+
+// NoteFailure records an attempt that failed on the account's connection
+// (it would not open, dropped or stalled). Recent failures lower the
+// account's weight for new conversations until they decay.
+func (s *Store) NoteFailure(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rt, ok := s.runtime[id]; ok {
+		now := time.Now()
+		rt.failures = decayedFailures(rt.failures, rt.failedAt, now) + 1
+		rt.failedAt = now
+	}
+}
+
+// QuotaDue lists enabled accounts whose quota snapshot is missing, older
+// than maxAge, or behind by at least maxTurns completed turns; never-measured
+// accounts first, then the oldest snapshots.
+func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []string {
+	type due struct {
+		id      string
+		updated int64
+	}
+	s.mu.RLock()
+	list := make([]due, 0, len(s.accounts))
+	for _, a := range s.accounts {
+		if a.Disabled {
+			continue
+		}
+		rt := s.runtime[a.ID]
+		var updated int64
+		if rt != nil && rt.quota != nil {
+			updated = rt.quota.UpdatedAt
+		}
+		stale := updated == 0 || now.Sub(time.Unix(updated, 0)) >= maxAge
+		if stale || (rt != nil && maxTurns > 0 && rt.turns >= maxTurns) {
+			list = append(list, due{id: a.ID, updated: updated})
+		}
+	}
+	s.mu.RUnlock()
+	sort.SliceStable(list, func(i, j int) bool { return list[i].updated < list[j].updated })
+	ids := make([]string, len(list))
+	for i, d := range list {
+		ids[i] = d.id
+	}
+	return ids
 }
 
 // EnsureAvailable prepares a preferred account for routing only if it is enabled
@@ -816,6 +957,7 @@ func (s *Store) NoteSuccess(id string) {
 	if rt, ok := s.runtime[id]; ok {
 		rt.rateStreak = 0
 		rt.lastError = ""
+		rt.turns++
 		if !time.Now().Before(rt.cooldownUntil) {
 			rt.cooldownKind = ""
 		}
@@ -961,6 +1103,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 	defer s.mu.Unlock()
 	if rt, ok := s.runtime[id]; ok {
 		rt.quota = &qc
+		rt.turns = 0
 		if kind != "" && dur > 0 {
 			until := now.Add(dur)
 			if until.After(rt.cooldownUntil) || rt.cooldownKind == kind || rt.cooldownKind == CooldownRateLimited {

@@ -149,6 +149,7 @@ func configSummary(cfg config.Config, cfgPath string) map[string]any {
 		"dormant_ttl_sec":             cfg.DormantTTLSec,
 		"queue_wait_sec":              cfg.QueueWaitSec,
 		"quota_stop_percent":          cfg.QuotaStopPercent,
+		"quota_refresh_sec":           cfg.QuotaRefreshSec,
 		"request_timeout_sec":         cfg.RequestTimeoutSec,
 		"stream_idle_timeout_sec":     cfg.StreamIdleTimeoutSec,
 		"request_log":                 cfg.RequestLogEnabled(),

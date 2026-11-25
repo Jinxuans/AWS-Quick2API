@@ -134,10 +134,19 @@ func (m *Manager) capLocked(s *accountSlots, now time.Time) int {
 
 // freeSlots counts the account's connections that are free or being freed.
 func (m *Manager) freeSlots(accountID string) int {
+	free, _ := m.ConnectionLoad(accountID)
+	return free
+}
+
+// ConnectionLoad reports the account's free Quick connections (free or being
+// freed) and how many it may hold right now; account selection weighs
+// accounts by it.
+func (m *Manager) ConnectionLoad(accountID string) (free, capacity int) {
 	m.slotMu.Lock()
 	defer m.slotMu.Unlock()
 	s := m.slotsLocked(accountID)
-	return m.capLocked(s, time.Now()) - s.live + s.closing
+	capacity = m.capLocked(s, time.Now())
+	return capacity - s.live + s.closing, capacity
 }
 
 // reserveSlot takes a connection slot of the account. A full account retires

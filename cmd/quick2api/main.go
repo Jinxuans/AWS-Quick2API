@@ -132,6 +132,7 @@ func main() {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	store.StartBackgroundRefresher(bgCtx)
+	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
 	go func() {
 		select {

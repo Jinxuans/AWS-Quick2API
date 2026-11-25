@@ -289,6 +289,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		if err != nil {
 			cancel()
 			if acct.ID != "" && rotatable(err) {
+				if accountFault(upstreamCode(err)) {
+					s.store.NoteFailure(acct.ID)
+				}
 				s.coolDownAfter(acct, err, id)
 				if len(tried)+1 < maxRotate {
 					tried[acct.ID] = true
@@ -336,6 +339,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		directive := s.pumpTurn(cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
 		cancel()
 		rl.attemptDone(directive)
+		if accountFault(directive.status) {
+			s.store.NoteFailure(acct.ID)
+		}
 
 		switch directive.kind {
 		case "stale_conn":

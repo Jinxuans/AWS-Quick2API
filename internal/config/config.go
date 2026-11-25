@@ -64,7 +64,10 @@ type Config struct {
 	QueueWaitSec int `yaml:"queue_wait_sec"`
 	// QuotaStopPercent cools an account down once its session or monthly
 	// usage reaches this percent, before Quick refuses it; 0 disables.
-	QuotaStopPercent int    `yaml:"quota_stop_percent"`
+	QuotaStopPercent int `yaml:"quota_stop_percent"`
+	// QuotaRefreshSec is how often each account's quota is re-measured in
+	// the background for account selection; < 0 disables it.
+	QuotaRefreshSec  int    `yaml:"quota_refresh_sec"`
 	RequestLog       *bool  `yaml:"request_log"`
 	RequestLogDir    string `yaml:"request_log_dir"`
 	LogRetentionDays int    `yaml:"log_retention_days"`
@@ -96,6 +99,7 @@ func Default() Config {
 		SessionTTLSec:            300,
 		MaxSessionsPerAccount:    4,
 		MaxConnectionsPerAccount: 5,
+		QuotaRefreshSec:          600,
 		DormantTTLSec:            1800,
 		QueueWaitSec:             60,
 		RequestLog:               boolPtr(true),
@@ -209,6 +213,12 @@ func Load(path string) (Config, error) {
 	if cfg.QueueWaitSec == 0 {
 		cfg.QueueWaitSec = 60
 	}
+	if cfg.QuotaRefreshSec == 0 {
+		cfg.QuotaRefreshSec = 600
+	}
+	if cfg.QuotaRefreshSec > 0 && cfg.QuotaRefreshSec < 60 {
+		return cfg, fmt.Errorf("quota_refresh_sec must be at least 60, or < 0 to disable the quota refresh, got %d", cfg.QuotaRefreshSec)
+	}
 	if cfg.QuotaStopPercent < 0 || cfg.QuotaStopPercent > 100 {
 		return cfg, fmt.Errorf("quota_stop_percent must be between 0 (off) and 100, got %d", cfg.QuotaStopPercent)
 	}
@@ -273,6 +283,15 @@ func (c Config) ContentRetention() time.Duration {
 // SessionTTL is how long an idle cloud conversation keeps its socket.
 func (c Config) SessionTTL() time.Duration {
 	return time.Duration(c.SessionTTLSec) * time.Second
+}
+
+// QuotaRefreshInterval is how often each account's quota is re-measured in
+// the background; 0 disables it.
+func (c Config) QuotaRefreshInterval() time.Duration {
+	if c.QuotaRefreshSec < 0 {
+		return 0
+	}
+	return time.Duration(c.QuotaRefreshSec) * time.Second
 }
 
 // DormantTTL is how long a retired idle session stays reattachable; 0

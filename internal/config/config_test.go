@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -84,6 +85,25 @@ func TestLoadUserTimezone(t *testing.T) {
 		if _, err = Load(writeConfig(t, "user_timezone: \""+bad+"\"\n")); err == nil || !strings.Contains(err.Error(), "user_timezone") {
 			t.Fatalf("expected user_timezone %q to be rejected, got %v", bad, err)
 		}
+	}
+}
+
+func TestLoadQuotaRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"# unset\n", 10 * time.Minute},
+		{"quota_refresh_sec: 120\n", 2 * time.Minute},
+		{"quota_refresh_sec: -1\n", 0},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.QuotaRefreshInterval() != tc.want {
+			t.Fatalf("%q: interval = %v, err %v; want %v", tc.yaml, cfg.QuotaRefreshInterval(), err, tc.want)
+		}
+	}
+	if _, err := Load(writeConfig(t, "quota_refresh_sec: 30\n")); err == nil || !strings.Contains(err.Error(), "quota_refresh_sec") {
+		t.Fatalf("an interval under a minute must be rejected, got %v", err)
 	}
 }
 
