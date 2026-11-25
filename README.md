@@ -33,6 +33,7 @@
   - 工具结果里的图片同样支持（Anthropic `tool_result` 的 `image` 块、Responses `function_call_output` 的 `input_image`、Chat Completions `tool` 消息的 `image_url`）：网关把图片作为附件上传到云端会话，在工具结果里替换为文件路径，由云端 agent 读取，因此不受单帧 64 KB 上限影响。
   - **原生工具通道**：工具调用以 Quick 的结构化 `tool_call` 帧回传，不再从模型文本里解析标签；工具名按客户端声明原样回填。每轮预加载工具所在的技能，新建或导入的会话里模型第一次调用工具就能成功，不会先报 `Unknown tool` 再去加载技能（验证记录见 [`docs/preload-skills-experiment.md`](docs/preload-skills-experiment.md)）。
   - **会话复用**：同一段对话历史命中后复用云端会话，只发送新增一轮；换账号或会话失效后自动通过官方历史导入接口续接。
+  - **omp 的输入预测（composer prediction）就地应答**：omp 每次回复后会带着整段对话再发一轮“预测用户下一句”的旁路请求。这轮若发给 Quick，会在对话的云端会话上多出一问一答，用户真正的下一轮就对不上会话、只能重新导入整段历史（长对话要一到几分钟，还要重新写入提示词缓存、消耗配额）；omp 约 15 秒后放弃这轮时还会关掉会话。网关识别这种请求，直接回 `NO_PREDICTION`（该提示词允许的“没有把握”回答），不发给 Quick，所以 omp 不再显示输入预测。请求日志里记为 `side_channel`。
   - **连接名额管理与会话休眠**：按账号统计全部 Quick 连接（拨号中、处理中、空闲），不超过 Quick 每账号 5 条的上限；名额紧张、空闲超时或 Quick 主动断开时，空闲会话关闭连接但保留云端会话（休眠），下一轮用同一设备 ID 接回，只发送新增一轮。全部账号满时请求排队等待，不直接报错。
   - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
