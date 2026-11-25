@@ -189,7 +189,12 @@ func (c *chatJSONSink) Tool(tool *quick.ToolUse) {
 		c.tools = append(c.tools, *tool)
 	}
 }
-func (c *chatJSONSink) Usage(usage *quick.TurnUsage) { c.usage = usage }
+func (c *chatJSONSink) Usage(usage *quick.TurnUsage) {
+	c.usage = usage
+	if served := servedModel(usage); served != "" {
+		c.model = served
+	}
+}
 func (c *chatJSONSink) KeepAlive()                   {}
 
 func (c *chatJSONSink) Finish(reason string) {

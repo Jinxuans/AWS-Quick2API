@@ -335,10 +335,14 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		canRetryStale := !retriedStale
 		canRetryAuth := !retriedAuth
 		canRotate := len(tried)+1 < maxRotate
-		sink := retryAfterSink{turnSink: opts.newSink(out, id, created, opts.modelEcho), s: s, out: out}
+		// A response names the model that served it (see servedModels); a
+		// JSON sink replaces this with the turn's own report.
+		model := s.served.lookup(acct.Region, opts.target.AgentMode, opts.modelEcho)
+		sink := retryAfterSink{turnSink: opts.newSink(out, id, created, model), s: s, out: out}
 		directive := s.pumpTurn(cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
 		cancel()
 		rl.attemptDone(directive)
+		s.served.record(acct.Region, opts.target.AgentMode, directive.usage)
 		if accountFault(directive.status) {
 			s.store.NoteFailure(acct.ID)
 		}

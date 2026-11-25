@@ -36,6 +36,7 @@ type Server struct {
 	convlog       *convlog.Logger // nil when conversation logging is off
 	probeURL      string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	oauthBaseURL  string          // optional sso-oidc override for unit tests
+	served        servedModels    // model Quick last reported per region and agent mode
 }
 
 // New creates a configured HTTP handler.

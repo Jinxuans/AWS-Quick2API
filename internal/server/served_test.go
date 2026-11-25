@@ -1,0 +1,88 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/websocket"
+)
+
+const testServedModel = "us.anthropic.claude-opus-5-5"
+
+// replyServedBy answers every turn with text and a turn_usage naming the model
+// Quick served it with.
+func replyServedBy(ws *websocket.Conn, served string) {
+	_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "ok"}})
+	_ = emitGatewayFrame(ws, map[string]any{"type": "turn_usage", "payload": map[string]any{
+		"input_tokens": 3, "output_tokens": 1, "model": "smart",
+		"resolved_model_id": served, "served_model_id": served,
+	}})
+	complete(ws, "ok")
+}
+
+// A non-streaming response names the model Quick served the turn with, not
+// the model name the client asked for, in every protocol.
+func TestJSONResponsesNameServedModel(t *testing.T) {
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/responses", `{"model":"quick-opus-5.5","input":"hi"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			stub := newGatewayStub(t)
+			srv := newGatewayServer(t, stub.srv.URL)
+			stub.onUser = func(ws *websocket.Conn, payload map[string]any) { replyServedBy(ws, testServedModel) }
+			response := postJSONTo(t, srv, tc.path, tc.body)
+			var body struct {
+				Model string `json:"model"`
+			}
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+				t.Fatalf("request failed: %d %s", response.Code, response.Body.String())
+			}
+			if body.Model != testServedModel {
+				t.Fatalf("model = %q, want the served model %q", body.Model, testServedModel)
+			}
+		})
+	}
+}
+
+// A stream names its model before the turn's usage arrives, so it uses the
+// model Quick last served the same mode with; until one is known, the
+// client's name. Another mode does not inherit it.
+func TestStreamNamesLastServedModelForMode(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { replyServedBy(ws, testServedModel) }
+	streamModels := func(model, text string) map[string]bool {
+		t.Helper()
+		response := postAPI(srv, "/v1/chat/completions", `{"model":"`+model+`","stream":true,"messages":[{"role":"user","content":"`+text+`"}]}`)
+		if response.Code != http.StatusOK {
+			t.Fatalf("stream failed: %d %s", response.Code, response.Body.String())
+		}
+		seen := map[string]bool{}
+		for _, frame := range sseFrames(response.Body.String()) {
+			if strings.HasPrefix(frame, ":") {
+				continue
+			}
+			var chunk struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal([]byte(frame), &chunk) == nil && chunk.Model != "" {
+				seen[chunk.Model] = true
+			}
+		}
+		return seen
+	}
+
+	if seen := streamModels("quick-opus-5.5", "one"); len(seen) != 1 || !seen["quick-opus-5.5"] {
+		t.Fatalf("a cold stream must name the requested model in every chunk, got %v", seen)
+	}
+	if seen := streamModels("quick-opus-5.5", "two"); len(seen) != 1 || !seen[testServedModel] {
+		t.Fatalf("a stream after a served turn must name the served model in every chunk, got %v", seen)
+	}
+	if seen := streamModels("quick-haiku-5.5", "three"); len(seen) != 1 || !seen["quick-haiku-5.5"] {
+		t.Fatalf("another mode must not inherit the served model, got %v", seen)
+	}
+}

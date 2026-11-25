@@ -1051,7 +1051,12 @@ func newResponsesJSONSink(w http.ResponseWriter, id string, created int64, model
 func (r *responsesJSONSink) Emitted() bool                { return false }
 func (r *responsesJSONSink) Text(delta string)            { r.parts.text("text", delta) }
 func (r *responsesJSONSink) KeepAlive()                   {}
-func (r *responsesJSONSink) Usage(usage *quick.TurnUsage) { r.usage = usage }
+func (r *responsesJSONSink) Usage(usage *quick.TurnUsage) {
+	r.usage = usage
+	if served := servedModel(usage); served != "" {
+		r.model = served
+	}
+}
 
 func (r *responsesJSONSink) Thinking(delta string) {
 	if r.reasoning {
