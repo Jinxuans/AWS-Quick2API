@@ -976,6 +976,17 @@ html, body {
   background: var(--err-bg);
 }
 
+.acct-skill-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.acct-skill-actions .link-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .acct-stats-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

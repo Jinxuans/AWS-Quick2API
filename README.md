@@ -49,6 +49,7 @@
   - **429 + `Retry-After`**：没有账号可用（全部冷却、配额耗尽或限流），或请求因上游限流 / 配额受限而失败时返回 `429`，`Retry-After` 为最早一个账号冷却结束的秒数（向上取整，最少 1、最多 3600）；流式响应头已发出（已有输出或心跳）时改为在错误事件消息末尾附加 `(retry after Ns)`。连接数超限排队超时的 `429` 不带该头。
   - **单账号独立出口代理**：支持全局代理及单账号级 `proxy_url` 覆盖（`http` / `https` / `socks5` / `socks5h` / `direct` 强制直连），各账号的 OIDC 刷新、WebSocket 聊天、配额查询与出口探测均严格走各自代理通道。
   - **零停机热重载**：支持 `kill -HUP <pid>` 或 `POST /admin/reload`，平滑应用新增/禁用/删除及代理变更，同时保留运行中更鲜活的 Token 与配额状态。
+  - **一键关闭内置技能**：账号卡片的「内置技能」一栏可检查该账号在 Quick 中开启了几个内置技能，并「全部关闭」或「还原」。网关的会话用不到这些技能，而每个开启的技能都会把目录条目加进每一轮的提示词：实测全部关闭后每轮输入少约 1.26 万 token（约 7 万 → 5.7 万），新会话需要写入的缓存少约 35%，客户端工具、图片、历史导入均不受影响。Quick 对每个技能有两处开关（技能本身与 `skill:<id>` 集成项，两者偶尔不同步），网关两处都关，并跳过网关自身注册的 `quick2api` 技能。关掉的项记录在 `accounts.json` 的 `cloud_skills_restore`，「还原」只重新打开这些项，原本就关着的不动。开关保存在 Quick 账号里，同一账号在 Quick 网页 / 桌面端也会看到技能被关闭，只建议用于网关专用账号；网页「连接器」页的开关是另一套权限策略，网关不改动。
 - **多种账号接入方式**
   - **Web 控制台远程 OAuth 回调登录**：适配无浏览器 VPS 场景，生成 AWS `sso-oidc` PKCE 授权链接并在本地浏览器登录后，复制跳转的 `127.0.0.1` 回调 URL 粘贴提交即可完成入库与热重载。
   - **Web 控制台 JSON 导入**：支持粘贴单账号对象、账号数组或完整 `accounts.json` 一键导入。
@@ -631,6 +632,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/toggle` | 启用或禁用指定账号（`{"id","disabled"}`） |
 | `POST /admin/accounts/delete` | 永久删除指定账号（`{"id"}`）并原子持久化 |
 | `POST /admin/accounts/reset-cooldown` | 清除单个账号（`{"id"}`）或全部账号（`{}`）的冷却状态 |
+| `POST /admin/accounts/cloud-skills` | 检查、全部关闭或还原账号的 Quick 内置技能（`{"id","action":"check" \| "disable" \| "restore"}`）；关闭约需 1 分钟，同一账号同时只运行一个操作 |
 | `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（**仅管理员会话**，需开启 `request_log_content`） |
 
 ---

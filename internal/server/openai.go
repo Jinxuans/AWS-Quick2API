@@ -37,6 +37,7 @@ type Server struct {
 	probeURL      string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	oauthBaseURL  string          // optional sso-oidc override for unit tests
 	served        servedModels    // model Quick last reported per region and agent mode
+	skillOps      busyAccounts    // accounts with a built-in skill action running
 }
 
 // New creates a configured HTTP handler.
@@ -93,6 +94,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/accounts/reset-cooldown", s.withAdminAuth(s.handleAdminResetCooldown))
 	s.mux.HandleFunc("/admin/accounts/toggle", s.withAdminAuth(s.handleAdminAccountToggle))
 	s.mux.HandleFunc("/admin/accounts/delete", s.withAdminAuth(s.handleAdminAccountDelete))
+	s.mux.HandleFunc("/admin/accounts/cloud-skills", s.withAdminAuth(s.handleAdminCloudSkills))
 	return s
 }
 

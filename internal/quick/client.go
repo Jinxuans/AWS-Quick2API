@@ -388,81 +388,17 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 	}
 }
 
-// FetchUsage calls POST {tenant_url}/integration/quick-work/qbs-event for profile/usage.
+// FetchUsage reads the account's profile/usage quota snapshot.
 func (m *Manager) FetchUsage(ctx context.Context, acct auth.Account) (map[string]any, error) {
-	env := map[string]any{
-		"eventType": "invokeAgent",
-		"eventBody": map[string]any{
-			"invokeAgent": map[string]any{
-				"path": "profile/usage",
-				"queryParams": map[string]string{
-					"_method":     "GET",
-					"surfaceType": m.surfaceType,
-				},
-				"body": map[string]any{},
-			},
-		},
-	}
-	rawBody, err := json.Marshal(env)
+	raw, err := m.invokeAgent(ctx, acct, http.MethodGet, "profile/usage", nil)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acct.TenantURL+"/integration/quick-work/qbs-event", bytes.NewReader(rawBody))
-	if err != nil {
-		return nil, err
+	var usage map[string]any
+	if err := json.Unmarshal(raw, &usage); err != nil {
+		return nil, fmt.Errorf("profile/usage returned no object: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-	req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
-	effProxy := m.effectiveProxy(acct)
-	hc, err := m.httpClientForProxy(effProxy)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return nil, netproxy.SanitizeError(err, effProxy)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, &AuthError{Status: resp.StatusCode, Msg: string(body)}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("qbs-event profile/usage failed (%d): %s", resp.StatusCode, truncate(string(body), 300))
-	}
-
-	var outer map[string]any
-	if err := json.Unmarshal(body, &outer); err != nil {
-		return nil, err
-	}
-	var inner any = outer
-	if er, ok := outer["eventResponse"].(map[string]any); ok {
-		if iar, ok := er["invokeAgentResponse"]; ok {
-			inner = iar
-		}
-	}
-	if s, ok := inner.(string); ok {
-		var m2 map[string]any
-		if err := json.Unmarshal([]byte(s), &m2); err == nil {
-			inner = m2
-		}
-	}
-	if m2, ok := inner.(map[string]any); ok {
-		if m2["type"] == "api_response" {
-			if bs, ok := m2["body"].(string); ok {
-				var u map[string]any
-				if err := json.Unmarshal([]byte(bs), &u); err == nil {
-					return u, nil
-				}
-			}
-		}
-		return m2, nil
-	}
-	return outer, nil
+	return usage, nil
 }
 
 // ParseQuota converts a raw profile/usage response map into a structured auth.QuotaInfo.

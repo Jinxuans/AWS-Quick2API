@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -58,6 +59,52 @@ type Account struct {
 	RefreshTokenExpiry    float64 `json:"refresh_token_expiry,omitempty"`
 	AWSAccountID          string  `json:"aws_account_id,omitempty"`
 	ExternalID            string  `json:"external_id,omitempty"`
+	// CloudSkillsRestore lists the built-in Quick skills the gateway switched
+	// off on this account, so they can be switched back on.
+	CloudSkillsRestore *CloudSkillsRestore `json:"cloud_skills_restore,omitempty"`
+}
+
+// CloudSkillsRestore names what the gateway switched off, by the call that
+// switched it: Skills through skill_toggle, Integrations through
+// integration_toggle ("skill:<id>" entries Quick keeps apart from the skill).
+type CloudSkillsRestore struct {
+	Skills       []string `json:"skills,omitempty"`
+	Integrations []string `json:"integrations,omitempty"`
+}
+
+// Empty reports whether nothing is left to switch back on.
+func (r *CloudSkillsRestore) Empty() bool {
+	return r == nil || len(r.Skills)+len(r.Integrations) == 0
+}
+
+// Merge returns the union of both lists, keeping r's order first.
+func (r *CloudSkillsRestore) Merge(other *CloudSkillsRestore) *CloudSkillsRestore {
+	out := &CloudSkillsRestore{}
+	for _, list := range []*CloudSkillsRestore{r, other} {
+		if list == nil {
+			continue
+		}
+		out.Skills = appendMissing(out.Skills, list.Skills)
+		out.Integrations = appendMissing(out.Integrations, list.Integrations)
+	}
+	return out
+}
+
+func appendMissing(dst, src []string) []string {
+	for _, v := range src {
+		if !slices.Contains(dst, v) {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+// CloudSkills is the latest read of an account's built-in Quick skills,
+// merged across Quick's skill and integration views by bare skill id.
+type CloudSkills struct {
+	Enabled   []string `json:"enabled"`
+	Total     int      `json:"total"`
+	CheckedAt int64    `json:"checked_at"`
 }
 
 // QuotaInfo holds the latest parsed profile/usage snapshot for an account.
@@ -93,6 +140,10 @@ type AccountStatus struct {
 	LastError            string     `json:"last_error,omitempty"`
 	HasRefreshToken      bool       `json:"has_refresh_token"`
 	Quota                *QuotaInfo `json:"quota,omitempty"`
+	// CloudSkills is unset until the account's built-in skills are checked.
+	CloudSkills *CloudSkills `json:"cloud_skills,omitempty"`
+	// CloudSkillsRestorable counts the skills the gateway can switch back on.
+	CloudSkillsRestorable int `json:"cloud_skills_restorable,omitempty"`
 }
 
 // ReloadResult summarizes changes detected during an atomic accounts.json hot reload.
@@ -113,6 +164,7 @@ type accountRuntime struct {
 	rateStreak    int
 	lastError     string
 	quota         *QuotaInfo
+	cloudSkills   *CloudSkills
 	// turns counts completed turns since quota was last recorded, so busy
 	// accounts are re-measured sooner than idle ones.
 	turns int
@@ -524,6 +576,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 	var cd int64
 	var cdKind, cdUntil, lastErr string
 	var quotaCopy *QuotaInfo
+	var skillsCopy *CloudSkills
 	if rt != nil {
 		if now.Before(rt.cooldownUntil) {
 			cd = int64(rt.cooldownUntil.Sub(now).Seconds())
@@ -537,6 +590,10 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		if rt.quota != nil {
 			qc := *rt.quota
 			quotaCopy = &qc
+		}
+		if rt.cloudSkills != nil {
+			sc := *rt.cloudSkills
+			skillsCopy = &sc
 		}
 	}
 	host := ""
@@ -555,7 +612,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 	if proxyDisplay == "" && s.globalProxy != "" {
 		proxyDisplay = netproxy.Redact(s.globalProxy) + " (global)"
 	}
-	return AccountStatus{
+	st := AccountStatus{
 		ID:                   a.ID,
 		Email:                a.Email,
 		DisplayName:          a.DisplayName,
@@ -571,7 +628,12 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		LastError:            lastErr,
 		HasRefreshToken:      a.RefreshToken != "",
 		Quota:                quotaCopy,
+		CloudSkills:          skillsCopy,
 	}
+	if r := a.CloudSkillsRestore; r != nil {
+		st.CloudSkillsRestorable = len(r.Skills) + len(r.Integrations)
+	}
+	return st
 }
 
 // Statuses returns secret-free status snapshots for all accounts.
@@ -1031,6 +1093,51 @@ func (s *Store) UpdateProfile(id, email, displayName, awsAccountID, externalID s
 		log.Printf("[auth] warning: failed to persist discovered profile for %s: %v", id, err)
 	}
 	return true
+}
+
+// SetCloudSkills records the latest read of an account's built-in skills.
+func (s *Store) SetCloudSkills(id string, info *CloudSkills) (AccountStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.findLocked(id)
+	if target == nil {
+		return AccountStatus{}, fmt.Errorf("account %q not found", id)
+	}
+	if rt := s.runtime[id]; rt != nil {
+		rt.cloudSkills = info
+	}
+	return s.statusLocked(target, time.Now()), nil
+}
+
+// SetCloudSkillsRestore persists the skills the gateway may switch back on
+// for an account; an empty list clears it. The in-memory list is rolled back
+// if accounts.json cannot be written, so it never claims more than the file.
+func (s *Store) SetCloudSkillsRestore(id string, restore *CloudSkillsRestore) (AccountStatus, error) {
+	if restore.Empty() {
+		restore = nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.findLocked(id)
+	if target == nil {
+		return AccountStatus{}, fmt.Errorf("account %q not found", id)
+	}
+	old := target.CloudSkillsRestore
+	target.CloudSkillsRestore = restore
+	if err := s.saveLocked(); err != nil {
+		target.CloudSkillsRestore = old
+		return AccountStatus{}, fmt.Errorf("persist account state: %w", err)
+	}
+	return s.statusLocked(target, time.Now()), nil
+}
+
+func (s *Store) findLocked(id string) *Account {
+	for _, a := range s.accounts {
+		if a.ID == id {
+			return a
+		}
+	}
+	return nil
 }
 
 // SetQuotaStopPercent sets the usage percentage at which UpdateQuota cools an

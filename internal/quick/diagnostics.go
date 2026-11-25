@@ -162,7 +162,7 @@ func (c *conversation) errorDiag(event inbound) *Diagnostic {
 	return &Diagnostic{Event: "upstream_error", Detail: detail}
 }
 
-func sortedKeys(values map[string]any) []string {
+func sortedKeys[V any](values map[string]V) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
 		keys = append(keys, key)

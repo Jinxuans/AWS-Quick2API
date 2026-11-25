@@ -20,6 +20,7 @@
     logTag: "all",
     logSearch: "",
     probeResults: {},
+    skillBusy: {},
     statusFetchedAt: 0,
     proxyModalAcctId: "",
     oauthSession: null,
@@ -721,6 +722,17 @@
         ? `<span class="acct-probe-pill ${probe.ok ? "ok" : "err"}" title="${esc(probe.ok ? `出口 IP ${probe.ip}` : probe.error)}">${probe.ok ? `${esc(probe.ip)} · ${probe.latency}ms` : "探测失败"}</span>`
         : "";
 
+      const cs = a.cloud_skills;
+      const restorable = a.cloud_skills_restorable || 0;
+      const skillBusy = state.skillBusy[a.id];
+      const skillsText = skillBusy
+        ? skillBusy
+        : (cs ? (cs.enabled.length === 0 ? `已全部关闭 · 共 ${cs.total} 个` : `开启 ${cs.enabled.length} / ${cs.total}`) : "未检查");
+      const skillsTitle = cs
+        ? `检查于 ${fmtClock(cs.checked_at)}${cs.enabled.length ? "\n开启：" + cs.enabled.join(", ") : ""}${restorable ? `\n可还原 ${restorable} 项` : ""}`
+        : "读取该账号在 Quick 中开启的内置技能";
+      const skillsDis = skillBusy ? " disabled" : "";
+
       const hasName = !!a.display_name;
       const hasEmail = !!a.email;
       const primaryTitle = hasName ? a.display_name : (hasEmail ? a.email : a.id);
@@ -751,6 +763,17 @@
                 <span class="acct-proxy-val" title="${esc(proxyDisplay)}">${esc(proxyDisplay)}</span>
               </div>
               ${probeBadge}
+            </div>
+            <div class="acct-proxy-bar">
+              <div class="acct-proxy-main">
+                <span class="acct-proxy-label">内置技能</span>
+                <span class="acct-proxy-val" title="${esc(skillsTitle)}">${esc(skillsText)}</span>
+              </div>
+              <div class="acct-skill-actions">
+                <button type="button" class="link-btn" data-act="skills-check" data-id="${esc(a.id)}"${skillsDis}>检查</button>
+                <button type="button" class="link-btn" data-act="skills-disable" data-id="${esc(a.id)}"${skillsDis || (cs && cs.enabled.length === 0 ? " disabled" : "")}>全部关闭</button>
+                ${restorable ? `<button type="button" class="link-btn" data-act="skills-restore" data-id="${esc(a.id)}"${skillsDis}>还原 ${restorable}</button>` : ""}
+              </div>
             </div>
             <div class="acct-stats-row">
               <div class="acct-stat">
@@ -1375,6 +1398,40 @@
     }
   }
 
+  const SKILL_ACTIONS = {
+    check: { busy: "读取中…", done: (n, a) => `${a.id} 内置技能：${skillSummary(a)}` },
+    disable: { busy: "关闭中…", done: (n, a) => `${a.id} 已关闭 ${n} 项内置技能，${skillSummary(a)}` },
+    restore: { busy: "还原中…", done: (n, a) => `${a.id} 已还原 ${n} 项内置技能，${skillSummary(a)}` },
+  };
+
+  function skillSummary(a) {
+    const cs = a && a.cloud_skills;
+    if (!cs) return "状态未知";
+    return cs.enabled.length === 0 ? "当前全部关闭" : `当前开启 ${cs.enabled.length} / ${cs.total}`;
+  }
+
+  async function runCloudSkills(acctId, action) {
+    if (action === "disable" && !window.confirm(
+      `关闭账号 ${acctId} 在 Quick 中的全部内置技能？\n\n` +
+      "网关用不到这些技能，关闭后每轮少发约 1.2 万 token 的技能目录。" +
+      "开关保存在 Quick 账号里，同一账号在 Quick 网页 / 桌面端也会看到技能被关闭；可随时点「还原」恢复。",
+    )) return;
+    state.skillBusy[acctId] = SKILL_ACTIONS[action].busy;
+    renderAccountsTab();
+    try {
+      const res = await apiFetch("/admin/accounts/cloud-skills", {
+        method: "POST",
+        body: { id: acctId, action },
+      });
+      toast(SKILL_ACTIONS[action].done(res.switched || 0, res.account));
+    } catch (err) {
+      if (!err.unauthorized) toast("内置技能操作失败: " + err.message, true);
+    } finally {
+      delete state.skillBusy[acctId];
+      await fetchCore(false);
+    }
+  }
+
   function switchAddAccountMode(mode) {
     state.oauthMode = mode === "import" ? "import" : "oauth";
     $("add-acct-tabs").querySelectorAll(".seg-btn").forEach((b) => {
@@ -1668,6 +1725,9 @@
       else if (act === "reset-cd") resetAccountCooldown(id);
       else if (act === "toggle") toggleAccountDisabled(id, btn.getAttribute("data-disabled") !== "1");
       else if (act === "delete") deleteAccount(id);
+      else if (act === "skills-check") runCloudSkills(id, "check");
+      else if (act === "skills-disable") runCloudSkills(id, "disable");
+      else if (act === "skills-restore") runCloudSkills(id, "restore");
       else if (act === "open-oauth") openOAuthModal("oauth");
       else if (act === "fetch-usage") $("btn-fetch-usage").click();
     });
