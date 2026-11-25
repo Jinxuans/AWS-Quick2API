@@ -119,6 +119,8 @@ func (m *Manager) missReason(prefixKey, accountID string) (reason, detail string
 		return "in_use", ""
 	case stickAdvanced:
 		return "forked", ""
+	case stickStopped:
+		return "stopped", ""
 	case stickPooled:
 		return "missed", ""
 	case "idle_expired":

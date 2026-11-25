@@ -203,6 +203,37 @@ func Key(identity, model, system string, messages []Message) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Chain names every prefix of an already normalized history at once:
+// Chain(...)[i] identifies messages[:i] under that account, model and
+// system prompt. Each entry extends the one before it (ChainNext), so a
+// session that gains messages extends its chain instead of rehashing the
+// whole history, unlike Key.
+func Chain(identity, model, system string, messages []Message) []string {
+	seed, _ := json.Marshal(map[string]any{"identity": identity, "model": model, "system": system})
+	sum := sha256.Sum256(seed)
+	keys := make([]string, 0, len(messages)+1)
+	key := hex.EncodeToString(sum[:])
+	keys = append(keys, key)
+	for _, message := range messages {
+		key = ChainNext(key, message)
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// ChainNext extends a Chain key by one message, normalized as Key would.
+func ChainNext(key string, message Message) string {
+	normalized := Normalize([]Message{message})
+	if len(normalized) == 0 {
+		normalized = []Message{{Role: message.Role}}
+	}
+	encoded, _ := json.Marshal(canonical(normalized)[0])
+	hash := sha256.New()
+	hash.Write([]byte(key))
+	hash.Write(encoded)
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
 func canonical(messages []Message) []any {
 	out := make([]any, 0, len(messages))
 	for _, message := range messages {

@@ -125,6 +125,16 @@ type Manager struct {
 	dormantTTL     time.Duration
 	pendingDeletes map[string][]pendingDelete
 
+	// forksMu guards the user messages pooled sessions can branch at
+	// (branch.go), each conversation's forkKeys and settling, and the
+	// conversations whose stopped reply is still ending.
+	forksMu       sync.Mutex
+	forks         map[string]forkPoint
+	settlingConvs map[*conversation]struct{}
+	// settleWait bounds how long a stopped reply may take to end before its
+	// session is closed instead of kept for a branch.
+	settleWait time.Duration
+
 	janitorStop chan struct{}
 	closeOnce   sync.Once
 }
@@ -163,6 +173,9 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		dormant:        make(map[string]*dormantSession),
 		dormantTTL:     defaultDormantTTL,
 		pendingDeletes: make(map[string][]pendingDelete),
+		forks:          make(map[string]forkPoint),
+		settlingConvs:  make(map[*conversation]struct{}),
+		settleWait:     defaultSettleWait,
 		janitorStop:    make(chan struct{}),
 	}
 	go m.janitor()

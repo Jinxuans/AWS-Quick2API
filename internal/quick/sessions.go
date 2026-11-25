@@ -55,8 +55,10 @@ func accountIdentity(acct auth.Account) string {
 // Route describes how a turn reached its cloud session.
 type Route struct {
 	// Path is "reuse" (a pooled session), "reattach" (a dormant session on a
-	// new socket), "import" (a fresh session seeded with the caller's
-	// history) or "new" (a fresh session, no history).
+	// new socket), "branch" (a branch of a pooled session, made by editing
+	// the user message where the histories part), "import" (a fresh session
+	// seeded with the caller's history) or "new" (a fresh session, no
+	// history).
 	Path string
 	// Reason says why no pooled session was reused: "hit" on reuse, "dormant"
 	// on reattach, otherwise "new", "unknown_parent", "account_changed",
@@ -167,6 +169,9 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		fallback, fallbackDetail = "reattach_failed", stale.Error()
 	}
 
+	if conv, route, ok, err := m.branchConversation(ctx, acct, req, stickKey, messages, last); ok {
+		return conv, route, err
+	}
 	return m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail)
 }
 
@@ -200,6 +205,9 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 		conv.close("import_failed")
 		return nil, route, err
 	}
+	keys := chat.Chain(accountIdentity(acct), req.AgentMode, req.System, imported)
+	m.importForks(conv, imported, keys)
+	conv.chain, conv.chainLen = keys[len(imported)], len(imported)
 	if len(last.ResultBlocks()) > 0 && len(imported) == len(messages) {
 		conv.importedResults = true
 	}
@@ -313,6 +321,15 @@ func (m *Manager) cleanupSessions() {
 // Dormant sessions cannot be reattached after a restart, so they are deleted
 // first, over the pooled sockets or, briefly, a fresh one per account.
 func (m *Manager) closeSessions() {
+	m.forksMu.Lock()
+	settling := make([]*conversation, 0, len(m.settlingConvs))
+	for c := range m.settlingConvs {
+		settling = append(settling, c)
+	}
+	m.forksMu.Unlock()
+	for _, c := range settling {
+		c.close("shutdown")
+	}
 	m.dormantMu.Lock()
 	dormant := m.dormant
 	m.dormant = make(map[string]*dormantSession)
@@ -362,15 +379,28 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		}
 	}
 	fail := func(err error) {
+		if c.branchPending && ctx.Err() == nil {
+			// Quick refused the edit or never named the branch: the retry
+			// imports the history instead.
+			err = branchFailed(err)
+		}
 		send(errorEvent(err))
 		c.close("turn_failed")
 	}
 
 	c.beginTrail()
+	edit := c.edit
+	c.edit = nil
 	results := last.ResultBlocks()
 	resuming := len(c.pending) > 0
 	importedResults := c.importedResults
 	c.importedResults = false
+	// forkKey names the history before the user message this turn sends:
+	// editing that message later branches the session there.
+	forkKey := ""
+	if !resuming && !importedResults && len(messages) >= 2 && forkableMessage(last) {
+		forkKey = c.prefixChain(identity, req, messages)
+	}
 	frames := 1
 	if resuming {
 		if err := c.toolResults(ctx, results, last.Text()); err != nil {
@@ -410,12 +440,18 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			}
 			log.Printf("[quick-ws] attachment warning %s: %v", c.logTag(), err)
 		}
-		sent, err := c.sendTurn(ctx, req, text, attachments)
+		sent, err := c.sendTurn(ctx, req, text, attachments, edit)
 		if err != nil {
 			fail(err)
 			return
 		}
 		frames = sent
+		if sent != 1 {
+			// A staged prompt is several user messages; editing the last one
+			// would keep the others.
+			forkKey = ""
+		}
+		c.branchPending = edit != nil
 	}
 	// A disconnected client is noticed by the select below.
 	send(StreamEvent{Kind: "sent", Frames: frames})
@@ -447,8 +483,8 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	for !finished {
 		select {
 		case <-ctx.Done():
-			c.stopGeneration()
-			fail(ctx.Err())
+			send(errorEvent(ctx.Err()))
+			c.leave(forkKey)
 			return
 		case <-hardDeadline.C:
 			fail(timedOut("Quick cloud reply timed out"))
@@ -466,6 +502,15 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			for _, event := range batch {
 				c.noteInbound(event.kind)
 				switch event.kind {
+				case "tree_delta", "tree_sync":
+					// The edit made a branch; the conversation continues there.
+					if c.branchPending {
+						if id := branchSession(event.payload); id != "" {
+							c.setThread(id)
+							c.branchPending = false
+						}
+					}
+					continue
 				case "permission_request":
 					approved, writeErr := c.answerPermission(c.registry, event)
 					send(StreamEvent{Kind: "diagnostic", Diag: c.permissionDiag(event.payload, approved, writeErr)})
@@ -497,8 +542,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 					if !send(translated) {
 						// The client is gone; stop the reply instead of letting
 						// Quick keep generating into a socket nobody reads.
-						c.stopGeneration()
-						c.close("client_gone")
+						c.leave(forkKey)
 						return
 					}
 				}
@@ -525,6 +569,17 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		fail(errors.New("Quick cloud completed with an empty reply"))
 		return
 	}
+	if c.branchPending {
+		// The reply came without Quick naming the branch it made, so the
+		// session the next turn would go to is unknown.
+		c.close("branch_unnamed")
+		send(StreamEvent{Kind: "complete", Reply: &assistant})
+		return
+	}
+	if forkKey != "" {
+		c.mgr.addFork(c, forkKey, c.lastUserID, c.thread)
+	}
+	c.advanceChain(identity, req, messages, assistant)
 	history := make([]chat.Message, 0, len(messages)+1)
 	history = append(history, messages...)
 	history = append(history, assistant)
@@ -557,8 +612,10 @@ func hasToolUse(message chat.Message) bool {
 }
 
 // sendTurn sends the new user turn, staging it across several frames only when
-// a single frame would exceed Quick's size limit. It returns the frame count.
-func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment) (int, error) {
+// a single frame would exceed Quick's size limit. With edit the turn replaces
+// that user message, branching the session (branch.go). It returns the frame
+// count.
+func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment, edit *forkPoint) (int, error) {
 	prompts := c.promptSet(req)
 	frame := TurnRequest{
 		Text:                   text,
@@ -576,8 +633,15 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 	if err != nil {
 		return 0, err
 	}
+	if edit != nil && len(turns) > 1 {
+		return 0, branchFailed(errors.New("an edited message cannot be staged across several messages"))
+	}
 	for index, turn := range turns {
-		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, turn.Attachments); err != nil {
+		var editOf *forkPoint
+		if index == 0 {
+			editOf = edit
+		}
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, editOf, turn.Attachments); err != nil {
 			return index, err
 		}
 		if index+1 < len(turns) {

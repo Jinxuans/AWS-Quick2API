@@ -208,7 +208,7 @@ finalize:
 
 func immediateRetry(code string) bool {
 	switch strings.ToLower(code) {
-	case "stream_closed", "delivery_failure", "internalfailure", "session_stale":
+	case "stream_closed", "delivery_failure", "internalfailure", "session_stale", "branch_failed":
 		return true
 	}
 	return false

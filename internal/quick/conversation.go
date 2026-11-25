@@ -168,6 +168,31 @@ type conversation struct {
 	origin string
 	turns  int
 
+	// Branching (branch.go). thread is the session the next turn goes to;
+	// root is the session the conversation started on once a branch
+	// replaced it. Quick deletes a session's branches with it, and the
+	// virtual device keeps the root's name. threadMu guards thread and root
+	// for readers off the turn goroutine.
+	root     string
+	threadMu sync.Mutex
+	// chain is the chat.Chain key of the history the cloud session holds
+	// and chainLen its message count; -1 when the gateway does not know it.
+	chain    string
+	chainLen int
+	// edit is the fork point the next turn edits instead of appending a user
+	// message; branchPending holds from sending that edit until Quick names
+	// the branch it made.
+	edit          *forkPoint
+	branchPending bool
+	// lastUserID is the message_id of the user message sent last.
+	lastUserID string
+	// branchOnly marks a session whose history matches no client history
+	// (its reply was stopped): it stays pooled only for its fork points.
+	branchOnly bool
+	// forkKeys and settling are guarded by the manager's forksMu.
+	forkKeys []string
+	settling chan struct{}
+
 	// Diagnostics, owned by the goroutine running a turn: when the current
 	// turn started, its inbound frames, and the last permission answered on
 	// this socket, possibly in an earlier turn.
@@ -295,6 +320,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		batches:  make(chan []inbound, 32),
 		done:     make(chan struct{}),
 		stop:     make(chan struct{}),
+		chainLen: -1,
 	}
 	conv.req.Store(req.RequestID)
 	m.liveConvs.Add(1)
@@ -694,8 +720,10 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		close(c.stop)
 		c.slot.markClosing()
 		if deleteSession && c.mgr != nil && c.mgr.deleteSession && reason != "shutdown" {
-			if isClosed(c.done) || c.writeDelete(c.thread) != nil {
-				c.mgr.queueDelete(c.acct.ID, c.thread)
+			// Deleting the root deletes every branch of it too.
+			root := c.rootThread()
+			if isClosed(c.done) || c.writeDelete(root) != nil {
+				c.mgr.queueDelete(c.acct.ID, root)
 			}
 		}
 		c.writeMu.Lock()
@@ -727,6 +755,7 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 			}()
 		}
 		c.mgr.markStick(c.currentStickKey(), c, reason)
+		c.mgr.dropForks(c)
 		if c.mgr.debug {
 			log.Printf("[quick-ws] closed conversation %s reason=%s", c.logTag(), reason)
 		}
@@ -837,7 +866,7 @@ func (c *conversation) register(ctx context.Context) error {
 	c.registered.Store(true)
 	result, err := c.api(ctx, "putOutpost", map[string]any{
 		"outpostId":    c.outpost,
-		"name":         outpostName(c.thread),
+		"name":         outpostName(c.rootThread()),
 		"outpostType":  "DESKTOP",
 		"capabilities": capabilities,
 		"status":       "ONLINE",
@@ -897,11 +926,42 @@ func (c *conversation) unregister(ctx context.Context) {
 
 // logTag identifies the conversation in runtime log lines.
 func (c *conversation) logTag() string {
+	c.threadMu.Lock()
 	tag := "account=" + c.acct.ID + " thread=" + c.thread
+	c.threadMu.Unlock()
 	if req, _ := c.req.Load().(string); req != "" {
 		tag += " req=" + req
 	}
 	return tag
+}
+
+// rootThread is the session the conversation started on: the one to delete,
+// and the one its virtual device is named after.
+func (c *conversation) rootThread() string {
+	c.threadMu.Lock()
+	defer c.threadMu.Unlock()
+	if c.root != "" {
+		return c.root
+	}
+	return c.thread
+}
+
+// setThread moves the conversation to another session of its tree, keeping
+// the session it started on as the root.
+func (c *conversation) setThread(thread string) {
+	c.threadMu.Lock()
+	defer c.threadMu.Unlock()
+	if c.root == "" {
+		c.root = c.thread
+	}
+	c.thread = thread
+}
+
+// branched reports a conversation that moved to a branch of its session.
+func (c *conversation) branched() bool {
+	c.threadMu.Lock()
+	defer c.threadMu.Unlock()
+	return c.root != ""
 }
 
 func (c *conversation) importHistory(ctx context.Context, messages []chat.Message) error {
@@ -979,13 +1039,21 @@ func (c *conversation) attachSession() error {
 	})
 }
 
-func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMode, effort string, attachments []Attachment) error {
+// userMessage sends the next user turn. With edit it is an edit_message that
+// replaces that earlier user message, which makes Quick branch the session
+// there (branch.go).
+func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMode, effort string, edit *forkPoint, attachments []Attachment) error {
+	c.lastUserID = NewUUID()
+	thread := c.thread
+	if edit != nil {
+		thread = edit.thread
+	}
 	payload := map[string]any{
 		"surfaceType":        c.surface,
 		"outpostId":          c.outpost,
 		"appVersion":         appVersion,
-		"thread_id":          c.thread,
-		"message_id":         NewUUID(),
+		"thread_id":          thread,
+		"message_id":         c.lastUserID,
 		"text":               text,
 		"custom_prompt":      customPrompt,
 		"agent_mode":         agentMode,
@@ -1001,7 +1069,13 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 	if c.registry != nil && !c.registry.empty() {
 		payload["preload_skills"] = preloadedSkills
 	}
-	if err := c.write(map[string]any{"type": "user_message", "payload": payload}); err != nil {
+	kind := "user_message"
+	if edit != nil {
+		kind = "edit_message"
+		payload["original_message_id"] = edit.message
+		payload["root_session_id"] = c.rootThread()
+	}
+	if err := c.write(map[string]any{"type": kind, "payload": payload}); err != nil {
 		return err
 	}
 	c.userMsgs++

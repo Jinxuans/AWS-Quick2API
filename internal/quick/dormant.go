@@ -76,12 +76,13 @@ func (m *Manager) DormantSessions() int {
 }
 
 // retire ends a session taken out of the pool. Sessions worth resuming go
-// dormant; one-shot sessions and sessions waiting for tool results are closed
-// and deleted. The socket closes in the background.
+// dormant; one-shot sessions, sessions waiting for tool results and branched
+// sessions are closed and deleted. A branch is never reattached: deleting it
+// would leave its root behind. The socket closes in the background.
 func (m *Manager) retire(entry *sessionEntry, key, reason string) {
 	c := entry.conv
 	c.slot.markClosing()
-	if entry.oneShot || !entry.evictable || m.dormancyTTL() <= 0 || c.thread == "" {
+	if entry.oneShot || !entry.evictable || m.dormancyTTL() <= 0 || c.thread == "" || c.branched() {
 		go c.close(reason)
 		return
 	}

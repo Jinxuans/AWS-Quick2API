@@ -61,6 +61,12 @@ type mockGateway struct {
 
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
 	onToolResult  func(ws *websocket.Conn, payload map[string]any)
+	// edits are the edit_message payloads; onEditMessage answers them, and
+	// without it the gateway names a new branch and replies as
+	// onUserMessage. onStop answers stop_generation.
+	edits         []map[string]any
+	onEditMessage func(ws *websocket.Conn, payload map[string]any)
+	onStop        func(ws *websocket.Conn, payload map[string]any)
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
@@ -136,6 +142,25 @@ func newMockGateway(t *testing.T) *mockGateway {
 				if hook != nil {
 					hook(ws, payload)
 				}
+			case "edit_message":
+				g.mu.Lock()
+				g.edits = append(g.edits, payload)
+				branch := fmt.Sprintf("branch-%d", len(g.edits))
+				g.sessions[branch] = 1
+				hook, reply := g.onEditMessage, g.onUserMessage
+				g.mu.Unlock()
+				if hook != nil {
+					hook(ws, payload)
+					break
+				}
+				_ = emitInnerFrame(ws, map[string]any{"type": "tree_delta", "payload": map[string]any{
+					"active_branch_id": branch,
+					"forked_from":      payload["thread_id"],
+					"new_branch":       map[string]any{"sessionId": branch, "forkSourceSessionId": payload["thread_id"]},
+				}})
+				if reply != nil {
+					reply(ws, payload)
+				}
 			case "tool_result":
 				g.mu.Lock()
 				g.toolResults = append(g.toolResults, payload)
@@ -151,7 +176,11 @@ func newMockGateway(t *testing.T) *mockGateway {
 			case "stop_generation":
 				g.mu.Lock()
 				g.stops = append(g.stops, payload)
+				hook := g.onStop
 				g.mu.Unlock()
+				if hook != nil {
+					hook(ws, payload)
+				}
 			case "ping":
 				g.mu.Lock()
 				g.pings++
@@ -1054,8 +1083,9 @@ func TestConversationRouteExplainsMisses(t *testing.T) {
 	one, ok := userText("one"), assistantText("ok")
 	expect(turn(one), "new", "new")
 	expect(turn(one, ok, userText("two")), "reuse", "hit")
-	// The session moved past [one, ok]; resending that prefix is a fork.
-	expect(turn(one, ok, userText("three")), "import", "forked")
+	// The session moved past [one, ok]; resending that prefix forks it, which
+	// branches the session at "two" instead of importing.
+	expect(turn(one, ok, userText("three")), "branch", "forked")
 
 	manager.InvalidateConn("a1")
 	expect(turn(one, ok, userText("three"), ok, userText("four")), "import", "invalidated")

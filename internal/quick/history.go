@@ -87,8 +87,7 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 		}
 		messageID := ""
 		if build {
-			encoded, _ := json.Marshal(message)
-			messageID = identity("msg", thread, fmt.Sprintf("%d:%s", index, encoded))
+			messageID = historyMessageID(thread, index, message)
 		}
 		switch message.Role {
 		case "user":
@@ -239,4 +238,11 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 func identity(prefix, thread, value string) string {
 	sum := sha256.Sum256([]byte(thread + "\x00" + value))
 	return prefix + "-" + hex.EncodeToString(sum[:])[:32]
+}
+
+// historyMessageID is the message_id an imported message gets in Quick: an
+// imported user message can be edited, which branches the session there.
+func historyMessageID(thread string, index int, message chat.Message) string {
+	encoded, _ := json.Marshal(message)
+	return identity("msg", thread, fmt.Sprintf("%d:%s", index, encoded))
 }
