@@ -185,9 +185,10 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 		}
 		failure.Retryable = true
 	case lowerCode == "permissionwritefailure":
-		// Quick failed to store the approval the gateway sent and ended the
-		// agent run. The thread is dead, but a fresh session replaying the
-		// history succeeds, as Quick's "Please try again" says.
+		// Quick could not store the decision the gateway sent and ended the
+		// agent run. The usual cause, an approval missing the request's
+		// identifiers, is fixed in answerPermission; a retry on a fresh
+		// session is what remains for any other cause.
 		failure.Retryable = true
 	case lowerCode == "service_overloaded" || lowerCode == "service_error" || lowerCode == "stream_interrupted" || lowerCode == "buffered_stream_exhausted" || lowerCode == "timeout" ||
 		lowerCode == "internalserverexception" || lowerCode == "serviceunavailableexception" || status == 503:

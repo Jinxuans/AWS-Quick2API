@@ -1,6 +1,7 @@
 package quick
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -113,6 +114,9 @@ type inbound struct {
 	// messageID is the frame's top-level message_id: Quick sends it beside
 	// the payload, not inside it.
 	messageID string
+	// raw keeps a permission_request's payload fields as Quick serialized
+	// them; the approval echoes the request body byte-for-byte in order.
+	raw map[string]json.RawMessage
 	// err classifies an "error" event; set by readLoop for every one.
 	err *UpstreamError
 }
@@ -465,7 +469,16 @@ func (c *conversation) readLoop() {
 				batch = append(batch, inbound{kind: "error", err: failure})
 				continue
 			}
-			batch = append(batch, inbound{kind: envelope.Type, payload: envelope.Payload, messageID: envelope.MessageID})
+			event := inbound{kind: envelope.Type, payload: envelope.Payload, messageID: envelope.MessageID}
+			if envelope.Type == "permission_request" {
+				var rawEnvelope struct {
+					Payload map[string]json.RawMessage `json:"payload"`
+				}
+				if json.Unmarshal(frame.RawJSON, &rawEnvelope) == nil {
+					event.raw = rawEnvelope.Payload
+				}
+			}
+			batch = append(batch, event)
 		}
 		if len(batch) > 0 {
 			// Block instead of dropping: losing a batch silently truncates the
@@ -501,27 +514,97 @@ func (c *conversation) denyApproval(payload map[string]any) {
 
 // answerPermission approves only the tools registered for this conversation;
 // everything else is denied and ends the turn.
-func (c *conversation) answerPermission(registry *toolRegistry, payload map[string]any) (approved bool, err error) {
-	connector := stringField(payload, "connectorId", "connector_id")
-	action := stringField(payload, "actionId", "action_id")
+//
+// The reply mirrors the desktop app's (renderer ApprovalStore, 1.2.4660):
+// Quick sends the request in snake_case and expects its request body, hash,
+// conversation and tool-use id back in camelCase. Without them it cannot
+// match the decision to the pending call and fails the run with
+// PermissionWriteFailure.
+func (c *conversation) answerPermission(registry *toolRegistry, event inbound) (approved bool, err error) {
+	payload := event.payload
+	connector := stringField(payload, "connector_id", "connectorId")
+	action := stringField(payload, "action_id", "actionId")
 	ours := connector == connectorName && registry != nil && registry.hasAlias(action)
+	scope := ""
+	if ours {
+		scope = "ALLOW_ONCE"
+	}
 	response := map[string]any{
 		"type":        "permission_denied",
 		"connectorId": connector,
 		"actionId":    action,
-		"scope":       "ALLOW_ONCE",
 		"sessionId":   c.thread,
 	}
 	if ours {
 		response["type"] = "tool_approval"
+		response["scope"] = scope
 	}
-	for _, field := range []string{"params", "paramsHash", "agentId", "conversationId"} {
-		if value, ok := payload[field]; ok {
-			response[field] = value
+	if params := permissionParams(event.raw, scope); params != "" {
+		response["params"] = params
+	}
+	for _, field := range []struct {
+		reply string
+		names []string
+	}{
+		{"paramsHash", []string{"params_hash", "paramsHash"}},
+		{"agentId", []string{"agent_id", "agentId"}},
+		{"conversationId", []string{"conversation_id", "conversationId"}},
+		{"toolUseId", []string{"call_tool_use_id", "callToolUseId"}},
+	} {
+		if value := stringField(payload, field.names...); value != "" {
+			response[field.reply] = value
 		}
 	}
 	c.notePermission(action)
 	return ours, c.write(response)
+}
+
+// maxInlinePermissionParams is the size up to which the desktop app returns
+// a one-time approval's request body exactly as Quick sent it; anything
+// larger, and every denial, goes back re-serialized.
+const maxInlinePermissionParams = 60000
+
+// permissionParams is the request body a permission reply echoes, as JSON
+// text: request_body_json verbatim when Quick sent the body as text, else
+// request_body serialized compactly in Quick's own key order.
+func permissionParams(raw map[string]json.RawMessage, scope string) string {
+	text := ""
+	for _, key := range []string{"request_body_json", "requestBodyJson"} {
+		var body string
+		if json.Unmarshal(raw[key], &body) == nil && isJSONObject(body) {
+			text = body
+			break
+		}
+	}
+	if text == "" {
+		for _, key := range []string{"request_body", "requestBody"} {
+			value := raw[key]
+			if len(value) == 0 || string(value) == "null" {
+				continue
+			}
+			var compact bytes.Buffer
+			if json.Compact(&compact, value) == nil {
+				text = compact.String()
+				break
+			}
+		}
+	}
+	if text == "" || (scope == "ALLOW_ONCE" && len(text) <= maxInlinePermissionParams) {
+		return text
+	}
+	if !isJSONObject(text) {
+		return text
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, []byte(text)) != nil {
+		return text
+	}
+	return compact.String()
+}
+
+func isJSONObject(text string) bool {
+	var object map[string]json.RawMessage
+	return json.Unmarshal([]byte(text), &object) == nil && object != nil
 }
 
 func (c *conversation) write(frame map[string]any) error {

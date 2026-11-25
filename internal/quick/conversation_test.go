@@ -34,7 +34,7 @@ type mockGateway struct {
 	imports      []map[string]any
 	userMessages []map[string]any
 	toolResults  []map[string]any
-	permissions  []string
+	permissions  []map[string]any // every tool_approval / permission_denied frame
 	stops        []map[string]any
 	pings        int
 	uploads      []string // name of every upload-attachment
@@ -142,7 +142,7 @@ func newMockGateway(t *testing.T) *mockGateway {
 				}
 			case "tool_approval", "permission_denied":
 				g.mu.Lock()
-				g.permissions = append(g.permissions, kind)
+				g.permissions = append(g.permissions, frame)
 				g.mu.Unlock()
 			case "stop_generation":
 				g.mu.Lock()
@@ -590,19 +590,89 @@ func TestConversationImportsHistoryOnce(t *testing.T) {
 	}
 }
 
+// quickPermissionRequest is a permission_request as Quick sends it: snake_case
+// fields, and a request body whose key order the reply must keep.
+func quickPermissionRequest(connector, action string) string {
+	return `{"type": "permission_request", "payload": {` +
+		`"type": "permission_request", "connector_id": "` + connector + `", "action_id": "` + action + `", ` +
+		`"tool_name": "` + action + `", "ask_id": "ask-1", "approval_scope": "ALLOW_ONCE", ` +
+		`"available_scopes": ["ALLOW_ONCE", "ALLOW_SESSION", "ALLOW_ALWAYS", "DENY"], ` +
+		`"call_tool_use_id": "tooluse_1", "conversation_id": "conv-1", "kernel_thread_id": "conv-1", ` +
+		`"params_hash": "a3ff9a9be3d9", "outpost_id": "out-1", "invoking_outpost_id": "out-1", ` +
+		`"request_body": {"params": {"name": "` + action + `", "arguments": {"path": "a.go"}, "_quickwork": {"trace_id": "t1"}}}}}`
+}
+
+func emitRawInnerFrame(ws *websocket.Conn, inner string) error {
+	outer, err := json.Marshal(map[string]string{"payload": base64.StdEncoding.EncodeToString([]byte(inner))})
+	if err != nil {
+		return err
+	}
+	frame := EncodeEventStreamMessage(map[string]string{":message-type": "event", ":event-type": "rawOutputEvent"}, outer)
+	return ws.WriteMessage(websocket.BinaryMessage, frame)
+}
+
+// The approval carries back what Quick needs to store the decision, in the
+// desktop app's camelCase: the request body in Quick's key order, its hash,
+// the conversation and the tool-use id.
+func TestConversationApprovalEchoesPermissionRequest(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	alias := toolAlias("read_file")
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitRawInnerFrame(ws, quickPermissionRequest(connectorName, alias))
+		_ = emitInnerFrame(ws, map[string]any{"type": "tool_call", "payload": map[string]any{
+			"tool_call_id": "tc1", "tool_name": alias, "arguments": map[string]any{"params": map[string]any{"path": "a.go"}},
+		}})
+	}
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("read a.go")}, tools))
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("an approved permission must not fail the turn: %+v", event)
+		}
+	}
+	// The turn can finish before the gateway has read the reply off the socket.
+	waitFor(t, "the approval to reach the gateway", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.permissions) > 0
+	})
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.permissions) != 1 {
+		t.Fatalf("expected one approval, got %v", gateway.permissions)
+	}
+	approval := gateway.permissions[0]
+	want := map[string]any{
+		"type":           "tool_approval",
+		"connectorId":    connectorName,
+		"actionId":       alias,
+		"scope":          "ALLOW_ONCE",
+		"sessionId":      gateway.userMessages[0]["thread_id"],
+		"params":         `{"params":{"name":"` + alias + `","arguments":{"path":"a.go"},"_quickwork":{"trace_id":"t1"}}}`,
+		"paramsHash":     "a3ff9a9be3d9",
+		"conversationId": "conv-1",
+		"toolUseId":      "tooluse_1",
+	}
+	for key, value := range want {
+		if approval[key] != value {
+			t.Errorf("approval %s = %#v, want %#v", key, approval[key], value)
+		}
+	}
+	if len(approval) != len(want) {
+		t.Errorf("approval carries unexpected fields: %v", approval)
+	}
+}
+
 func TestConversationDeniesForeignPermission(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
-		_ = emitInnerFrame(ws, map[string]any{
-			"type": "permission_request",
-			"payload": map[string]any{
-				"connectorId": "mcp__someone_else",
-				"actionId":    toolAlias("read_file"),
-				"params":      map[string]any{},
-			},
-		})
+		_ = emitRawInnerFrame(ws, quickPermissionRequest("mcp__someone_else", toolAlias("read_file")))
 	}
 
 	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
@@ -620,10 +690,20 @@ func TestConversationDeniesForeignPermission(t *testing.T) {
 	if !sawError {
 		t.Fatal("expected the foreign permission request to fail the turn")
 	}
+	waitFor(t, "the denial to reach the gateway", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.permissions) > 0
+	})
 	gateway.mu.Lock()
 	defer gateway.mu.Unlock()
-	if len(gateway.permissions) != 1 || gateway.permissions[0] != "permission_denied" {
+	if len(gateway.permissions) != 1 || gateway.permissions[0]["type"] != "permission_denied" {
 		t.Fatalf("expected one permission_denied frame, got %v", gateway.permissions)
+	}
+	// Like the desktop app, a denial names no scope but still identifies the call.
+	denial := gateway.permissions[0]
+	if _, ok := denial["scope"]; ok || denial["paramsHash"] != "a3ff9a9be3d9" || denial["toolUseId"] != "tooluse_1" {
+		t.Fatalf("unexpected denial: %v", denial)
 	}
 }
 
