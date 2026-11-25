@@ -1162,19 +1162,12 @@ func (c *conversation) toolImageNote(ctx context.Context, image chat.Image) (str
 	return "[The tool returned an image that could not be delivered: " + err.Error() + "]", nil
 }
 
+// imageExtension names a file for an image uploadableImage produced: PNG or JPEG.
 func imageExtension(mimeType string) string {
-	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0])) {
-	case "image/jpeg", "image/jpg":
+	if mediaType(mimeType) == "image/jpeg" {
 		return ".jpg"
-	case "image/gif":
-		return ".gif"
-	case "image/webp":
-		return ".webp"
-	case "image/bmp":
-		return ".bmp"
-	default:
-		return ".png"
 	}
+	return ".png"
 }
 
 func sameIDSet(expected, actual []string) error {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -734,7 +735,12 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 			continue
 		}
 		seen[key] = true
-		attachment, err := c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, image.Name, mimeType, data)
+		name := image.Name
+		if name != "" {
+			// The bytes may have been re-encoded; keep the name's extension in step.
+			name = strings.TrimSuffix(name, path.Ext(name)) + imageExtension(mimeType)
+		}
+		attachment, err := c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, name, mimeType, data)
 		if err != nil {
 			var authErr *AuthError
 			if errors.As(err, &authErr) {
@@ -748,10 +754,11 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 	return out, lastErr
 }
 
-// imageBytes returns an image's bytes and MIME type, downloading remote URLs.
+// imageBytes returns an image's bytes and MIME type in a form Quick accepts,
+// downloading remote URLs.
 func (c *conversation) imageBytes(ctx context.Context, image chat.Image) ([]byte, string, error) {
 	if len(image.Data) > 0 {
-		return image.Data, image.MimeType, nil
+		return uploadableImage(image.Data, image.MimeType)
 	}
 	if image.URL == "" {
 		return nil, "", errors.New("image has no data")
@@ -773,8 +780,5 @@ func (c *conversation) imageBytes(ctx context.Context, image chat.Image) ([]byte
 	if mimeType == "" {
 		mimeType = response.Header.Get("Content-Type")
 	}
-	if mimeType == "" {
-		mimeType = http.DetectContentType(body)
-	}
-	return body, mimeType, nil
+	return uploadableImage(body, mimeType)
 }
