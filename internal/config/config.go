@@ -78,7 +78,8 @@ type Config struct {
 	Debug                 bool   `yaml:"debug"`
 	// CloudSkillsAutoDisable switches off every account's built-in Quick
 	// skills in the background: at start, for accounts added later, and
-	// daily. Accounts an admin restored in the console are left alone.
+	// daily. Accounts an admin restored in the console are left alone. On by
+	// default; set false to leave accounts' skills as they are.
 	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
 }
 
@@ -111,6 +112,7 @@ func Default() Config {
 		LogRetentionDays:         14,
 		RequestLogContent:        ContentOff,
 		RequestLogContentDays:    3,
+		CloudSkillsAutoDisable:   true,
 	}
 }
 

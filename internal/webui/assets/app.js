@@ -648,7 +648,7 @@
     const autoSkills = !!(state.status && state.status.cloud_skills_auto_disable);
     $("acct-skills-auto").textContent = autoSkills
       ? "内置技能自动关闭：开（启动时、新增账号时、每天一次；手动还原过的账号除外）"
-      : "内置技能自动关闭：关（config.yaml 设置 cloud_skills_auto_disable: true 开启）";
+      : "内置技能自动关闭：关（config.yaml 中 cloud_skills_auto_disable 为 false）";
     if (accts.length === 0) {
       grid.innerHTML = `
         <div class="panel">

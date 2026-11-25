@@ -118,6 +118,18 @@ func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 	}
 }
 
+func TestCloudSkillsAutoDisableDefaultsOnAndCanBeTurnedOff(t *testing.T) {
+	t.Setenv("QUICK2API_CLOUD_SKILLS_AUTO_DISABLE", "")
+	cfg, err := Load(writeConfig(t, "# nothing set\n"))
+	if err != nil || !cfg.CloudSkillsAutoDisable {
+		t.Fatalf("default: on=%v err=%v, want on", cfg.CloudSkillsAutoDisable, err)
+	}
+	cfg, err = Load(writeConfig(t, "cloud_skills_auto_disable: false\n"))
+	if err != nil || cfg.CloudSkillsAutoDisable {
+		t.Fatalf("explicit false: on=%v err=%v, want off", cfg.CloudSkillsAutoDisable, err)
+	}
+}
+
 func TestExampleConfigLoads(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	if _, err := Load(filepath.Join("..", "..", "config.example.yaml")); err != nil {
