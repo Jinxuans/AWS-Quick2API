@@ -56,9 +56,10 @@ func accountIdentity(acct auth.Account) string {
 type Route struct {
 	// Path is "reuse" (a pooled session), "reattach" (a dormant session on a
 	// new socket), "branch" (a branch of a pooled session, made by editing
-	// the user message where the histories part), "import" (a fresh session
-	// seeded with the caller's history) or "new" (a fresh session, no
-	// history).
+	// the user message where the histories part), "recap" (Quick's recap of
+	// the session holding the history, Imported counting the messages
+	// imported for it), "import" (a fresh session seeded with the caller's
+	// history) or "new" (a fresh session, no history).
 	Path string
 	// Reason says why no pooled session was reused: "hit" on reuse, "dormant"
 	// on reattach, otherwise "new", "unknown_parent", "account_changed",
@@ -104,6 +105,12 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 	}
 
 	m.cleanupSessions()
+
+	if req.Recap {
+		if events, route, ok, err := m.recapTurn(ctx, acct, req, key, stickKey, messages, last); ok {
+			return events, route, err
+		}
+	}
 
 	conv, route, err := m.resumeConversation(ctx, acct, req, key, stickKey, messages, last)
 	if err != nil {

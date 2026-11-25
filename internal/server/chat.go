@@ -106,6 +106,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			UserTimezone:   s.cfg.UserTimezone,
 			System:         request.System,
 			Directive:      request.Directive,
+			Recap:          sessionRecap(request),
 			Messages:       request.Messages,
 			Tools:          request.Tools,
 			Images:         request.Images,

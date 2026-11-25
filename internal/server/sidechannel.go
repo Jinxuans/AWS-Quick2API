@@ -18,12 +18,41 @@ const noPrediction = "NO_PREDICTION"
 // conversation, a new session's prompt-cache write against the quota). omp
 // also gives up on it after about 15 seconds, which closes the session.
 func composerPrediction(request chat.Request) bool {
-	if len(request.Messages) == 0 {
+	body, ok := lastUserText(request)
+	return ok && strings.HasPrefix(body, "<system-reminder>") &&
+		strings.Contains(body, "Ephemeral side-channel turn") &&
+		strings.Contains(body, "<composer-prediction>")
+}
+
+// awaySummaryPrompt opens Claude Code's away summary, its recap for a user
+// returning after a break.
+const awaySummaryPrompt = "The user stepped away and is coming back. Recap in under 40 words"
+
+// sessionRecap reports a client's recap request: the conversation so far plus
+// a user message asking for a short summary of it (omp's <recap> side-channel
+// turn, Claude Code's away summary). Quick's native recap answers it without
+// touching the conversation's session.
+func sessionRecap(request chat.Request) bool {
+	body, ok := lastUserText(request)
+	if !ok {
 		return false
+	}
+	rest, reminders := stripReminders(body)
+	if strings.HasPrefix(rest, "<recap>") {
+		return strings.Contains(reminders, "Ephemeral side-channel turn")
+	}
+	return strings.HasPrefix(rest, awaySummaryPrompt)
+}
+
+// lastUserText is the trimmed text of the last message when it is a user
+// message.
+func lastUserText(request chat.Request) (string, bool) {
+	if len(request.Messages) == 0 {
+		return "", false
 	}
 	last := request.Messages[len(request.Messages)-1]
 	if last.Role != "user" {
-		return false
+		return "", false
 	}
 	var text strings.Builder
 	for _, block := range last.Blocks {
@@ -31,8 +60,21 @@ func composerPrediction(request chat.Request) bool {
 			text.WriteString(block.Text)
 		}
 	}
-	body := strings.TrimSpace(text.String())
-	return strings.HasPrefix(body, "<system-reminder>") &&
-		strings.Contains(body, "Ephemeral side-channel turn") &&
-		strings.Contains(body, "<composer-prediction>")
+	return strings.TrimSpace(text.String()), true
+}
+
+// stripReminders splits the <system-reminder> blocks that open body, which
+// clients prepend to a user message, from the text after them.
+func stripReminders(body string) (rest, reminders string) {
+	const open, closing = "<system-reminder>", "</system-reminder>"
+	var stripped strings.Builder
+	for strings.HasPrefix(body, open) {
+		end := strings.Index(body, closing)
+		if end < 0 {
+			break
+		}
+		stripped.WriteString(body[:end+len(closing)])
+		body = strings.TrimSpace(body[end+len(closing):])
+	}
+	return body, stripped.String()
 }

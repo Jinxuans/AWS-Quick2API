@@ -993,7 +993,7 @@
   }
 
   /* Request Detail (conversation log) */
-  const PATH_LABEL = { reuse: "复用云端会话", reattach: "接回休眠会话", branch: "分支接续", import: "新建会话并导入历史", new: "新建会话" };
+  const PATH_LABEL = { reuse: "复用云端会话", reattach: "接回休眠会话", branch: "分支接续", recap: "原生回顾", import: "新建会话并导入历史", new: "新建会话" };
   const REASON_LABEL = {
     hit: "命中复用", dormant: "休眠后接回", new: "新对话", unknown_parent: "历史前缀未见过", account_changed: "换了账号",
     in_use: "会话正被占用", forked: "历史分叉", expired: "空闲超时", evicted: "容量淘汰",

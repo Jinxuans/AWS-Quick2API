@@ -65,9 +65,9 @@ type Block struct {
 }
 
 // Attempt is one try on one account. Path is how the turn reached its cloud
-// session ("reuse", "reattach", "branch", "import" or "new"); Reason says why a pooled session
-// could not be reused. Thread is the cloud session, as runtime log lines
-// name it.
+// session ("reuse", "reattach", "branch", "recap", "import" or "new"); Reason
+// says why a pooled session could not be reused. Thread is the cloud session,
+// as runtime log lines name it.
 type Attempt struct {
 	N        int    `json:"n"`
 	Account  string `json:"account"`

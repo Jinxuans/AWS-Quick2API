@@ -96,6 +96,9 @@ type TurnRequest struct {
 
 	// Directive is appended to this turn only; it never enters the key.
 	Directive string
+	// Recap marks a request for a summary of the conversation so far, which
+	// Quick's own recap answers without touching the session (recap.go).
+	Recap bool
 
 	// Staging inputs, derived by Turn for oversized frames.
 	ThreadID               string

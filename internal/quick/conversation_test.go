@@ -67,6 +67,10 @@ type mockGateway struct {
 	edits         []map[string]any
 	onEditMessage func(ws *websocket.Conn, payload map[string]any)
 	onStop        func(ws *websocket.Conn, payload map[string]any)
+	// recaps are the recap_session payloads; onRecap answers them, and
+	// without it the gateway replies with the recap "recap text".
+	recaps  []map[string]any
+	onRecap func(ws *websocket.Conn, payload map[string]any)
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
@@ -181,6 +185,18 @@ func newMockGateway(t *testing.T) *mockGateway {
 				if hook != nil {
 					hook(ws, payload)
 				}
+			case "recap_session":
+				g.mu.Lock()
+				g.recaps = append(g.recaps, payload)
+				hook := g.onRecap
+				g.mu.Unlock()
+				if hook != nil {
+					hook(ws, payload)
+					break
+				}
+				_ = emitInnerFrame(ws, map[string]any{"type": "recap_result", "payload": map[string]any{
+					"recap": "recap text", "request_id": payload["request_id"], "session_id": payload["session_id"],
+				}})
 			case "ping":
 				g.mu.Lock()
 				g.pings++
