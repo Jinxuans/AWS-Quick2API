@@ -33,11 +33,12 @@ type Server struct {
 	oauthSessions *oauthSessionManager
 	sem           chan struct{}
 	mux           *http.ServeMux
-	convlog       *convlog.Logger // nil when conversation logging is off
-	probeURL      string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
-	oauthBaseURL  string          // optional sso-oidc override for unit tests
-	served        servedModels    // model Quick last reported per region and agent mode
-	skillOps      busyAccounts    // accounts with a built-in skill action running
+	convlog       *convlog.Logger   // nil when conversation logging is off
+	probeURL      string            // fixed HTTPS IP echo endpoint (overridable in unit tests)
+	oauthBaseURL  string            // optional sso-oidc override for unit tests
+	served        servedModels      // model Quick last reported per region and agent mode
+	skillOps      busyAccounts      // accounts with a built-in skill action running
+	skillSweep    *cloudSkillsQueue // nil unless cloud_skills_auto_disable
 }
 
 // New creates a configured HTTP handler.
@@ -54,6 +55,9 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		sem:           make(chan struct{}, cfg.MaxConcurrentTurn),
 		mux:           http.NewServeMux(),
 		probeURL:      "https://api.ipify.org?format=json",
+	}
+	if cfg.CloudSkillsAutoDisable {
+		s.skillSweep = newCloudSkillsQueue()
 	}
 	uiHandler := webui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +121,7 @@ func (s *Server) ReloadAccounts() (auth.ReloadResult, error) {
 		return auth.ReloadResult{}, err
 	}
 	s.manager.ReconcileReload(res)
+	s.queueCloudSkills(res.Added...)
 	return res, nil
 }
 
@@ -185,6 +190,8 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		// "off", "errors" or "all"; text is readable only with admin_session.
 		"request_log_content": s.contentLogMode(),
 		"admin_session":       s.isAdminSession(r),
+		// Accounts are swept in the background; see StartCloudSkillsSweeper.
+		"cloud_skills_auto_disable": s.skillSweep != nil,
 	}
 	if r.URL.Query().Get("usage") == "1" {
 		usages := map[string]any{}

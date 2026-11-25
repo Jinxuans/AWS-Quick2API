@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -15,8 +16,15 @@ import (
 // Quick round trip per skill, about 50 on a fresh account.
 const cloudSkillsTimeout = 3 * time.Minute
 
+// cloudSkillsSweepInterval re-checks every account with
+// cloud_skills_auto_disable on: Quick releases can add skills that start on.
+const cloudSkillsSweepInterval = 24 * time.Hour
+
+var errNothingToRestore = errors.New("the gateway has not switched off any built-in skill on this account")
+
 // busyAccounts lets one built-in skill action run per account at a time, so
-// a double click cannot interleave two passes over the same switches.
+// a double click or the background sweep cannot interleave two passes over
+// the same switches.
 type busyAccounts struct {
 	mu   sync.Mutex
 	busy map[string]bool
@@ -41,11 +49,184 @@ func (b *busyAccounts) release(id string) {
 	delete(b.busy, id)
 }
 
+// cloudSkillsQueue holds the accounts waiting for the background sweep, each
+// at most once, in arrival order.
+type cloudSkillsQueue struct {
+	mu      sync.Mutex
+	pending []string
+	queued  map[string]bool
+	wake    chan struct{}
+}
+
+func newCloudSkillsQueue() *cloudSkillsQueue {
+	return &cloudSkillsQueue{queued: map[string]bool{}, wake: make(chan struct{}, 1)}
+}
+
+func (q *cloudSkillsQueue) add(ids ...string) {
+	q.mu.Lock()
+	for _, id := range ids {
+		if id != "" && !q.queued[id] {
+			q.queued[id] = true
+			q.pending = append(q.pending, id)
+		}
+	}
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *cloudSkillsQueue) next() (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) == 0 {
+		return "", false
+	}
+	id := q.pending[0]
+	q.pending = q.pending[1:]
+	delete(q.queued, id)
+	return id, true
+}
+
+// queueCloudSkills hands accounts to the background sweep; a no-op unless
+// cloud_skills_auto_disable is on.
+func (s *Server) queueCloudSkills(ids ...string) {
+	if s.skillSweep != nil && len(ids) > 0 {
+		s.skillSweep.add(ids...)
+	}
+}
+
+// StartCloudSkillsSweeper switches off the built-in skills of every enabled
+// account now, of each account added later, and of every account again once
+// a day. Accounts an admin restored are left alone. One account at a time,
+// off the request path. A no-op unless cloud_skills_auto_disable is on.
+func (s *Server) StartCloudSkillsSweeper(ctx context.Context) {
+	if s.skillSweep == nil {
+		return
+	}
+	log.Printf("[cloud-skills] auto-disable on: sweeping every account now and every %s", cloudSkillsSweepInterval)
+	s.queueCloudSkills(s.enabledAccountIDs()...)
+	go func() {
+		ticker := time.NewTicker(cloudSkillsSweepInterval)
+		defer ticker.Stop()
+		for {
+			s.drainCloudSkills(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.skillSweep.wake:
+			case <-ticker.C:
+				s.queueCloudSkills(s.enabledAccountIDs()...)
+			}
+		}
+	}()
+}
+
+func (s *Server) enabledAccountIDs() []string {
+	var ids []string
+	for _, st := range s.store.Statuses() {
+		if !st.Disabled {
+			ids = append(ids, st.ID)
+		}
+	}
+	return ids
+}
+
+// drainCloudSkills switches off the queued accounts' skills one by one.
+// Failures are logged and wait for the next sweep.
+func (s *Server) drainCloudSkills(ctx context.Context) {
+	for id, ok := s.skillSweep.next(); ok; id, ok = s.skillSweep.next() {
+		if ctx.Err() != nil {
+			return
+		}
+		acct, found := s.store.GetAccount(id)
+		if !found || acct.Disabled || acct.CloudSkillsManual {
+			continue
+		}
+		if !s.skillOps.acquire(id) {
+			continue // an admin action on this account is running and decides
+		}
+		actx, cancel := context.WithTimeout(ctx, cloudSkillsTimeout)
+		switched, st, err := s.runCloudSkills(actx, id, "disable")
+		cancel()
+		s.skillOps.release(id)
+		switch {
+		case err != nil:
+			log.Printf("[cloud-skills] auto-disable account=%s failed after %d switch(es); retrying at the next sweep: %v", id, switched, err)
+		case switched > 0 && st.CloudSkills != nil:
+			log.Printf("[cloud-skills] auto-disable account=%s switched=%d enabled=%d/%d", id, switched, len(st.CloudSkills.Enabled), st.CloudSkills.Total)
+		}
+	}
+}
+
+// runCloudSkills performs one action on an account's built-in skills and
+// persists its outcome. The caller holds s.skillOps for the account.
+//   - check reads which skills are on.
+//   - disable switches off every one still on, adds them to the account's
+//     restore list (also after a failure partway, so restore can undo it),
+//     and returns the account to automatic handling.
+//   - restore switches the restore list back on and marks the account
+//     manual, so automatic switching-off leaves it alone.
+//
+// switched counts the switches made; status is the account afterwards.
+func (s *Server) runCloudSkills(ctx context.Context, id, action string) (switched int, status auth.AccountStatus, err error) {
+	acct, err := s.store.EnsureFresh(ctx, id, false)
+	if err != nil {
+		return 0, auth.AccountStatus{}, err
+	}
+	var (
+		state   *auth.CloudSkills
+		restore = acct.CloudSkillsRestore
+		manual  = acct.CloudSkillsManual
+		persist bool
+		opErr   error
+	)
+	switch action {
+	case "check":
+		state, opErr = s.manager.CloudSkills(ctx, acct)
+	case "disable":
+		var off *auth.CloudSkillsRestore
+		off, state, opErr = s.manager.DisableCloudSkills(ctx, acct)
+		if off != nil {
+			switched = len(off.Skills) + len(off.Integrations)
+		}
+		if switched > 0 {
+			restore = restore.Merge(off)
+		}
+		persist = switched > 0 || manual
+		manual = false
+	case "restore":
+		if acct.CloudSkillsRestore.Empty() {
+			return 0, auth.AccountStatus{}, errNothingToRestore
+		}
+		restore, state, opErr = s.manager.RestoreCloudSkills(ctx, acct, acct.CloudSkillsRestore)
+		if restore == nil {
+			restore = acct.CloudSkillsRestore
+		}
+		before := acct.CloudSkillsRestore
+		switched = len(before.Skills) + len(before.Integrations) - len(restore.Skills) - len(restore.Integrations)
+		persist, manual = true, true
+	}
+	if persist {
+		st, err := s.store.SetCloudSkillsState(id, restore, manual)
+		if err != nil {
+			return switched, auth.AccountStatus{}, errors.Join(opErr, err)
+		}
+		status = st
+	}
+	if state != nil {
+		if st, err := s.store.SetCloudSkills(id, state); err == nil {
+			status = st
+		}
+	}
+	return switched, status, opErr
+}
+
 // handleAdminCloudSkills checks, switches off or restores an account's
 // built-in Quick skills: {"id", "action": "check" | "disable" | "restore"}.
 // The gateway's sessions use none of them, and each enabled skill adds its
-// entry to every turn's prompt. What "disable" switches off is persisted on
-// the account so "restore" can switch exactly that back on.
+// entry to every turn's prompt.
 func (s *Server) handleAdminCloudSkills(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
@@ -80,60 +261,19 @@ func (s *Server) handleAdminCloudSkills(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancel := context.WithTimeout(r.Context(), cloudSkillsTimeout)
 	defer cancel()
-	acct, err := s.store.EnsureFresh(ctx, req.ID, false)
+	switched, status, err := s.runCloudSkills(ctx, req.ID, req.Action)
+	if errors.Is(err, errNothingToRestore) {
+		writeOpenAIError(w, http.StatusBadRequest, "nothing_to_restore", "invalid_request_error", "The gateway has not switched off any built-in skill on this account.")
+		return
+	}
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "token_refresh_failed", "api_error", err.Error())
+		log.Printf("[admin] cloud skills %s account=%s failed after %d switch(es): %v", req.Action, req.ID, switched, err)
+		writeOpenAIError(w, http.StatusBadGateway, "cloud_skills_failed", "api_error", err.Error())
 		return
 	}
-
-	var (
-		state    *auth.CloudSkills
-		restore  *auth.CloudSkillsRestore
-		switched int
-		opErr    error
-	)
-	switch req.Action {
-	case "check":
-		state, opErr = s.manager.CloudSkills(ctx, acct)
-	case "disable":
-		var off *auth.CloudSkillsRestore
-		off, state, opErr = s.manager.DisableCloudSkills(ctx, acct)
-		if off != nil && len(off.Skills)+len(off.Integrations) > 0 {
-			switched = len(off.Skills) + len(off.Integrations)
-			restore = acct.CloudSkillsRestore.Merge(off)
-		}
-	case "restore":
-		if acct.CloudSkillsRestore.Empty() {
-			writeOpenAIError(w, http.StatusBadRequest, "nothing_to_restore", "invalid_request_error", "The gateway has not switched off any built-in skill on this account.")
-			return
-		}
-		before := acct.CloudSkillsRestore
-		restore, state, opErr = s.manager.RestoreCloudSkills(ctx, acct, before)
-		if restore != nil {
-			switched = len(before.Skills) + len(before.Integrations) - len(restore.Skills) - len(restore.Integrations)
-		}
+	if cs := status.CloudSkills; cs != nil {
+		log.Printf("[admin] cloud skills %s account=%s switched=%d enabled=%d/%d", req.Action, req.ID, switched, len(cs.Enabled), cs.Total)
 	}
-
-	status := auth.AccountStatus{}
-	if restore != nil {
-		st, err := s.store.SetCloudSkillsRestore(req.ID, restore)
-		if err != nil {
-			writeOpenAIError(w, http.StatusInternalServerError, "persist_failed", "api_error", err.Error())
-			return
-		}
-		status = st
-	}
-	if state != nil {
-		if st, err := s.store.SetCloudSkills(req.ID, state); err == nil {
-			status = st
-		}
-	}
-	if opErr != nil {
-		log.Printf("[admin] cloud skills %s account=%s failed after %d switch(es): %v", req.Action, req.ID, switched, opErr)
-		writeOpenAIError(w, http.StatusBadGateway, "cloud_skills_failed", "api_error", opErr.Error())
-		return
-	}
-	log.Printf("[admin] cloud skills %s account=%s switched=%d enabled=%d/%d", req.Action, req.ID, switched, len(state.Enabled), state.Total)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
 		"switched": switched,

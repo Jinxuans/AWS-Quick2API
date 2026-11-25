@@ -158,6 +158,7 @@ func main() {
 
 	handler := server.New(cfg, store, manager)
 	handler.SetLogBuffer(logBuf)
+	handler.StartCloudSkillsSweeper(bgCtx)
 	if cfg.RequestLogEnabled() {
 		// Content retention applies even with content logging off, so text
 		// left by an earlier "errors"/"all" run still expires.

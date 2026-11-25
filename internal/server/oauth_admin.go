@@ -686,6 +686,9 @@ func (s *Server) handleAdminAccountToggle(w http.ResponseWriter, r *http.Request
 	if changed && req.Disabled {
 		s.manager.InvalidateConn(req.ID)
 	}
+	if changed && !req.Disabled {
+		s.queueCloudSkills(req.ID)
+	}
 	log.Printf("[admin] set account=%s disabled=%v", req.ID, req.Disabled)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",

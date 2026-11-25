@@ -645,6 +645,10 @@
     const grid = $("accounts-grid");
     const accts = (state.status && state.status.accounts) || [];
     grid.classList.toggle("single-card", accts.length === 1);
+    const autoSkills = !!(state.status && state.status.cloud_skills_auto_disable);
+    $("acct-skills-auto").textContent = autoSkills
+      ? "内置技能自动关闭：开（启动时、新增账号时、每天一次；手动还原过的账号除外）"
+      : "内置技能自动关闭：关（config.yaml 设置 cloud_skills_auto_disable: true 开启）";
     if (accts.length === 0) {
       grid.innerHTML = `
         <div class="panel">
@@ -725,12 +729,15 @@
       const cs = a.cloud_skills;
       const restorable = a.cloud_skills_restorable || 0;
       const skillBusy = state.skillBusy[a.id];
+      const skillManual = autoSkills && a.cloud_skills_manual;
       const skillsText = skillBusy
         ? skillBusy
-        : (cs ? (cs.enabled.length === 0 ? `已全部关闭 · 共 ${cs.total} 个` : `开启 ${cs.enabled.length} / ${cs.total}`) : "未检查");
-      const skillsTitle = cs
+        : (cs ? (cs.enabled.length === 0 ? `已全部关闭 · 共 ${cs.total} 个` : `开启 ${cs.enabled.length} / ${cs.total}`) : "未检查")
+          + (skillManual ? " · 手动" : "");
+      const skillsTitle = (cs
         ? `检查于 ${fmtClock(cs.checked_at)}${cs.enabled.length ? "\n开启：" + cs.enabled.join(", ") : ""}${restorable ? `\n可还原 ${restorable} 项` : ""}`
-        : "读取该账号在 Quick 中开启的内置技能";
+        : "读取该账号在 Quick 中开启的内置技能")
+        + (skillManual ? "\n已手动还原：自动关闭不处理此账号，点「全部关闭」恢复自动处理" : "");
       const skillsDis = skillBusy ? " disabled" : "";
 
       const hasName = !!a.display_name;
@@ -1401,7 +1408,11 @@
   const SKILL_ACTIONS = {
     check: { busy: "读取中…", done: (n, a) => `${a.id} 内置技能：${skillSummary(a)}` },
     disable: { busy: "关闭中…", done: (n, a) => `${a.id} 已关闭 ${n} 项内置技能，${skillSummary(a)}` },
-    restore: { busy: "还原中…", done: (n, a) => `${a.id} 已还原 ${n} 项内置技能，${skillSummary(a)}` },
+    restore: {
+      busy: "还原中…",
+      done: (n, a) => `${a.id} 已还原 ${n} 项内置技能，${skillSummary(a)}`
+        + (state.status && state.status.cloud_skills_auto_disable ? "；此账号不再自动关闭，点「全部关闭」恢复" : ""),
+    },
   };
 
   function skillSummary(a) {

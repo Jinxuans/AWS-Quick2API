@@ -535,7 +535,7 @@ func TestStoreSaveMergesConcurrentFileWrites(t *testing.T) {
 	}
 }
 
-func TestCloudSkillsRestoreSurvivesRestartAndClears(t *testing.T) {
+func TestCloudSkillsStateSurvivesRestartReloginAndClears(t *testing.T) {
 	accPath := filepath.Join(t.TempDir(), "accounts.json")
 	raw := `{"accounts":[{"id":"a1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t1","access_token_expiry":2000000000}]}`
 	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
@@ -547,7 +547,7 @@ func TestCloudSkillsRestoreSurvivesRestartAndClears(t *testing.T) {
 	}
 	first := &CloudSkillsRestore{Skills: []string{"a", "b"}}
 	second := &CloudSkillsRestore{Skills: []string{"b", "c"}, Integrations: []string{"skill:kb"}}
-	if _, err := store.SetCloudSkillsRestore("a1", first.Merge(second)); err != nil {
+	if _, err := store.SetCloudSkillsState("a1", first.Merge(second), true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -559,15 +559,26 @@ func TestCloudSkillsRestoreSurvivesRestartAndClears(t *testing.T) {
 	if r := acct.CloudSkillsRestore; r == nil || strings.Join(r.Skills, ",") != "a,b,c" || strings.Join(r.Integrations, ",") != "skill:kb" {
 		t.Fatalf("restore list after restart = %+v", acct.CloudSkillsRestore)
 	}
-	if st := reloaded.Statuses()[0]; st.CloudSkillsRestorable != 4 {
-		t.Fatalf("restorable = %d, want 4", st.CloudSkillsRestorable)
+	if st := reloaded.Statuses()[0]; st.CloudSkillsRestorable != 4 || !st.CloudSkillsManual {
+		t.Fatalf("restorable = %d manual = %v, want 4 and true", st.CloudSkillsRestorable, st.CloudSkillsManual)
 	}
 
-	if _, err := reloaded.SetCloudSkillsRestore("a1", &CloudSkillsRestore{}); err != nil {
+	// Logging the account in again carries no skill state and must keep it.
+	if _, _, err := UpsertAccountsFile(accPath, []Account{{ID: "a1", TenantURL: acct.TenantURL, AccessToken: "t2", AccessTokenExpiry: 2000000000}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if acct, _ := reloaded.GetAccount("a1"); acct.CloudSkillsRestore.Empty() || !acct.CloudSkillsManual {
+		t.Fatalf("re-login dropped the skill state: %+v manual=%v", acct.CloudSkillsRestore, acct.CloudSkillsManual)
+	}
+
+	if _, err := reloaded.SetCloudSkillsState("a1", &CloudSkillsRestore{}, false); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(accPath)
-	if strings.Contains(string(data), "cloud_skills_restore") {
+	if strings.Contains(string(data), "cloud_skills_restore") || strings.Contains(string(data), "cloud_skills_manual") {
 		t.Fatalf("an emptied restore list stays in accounts.json:\n%s", data)
 	}
 }

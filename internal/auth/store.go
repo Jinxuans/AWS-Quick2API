@@ -62,6 +62,10 @@ type Account struct {
 	// CloudSkillsRestore lists the built-in Quick skills the gateway switched
 	// off on this account, so they can be switched back on.
 	CloudSkillsRestore *CloudSkillsRestore `json:"cloud_skills_restore,omitempty"`
+	// CloudSkillsManual marks an account whose built-in skills an admin
+	// switched back on: automatic switching-off leaves it alone until an
+	// admin switches them off again.
+	CloudSkillsManual bool `json:"cloud_skills_manual,omitempty"`
 }
 
 // CloudSkillsRestore names what the gateway switched off, by the call that
@@ -143,7 +147,8 @@ type AccountStatus struct {
 	// CloudSkills is unset until the account's built-in skills are checked.
 	CloudSkills *CloudSkills `json:"cloud_skills,omitempty"`
 	// CloudSkillsRestorable counts the skills the gateway can switch back on.
-	CloudSkillsRestorable int `json:"cloud_skills_restorable,omitempty"`
+	CloudSkillsRestorable int  `json:"cloud_skills_restorable,omitempty"`
+	CloudSkillsManual     bool `json:"cloud_skills_manual,omitempty"`
 }
 
 // ReloadResult summarizes changes detected during an atomic accounts.json hot reload.
@@ -630,6 +635,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		Quota:                quotaCopy,
 		CloudSkills:          skillsCopy,
 	}
+	st.CloudSkillsManual = a.CloudSkillsManual
 	if r := a.CloudSkillsRestore; r != nil {
 		st.CloudSkillsRestorable = len(r.Skills) + len(r.Integrations)
 	}
@@ -1109,10 +1115,11 @@ func (s *Store) SetCloudSkills(id string, info *CloudSkills) (AccountStatus, err
 	return s.statusLocked(target, time.Now()), nil
 }
 
-// SetCloudSkillsRestore persists the skills the gateway may switch back on
-// for an account; an empty list clears it. The in-memory list is rolled back
-// if accounts.json cannot be written, so it never claims more than the file.
-func (s *Store) SetCloudSkillsRestore(id string, restore *CloudSkillsRestore) (AccountStatus, error) {
+// SetCloudSkillsState persists what the gateway may switch back on for an
+// account (an empty list clears it) and whether automatic switching-off
+// leaves the account alone. Both are rolled back in memory if accounts.json
+// cannot be written, so memory never claims more than the file.
+func (s *Store) SetCloudSkillsState(id string, restore *CloudSkillsRestore, manual bool) (AccountStatus, error) {
 	if restore.Empty() {
 		restore = nil
 	}
@@ -1122,10 +1129,10 @@ func (s *Store) SetCloudSkillsRestore(id string, restore *CloudSkillsRestore) (A
 	if target == nil {
 		return AccountStatus{}, fmt.Errorf("account %q not found", id)
 	}
-	old := target.CloudSkillsRestore
-	target.CloudSkillsRestore = restore
+	oldRestore, oldManual := target.CloudSkillsRestore, target.CloudSkillsManual
+	target.CloudSkillsRestore, target.CloudSkillsManual = restore, manual
 	if err := s.saveLocked(); err != nil {
-		target.CloudSkillsRestore = old
+		target.CloudSkillsRestore, target.CloudSkillsManual = oldRestore, oldManual
 		return AccountStatus{}, fmt.Errorf("persist account state: %w", err)
 	}
 	return s.statusLocked(target, time.Now()), nil
@@ -1544,6 +1551,11 @@ func UpsertAccountsFile(path string, incoming []Account) (added []string, update
 			if a.ExternalID == "" && existing[matched].ExternalID != "" {
 				a.ExternalID = existing[matched].ExternalID
 			}
+			// A fresh login carries no skill state; keep what the gateway recorded.
+			if a.CloudSkillsRestore.Empty() {
+				a.CloudSkillsRestore = existing[matched].CloudSkillsRestore
+			}
+			a.CloudSkillsManual = a.CloudSkillsManual || existing[matched].CloudSkillsManual
 			// Preserve existing ID when matched by ExternalID/Email+TenantURL.
 			if existing[matched].ID != "" {
 				a.ID = existing[matched].ID

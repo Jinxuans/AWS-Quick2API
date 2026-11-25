@@ -76,6 +76,10 @@ type Config struct {
 	RequestLogContent     string `yaml:"request_log_content"`
 	RequestLogContentDays int    `yaml:"request_log_content_days"`
 	Debug                 bool   `yaml:"debug"`
+	// CloudSkillsAutoDisable switches off every account's built-in Quick
+	// skills in the background: at start, for accounts added later, and
+	// daily. Accounts an admin restored in the console are left alone.
+	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -145,6 +149,12 @@ func Load(path string) (Config, error) {
 	}
 	if strings.EqualFold(os.Getenv("QUICK2API_DEBUG"), "true") || os.Getenv("QUICK2API_DEBUG") == "1" {
 		cfg.Debug = true
+	}
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("QUICK2API_CLOUD_SKILLS_AUTO_DISABLE"))); v {
+	case "1", "true":
+		cfg.CloudSkillsAutoDisable = true
+	case "0", "false":
+		cfg.CloudSkillsAutoDisable = false
 	}
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("QUICK2API_REQUEST_LOG"))); v {
 	case "1", "true":
