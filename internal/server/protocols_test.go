@@ -297,6 +297,51 @@ func TestResponsesEndpointStreamAndCustomToolHistory(t *testing.T) {
 	}
 }
 
+// A content filter that stops a reply mid-stream must end it as filtered, not
+// as a normal stop or as a length cap without usage.
+func TestStreamedContentFilterEndsFiltered(t *testing.T) {
+	blocked := func(t *testing.T, path, body string) []namedFrame {
+		stub := newGatewayStub(t)
+		srv := newGatewayServer(t, stub.srv.URL)
+		stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+			gatewayFrame(ws, "text_delta", map[string]any{"delta": "Partial."})
+			gatewayFrame(ws, "turn_usage", map[string]any{"input_tokens": 10, "output_tokens": 7})
+			gatewayFrame(ws, "guardrail_blocked", map[string]any{"message": "The model's content filter stopped this reply."})
+		}
+		response := postJSONTo(t, srv, path, body)
+		frames := namedFrames(response.Body.String())
+		if response.Code != http.StatusOK || len(frames) == 0 {
+			t.Fatalf("%s failed: %d %s", path, response.Code, response.Body.String())
+		}
+		return frames
+	}
+
+	t.Run("responses", func(t *testing.T) {
+		frames := blocked(t, "/v1/responses", `{"model":"quick-opus-5.5","stream":true,"input":"hi"}`)
+		last := frames[len(frames)-1]
+		response, _ := last.data["response"].(map[string]any)
+		details, _ := response["incomplete_details"].(map[string]any)
+		usage, _ := response["usage"].(map[string]any)
+		if last.event != "response.incomplete" || response["status"] != "incomplete" ||
+			details["reason"] != "content_filter" || usage["output_tokens"] != float64(7) {
+			t.Fatalf("unexpected terminal event %q: %v", last.event, last.data)
+		}
+	})
+	t.Run("messages", func(t *testing.T) {
+		frames := blocked(t, "/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		var stop string
+		for _, frame := range frames {
+			if frame.data["type"] == "message_delta" {
+				delta, _ := frame.data["delta"].(map[string]any)
+				stop, _ = delta["stop_reason"].(string)
+			}
+		}
+		if stop != "refusal" {
+			t.Fatalf("stop_reason = %q, want refusal", stop)
+		}
+	})
+}
+
 func TestAnthropicRequestLeniency(t *testing.T) {
 	request := anthropicRequest{
 		Model: "quick-opus-5.5",

@@ -728,7 +728,16 @@ func responsesUsage(usage *quick.TurnUsage) map[string]any {
 	return report
 }
 
-func responsesObject(id, model string, created int64, status string, outputs []any, usage *quick.TurnUsage, echo map[string]any) map[string]any {
+// responsesStatus maps a turn's finish reason onto the final Responses status
+// and, for an incomplete one, its incomplete_details reason.
+func responsesStatus(reason string) (status, incomplete string) {
+	if reason == "content_filter" {
+		return "incomplete", "content_filter"
+	}
+	return "completed", ""
+}
+
+func responsesObject(id, model string, created int64, status, incomplete string, outputs []any, usage *quick.TurnUsage, echo map[string]any) map[string]any {
 	response := map[string]any{
 		"id":                  id,
 		"object":              "response",
@@ -752,7 +761,10 @@ func responsesObject(id, model string, created int64, status string, outputs []a
 	for key, value := range echo {
 		response[key] = value
 	}
-	if status == "completed" {
+	if incomplete != "" {
+		response["incomplete_details"] = map[string]any{"reason": incomplete}
+	}
+	if status != "in_progress" {
 		response["usage"] = responsesUsage(usage)
 	}
 	return response
@@ -808,7 +820,7 @@ func (r *responsesStreamSink) ensure() {
 	r.started = true
 	r.emit("response.created", map[string]any{
 		"type":     "response.created",
-		"response": responsesObject(r.id, r.model, r.created, "in_progress", []any{}, nil, r.echo),
+		"response": responsesObject(r.id, r.model, r.created, "in_progress", "", []any{}, nil, r.echo),
 	})
 }
 
@@ -1007,13 +1019,13 @@ func (r *responsesStreamSink) Finish(reason string) {
 	r.ensure()
 	r.closeReasoning()
 	r.closeMessage()
-	status := "completed"
-	if reason == "content_filter" {
-		status = "incomplete"
-	}
-	r.emit("response.completed", map[string]any{
-		"type":     "response.completed",
-		"response": responsesObject(r.id, r.model, r.created, status, r.outputs, r.usage, r.echo),
+	status, incomplete := responsesStatus(reason)
+	// The terminal event is named for its status: response.completed or
+	// response.incomplete.
+	event := "response." + status
+	r.emit(event, map[string]any{
+		"type":     event,
+		"response": responsesObject(r.id, r.model, r.created, status, incomplete, r.outputs, r.usage, r.echo),
 	})
 }
 
@@ -1086,11 +1098,8 @@ func (r *responsesJSONSink) Finish(reason string) {
 			outputs = append(outputs, responsesCallItem(part.call, r.tools))
 		}
 	}
-	status := "completed"
-	if reason == "content_filter" {
-		status = "incomplete"
-	}
-	writeJSON(r.w, http.StatusOK, responsesObject(r.id, r.model, r.created, status, outputs, r.usage, r.echo))
+	status, incomplete := responsesStatus(reason)
+	writeJSON(r.w, http.StatusOK, responsesObject(r.id, r.model, r.created, status, incomplete, outputs, r.usage, r.echo))
 }
 
 func (r *responsesJSONSink) Fail(status int, code, message string) {
