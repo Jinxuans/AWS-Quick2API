@@ -339,7 +339,62 @@ func TestStreamedContentFilterEndsFiltered(t *testing.T) {
 		if stop != "refusal" {
 			t.Fatalf("stop_reason = %q, want refusal", stop)
 		}
+		if text := messagesText(frames); text != "Partial.\n\n[content filtered] The model's content filter stopped this reply." {
+			t.Fatalf("reply text = %q, want the partial text and the filter notice", text)
+		}
 	})
+}
+
+// A reply the content filter stops after only reasoning went out still says
+// why in a text block: otherwise the client shows an empty reply.
+func TestContentFilterAfterThinkingShowsNotice(t *testing.T) {
+	const message = "The model's content filter stopped this reply. Rephrase, or start a new chat."
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		gatewayFrame(ws, "thinking_delta", map[string]any{"delta": "Plan."})
+		gatewayFrame(ws, "turn_usage", map[string]any{"input_tokens": 10, "output_tokens": 7})
+		// The shape Quick sends: an error frame carrying content_filtered.
+		gatewayFrame(ws, "error", map[string]any{"error": message, "error_code": "content_filtered", "initiator": "user"})
+	}
+	response := postJSONTo(t, srv, "/v1/messages", `{
+		"model":"quick-opus-5.5","max_tokens":4096,"stream":true,
+		"thinking":{"type":"enabled","budget_tokens":2048},
+		"messages":[{"role":"user","content":"hi"}]
+	}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("messages request failed: %d %s", response.Code, response.Body.String())
+	}
+	frames := namedFrames(response.Body.String())
+	var stop string
+	for _, frame := range frames {
+		if frame.data["type"] == "message_delta" {
+			delta, _ := frame.data["delta"].(map[string]any)
+			stop, _ = delta["stop_reason"].(string)
+		}
+	}
+	if stop != "refusal" {
+		t.Fatalf("stop_reason = %q, want refusal\n%s", stop, response.Body.String())
+	}
+	if text := messagesText(frames); text != "[content filtered] "+message {
+		t.Fatalf("reply text = %q, want the filter notice\n%s", text, response.Body.String())
+	}
+}
+
+// messagesText joins the text deltas of an Anthropic stream.
+func messagesText(frames []namedFrame) string {
+	var text strings.Builder
+	for _, frame := range frames {
+		if frame.data["type"] != "content_block_delta" {
+			continue
+		}
+		delta, _ := frame.data["delta"].(map[string]any)
+		if delta["type"] == "text_delta" {
+			s, _ := delta["text"].(string)
+			text.WriteString(s)
+		}
+	}
+	return text.String()
 }
 
 func TestAnthropicRequestLeniency(t *testing.T) {

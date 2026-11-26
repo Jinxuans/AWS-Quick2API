@@ -55,6 +55,7 @@ func (s *Server) pumpTurn(
 	var lastUsage *quick.TurnUsage
 	tools := 0
 	emitted := false
+	textOut := false // reply text (not reasoning or tool calls) reached the sink
 	hitStop := false
 	reason := "stop"
 	var firstOut time.Time
@@ -94,6 +95,7 @@ func (s *Server) pumpTurn(
 				safe, hit := filter.Feed(event.Text)
 				if safe != "" {
 					output()
+					textOut = true
 					sink.Text(safe)
 				}
 				if hit {
@@ -122,6 +124,15 @@ func (s *Server) pumpTurn(
 					sink.Fail(http.StatusBadRequest, "content_filter", event.ErrorMsg)
 					return retryDirective{status: "content_filter", httpStatus: http.StatusBadRequest, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 				}
+				// Part of the reply already went out, so the turn ends as a
+				// normal filtered reply. Say why in a text block: a stop
+				// reason alone is invisible to most clients, and a reply that
+				// is only reasoning looks like no reply at all.
+				if tail := filter.Flush(); tail != "" {
+					sink.Text(tail)
+					textOut = true
+				}
+				sink.Text(contentFilterNotice(event.ErrorMsg, textOut))
 				reason = "content_filter"
 				sink.Finish(reason)
 				return retryDirective{status: "content_filter", httpStatus: http.StatusOK, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools, finish: reason}
@@ -212,6 +223,21 @@ func immediateRetry(code string) bool {
 		return true
 	}
 	return false
+}
+
+// contentFilterNotice is the text that closes a reply the content filter
+// stopped after part of it went out. afterText separates it from reply text
+// already shown.
+func contentFilterNotice(message string, afterText bool) string {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "The model's content filter stopped this reply."
+	}
+	notice := "[content filtered] " + message
+	if afterText {
+		notice = "\n\n" + notice
+	}
+	return notice
 }
 
 // retryAfterSink adds the retry hint to a turn's 429: pumpTurn fails with it
