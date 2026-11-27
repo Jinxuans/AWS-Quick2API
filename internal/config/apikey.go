@@ -43,11 +43,11 @@ func (c *Config) EnsureAPIKey() (key string, generated bool, err error) {
 			return "", false, fmt.Errorf("api key file %s must hold exactly one key; list several keys in api_keys instead", path)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		key, err = generateAPIKey()
+		key, err = NewAPIKey()
 		if err != nil {
 			return "", false, err
 		}
-		if err := writeKeyFileAtomic(path, key); err != nil {
+		if err := WriteFileAtomic(path, []byte(key+"\n")); err != nil {
 			return "", false, fmt.Errorf("write api key file %s: %w", path, err)
 		}
 		generated = true
@@ -58,7 +58,8 @@ func (c *Config) EnsureAPIKey() (key string, generated bool, err error) {
 	return key, generated, nil
 }
 
-func generateAPIKey() (string, error) {
+// NewAPIKey generates a random key with the gateway's prefix.
+func NewAPIKey() (string, error) {
 	var raw [24]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("crypto/rand failed: %w", err)
@@ -66,14 +67,15 @@ func generateAPIKey() (string, error) {
 	return generatedKeyPrefix + hex.EncodeToString(raw[:]), nil
 }
 
-// writeKeyFileAtomic never leaves a partial key file behind: a torn write
-// would read back as a different key on the next start.
-func writeKeyFileAtomic(path, key string) error {
+// WriteFileAtomic replaces path with data (0600) without ever leaving a torn
+// file behind: a partial key file would read back as a different key, a
+// partial config as a broken one.
+func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".api_key-*.tmp")
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -82,7 +84,7 @@ func writeKeyFileAtomic(path, key string) error {
 	// CreateTemp already uses 0600 on Unix; the explicit chmod keeps that
 	// guarantee independent of its implementation (Windows ignores it).
 	_ = tmp.Chmod(0o600)
-	if _, err := tmp.WriteString(key + "\n"); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}

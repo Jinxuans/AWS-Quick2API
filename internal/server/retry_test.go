@@ -68,7 +68,7 @@ func deliveryFailure(ws *websocket.Conn) {
 func TestStreamRetriesAfterKeepAliveAndKeepsSiblingSessions(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.cfg.SSEKeepAliveSec = 1
+	srv.conf().SSEKeepAliveSec = 1
 	var bTurns atomic.Int32
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		switch payload["text"] {
@@ -326,7 +326,7 @@ func TestRequestQueuesForFreeConnection(t *testing.T) {
 func TestAnthropicStreamFailsAsEventAfterKeepAlive(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.cfg.SSEKeepAliveSec = 1
+	srv.conf().SSEKeepAliveSec = 1
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		time.Sleep(1300 * time.Millisecond)
 		// The retry cannot even open a session.

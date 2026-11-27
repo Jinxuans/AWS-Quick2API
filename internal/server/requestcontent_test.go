@@ -49,7 +49,7 @@ func newContentServer(t *testing.T, mode string) (*gatewayStub, *Server, *convlo
 	t.Helper()
 	stub := newGatewayStub(t)
 	srv := newGatewayServer(t, stub.srv.URL)
-	srv.cfg.RequestLogContent = mode
+	srv.conf().RequestLogContent = mode
 	logDir := t.TempDir()
 	requestLog, err := convlog.Open(logDir, 14*24*time.Hour, convlog.WithContentRetention(3*24*time.Hour))
 	if err != nil {
@@ -84,7 +84,7 @@ func getContent(t *testing.T, srv *Server, id string, cookie *http.Cookie) (int,
 	if cookie != nil {
 		req.AddCookie(cookie)
 	} else {
-		req.Header.Set("Authorization", "Bearer "+srv.cfg.APIKeys[0])
+		req.Header.Set("Authorization", "Bearer "+srv.conf().APIKeys[0])
 	}
 	recorder := httptest.NewRecorder()
 	srv.ServeHTTP(recorder, req)
@@ -311,7 +311,7 @@ func TestRequestContentPartialReplyOnDisconnect(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, httpSrv.URL+"/v1/chat/completions",
 		strings.NewReader(`{"model":"quick-opus-5.5","stream":true,"messages":[{"role":"user","content":"tell me"}]}`))
-	req.Header.Set("Authorization", "Bearer "+srv.cfg.APIKeys[0])
+	req.Header.Set("Authorization", "Bearer "+srv.conf().APIKeys[0])
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

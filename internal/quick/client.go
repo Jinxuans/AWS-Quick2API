@@ -85,11 +85,14 @@ type StreamEvent struct {
 
 // Manager manages Quick cloud conversations and account-level REST calls.
 type Manager struct {
-	store         *auth.Store
-	surfaceType   string
-	deleteSession bool
-	proxyURL      string
-	debug         bool
+	store       *auth.Store
+	surfaceType string
+	// deleteSession, proxyURL, debug and quotaEvery change at runtime
+	// (runtime.go).
+	deleteSession atomic.Bool
+	proxyURL      atomic.Value // string
+	debug         atomic.Bool
+	quotaEvery    atomic.Int64 // time.Duration
 	idleTimeout   time.Duration
 	baseTr        *http.Transport
 
@@ -169,9 +172,6 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 	m := &Manager{
 		store:          store,
 		surfaceType:    surfaceType,
-		deleteSession:  deleteSession,
-		proxyURL:       strings.TrimSpace(proxyURL),
-		debug:          debug,
 		idleTimeout:    120 * time.Second,
 		baseTr:         baseTr,
 		httpClients:    make(map[string]*http.Client),
@@ -194,6 +194,9 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		stateDone:      make(chan struct{}),
 		janitorStop:    make(chan struct{}),
 	}
+	m.deleteSession.Store(deleteSession)
+	m.proxyURL.Store(strings.TrimSpace(proxyURL))
+	m.debug.Store(debug)
 	go m.janitor()
 	return m, nil
 }
@@ -208,7 +211,7 @@ func (m *Manager) imageClient() *http.Client {
 }
 
 func (m *Manager) effectiveProxy(acct auth.Account) string {
-	return netproxy.Resolve(acct.ProxyURL, m.proxyURL)
+	return netproxy.Resolve(acct.ProxyURL, m.globalProxy())
 }
 
 func (m *Manager) httpClientForProxy(effectiveProxy string) (*http.Client, error) {

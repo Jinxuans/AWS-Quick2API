@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"quick2api/internal/auth"
@@ -24,41 +26,45 @@ import (
 
 // Server serves OpenAI-compatible HTTP endpoints backed by Amazon Quick.
 type Server struct {
-	cfg           config.Config
+	// cfg is the running configuration; the console swaps it whole
+	// (config_admin.go), so a request reads one snapshot via conf().
+	cfg           atomic.Pointer[config.Config]
 	store         *auth.Store
 	manager       *quick.Manager
 	metrics       *telemetry.Metrics
 	logs          *telemetry.LogBuffer
 	adminAuth     *adminAuthManager
 	oauthSessions *oauthSessionManager
-	sem           chan struct{}
+	sem           atomic.Pointer[chan struct{}] // max_concurrent_turns
 	mux           *http.ServeMux
 	convlog       *convlog.Logger   // nil when conversation logging is off
 	probeURL      string            // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	oauthBaseURL  string            // optional sso-oidc override for unit tests
 	served        servedModels      // model Quick last reported per region and agent mode
 	skillOps      busyAccounts      // accounts with a built-in skill action running
-	skillSweep    *cloudSkillsQueue // nil unless cloud_skills_auto_disable
+	skillSweep    *cloudSkillsQueue // worked only while cloud_skills_auto_disable is on
+	// configPath is the file the console edits; configMu serializes edits.
+	configPath string
+	configMu   sync.Mutex
 }
 
 // New creates a configured HTTP handler.
 func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	adminPass, _ := cfg.EnsureAdminPassword()
 	s := &Server{
-		cfg:           cfg,
 		store:         store,
 		manager:       manager,
 		metrics:       telemetry.NewMetrics(),
 		logs:          telemetry.NewLogBuffer(1000),
 		adminAuth:     newAdminAuthManager(config.AdminUsername, adminPass),
 		oauthSessions: newOAuthSessionManager(),
-		sem:           make(chan struct{}, cfg.MaxConcurrentTurn),
 		mux:           http.NewServeMux(),
 		probeURL:      "https://api.ipify.org?format=json",
+		skillSweep:    newCloudSkillsQueue(),
+		configPath:    "config.yaml",
 	}
-	if cfg.CloudSkillsAutoDisable {
-		s.skillSweep = newCloudSkillsQueue()
-	}
+	s.cfg.Store(&cfg)
+	s.setConcurrency(cfg.MaxConcurrentTurn)
 	uiHandler := webui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -99,6 +105,10 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/accounts/toggle", s.withAdminAuth(s.handleAdminAccountToggle))
 	s.mux.HandleFunc("/admin/accounts/delete", s.withAdminAuth(s.handleAdminAccountDelete))
 	s.mux.HandleFunc("/admin/accounts/cloud-skills", s.withAdminAuth(s.handleAdminCloudSkills))
+	s.mux.HandleFunc("/admin/config", s.withAdminAuth(s.handleAdminConfig))
+	s.mux.HandleFunc("/admin/config/reload", s.withAdminAuth(s.handleAdminConfigReload))
+	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
+	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))
 	return s
 }
 
@@ -143,7 +153,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // admin_api_keys are a separate set and do not open /v1.
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !keyListed(requestAPIKey(r), s.cfg.APIKeys) {
+		if !keyListed(requestAPIKey(r), s.conf().APIKeys) {
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "authentication_error", "Invalid or missing API key.")
 			return
 		}
@@ -191,7 +201,7 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		"request_log_content": s.contentLogMode(),
 		"admin_session":       s.isAdminSession(r),
 		// Accounts are swept in the background; see StartCloudSkillsSweeper.
-		"cloud_skills_auto_disable": s.skillSweep != nil,
+		"cloud_skills_auto_disable": s.conf().CloudSkillsAutoDisable,
 	}
 	if r.URL.Query().Get("usage") == "1" {
 		usages := map[string]any{}
@@ -234,7 +244,7 @@ func (s *Server) contentLogMode() string {
 	if s.convlog == nil {
 		return config.ContentOff
 	}
-	return s.cfg.ContentLogMode()
+	return s.conf().ContentLogMode()
 }
 
 func (s *Server) isAdminSession(r *http.Request) bool {

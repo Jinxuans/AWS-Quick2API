@@ -51,7 +51,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request anthropicRequest
-	if err := decodeJSONBody(r, s.cfg.MaxBodyBytes(), &request); err != nil {
+	if err := decodeJSONBody(r, s.conf().MaxBodyBytes(), &request); err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -95,7 +95,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Only POST is allowed.")
 		return
 	}
-	body, err := readBody(r, s.cfg.MaxBodyBytes())
+	body, err := readBody(r, s.conf().MaxBodyBytes())
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

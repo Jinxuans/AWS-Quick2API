@@ -92,7 +92,7 @@ func (q *cloudSkillsQueue) next() (string, bool) {
 // queueCloudSkills hands accounts to the background sweep; a no-op unless
 // cloud_skills_auto_disable is on.
 func (s *Server) queueCloudSkills(ids ...string) {
-	if s.skillSweep != nil && len(ids) > 0 {
+	if s.conf().CloudSkillsAutoDisable && len(ids) > 0 {
 		s.skillSweep.add(ids...)
 	}
 }
@@ -100,12 +100,12 @@ func (s *Server) queueCloudSkills(ids ...string) {
 // StartCloudSkillsSweeper switches off the built-in skills of every enabled
 // account now, of each account added later, and of every account again once
 // a day. Accounts an admin restored are left alone. One account at a time,
-// off the request path. A no-op unless cloud_skills_auto_disable is on.
+// off the request path. It idles while cloud_skills_auto_disable is off;
+// turning the setting on queues every account (applyConfig).
 func (s *Server) StartCloudSkillsSweeper(ctx context.Context) {
-	if s.skillSweep == nil {
-		return
+	if s.conf().CloudSkillsAutoDisable {
+		log.Printf("[cloud-skills] auto-disable on: sweeping every account now and every %s", cloudSkillsSweepInterval)
 	}
-	log.Printf("[cloud-skills] auto-disable on: sweeping every account now and every %s", cloudSkillsSweepInterval)
 	s.queueCloudSkills(s.enabledAccountIDs()...)
 	go func() {
 		ticker := time.NewTicker(cloudSkillsSweepInterval)
@@ -137,7 +137,7 @@ func (s *Server) enabledAccountIDs() []string {
 // Failures are logged and wait for the next sweep.
 func (s *Server) drainCloudSkills(ctx context.Context) {
 	for id, ok := s.skillSweep.next(); ok; id, ok = s.skillSweep.next() {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !s.conf().CloudSkillsAutoDisable {
 			return
 		}
 		acct, found := s.store.GetAccount(id)

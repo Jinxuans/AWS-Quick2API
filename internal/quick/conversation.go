@@ -457,7 +457,7 @@ func (c *conversation) readLoop() {
 	for {
 		messageType, data, err := c.ws.ReadMessage()
 		if err != nil {
-			if !c.closed.Load() && c.mgr.debug {
+			if !c.closed.Load() && c.mgr.debug.Load() {
 				log.Printf("[quick-ws] conversation read error %s: %v", c.logTag(), err)
 			}
 			return
@@ -493,7 +493,7 @@ func (c *conversation) readLoop() {
 			case "error", "exception":
 				failure, ignore := classifyErrorFrame(frame.RawJSON, envelope.Payload)
 				if ignore {
-					if c.mgr.debug {
+					if c.mgr.debug.Load() {
 						log.Printf("[quick-ws] ignoring background error %s: %s", c.logTag(), truncate(string(frame.RawJSON), 240))
 					}
 					continue
@@ -730,7 +730,7 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		if c.mgr != nil {
 			c.mgr.untrackLive(c)
 		}
-		if deleteSession && c.mgr != nil && c.mgr.deleteSession {
+		if deleteSession && c.mgr != nil && c.mgr.deleteSession.Load() {
 			// Deleting the root deletes every branch of it too.
 			root := c.rootThread()
 			if isClosed(c.done) || c.writeDelete(root) != nil {
@@ -767,7 +767,7 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		}
 		c.mgr.markStick(c.currentStickKey(), c, reason)
 		c.mgr.dropForks(c)
-		if c.mgr.debug {
+		if c.mgr.debug.Load() {
 			log.Printf("[quick-ws] closed conversation %s reason=%s", c.logTag(), reason)
 		}
 	})

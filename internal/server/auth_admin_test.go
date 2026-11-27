@@ -25,7 +25,7 @@ func bearer(key string) func(*http.Request) {
 // admin keys are a separate set that does not open /v1 either.
 func TestAdminAuthKeepsInferenceAndAdminKeysApart(t *testing.T) {
 	srv := newTestServer(t)
-	inference, admin := srv.cfg.APIKeys[0], srv.cfg.AdminAPIKeys[0]
+	inference, admin := srv.conf().APIKeys[0], srv.conf().AdminAPIKeys[0]
 
 	cases := []struct {
 		name  string
@@ -54,7 +54,7 @@ func TestAdminAuthKeepsInferenceAndAdminKeysApart(t *testing.T) {
 	}
 
 	// Without admin_api_keys only the console session manages the gateway.
-	srv.cfg.AdminAPIKeys = nil
+	srv.conf().AdminAPIKeys = nil
 	if w := serveWith(srv, http.MethodGet, "/admin/status", bearer(admin)); w.Code != http.StatusUnauthorized {
 		t.Fatalf("a removed admin key must stop working: %d", w.Code)
 	}
@@ -67,12 +67,12 @@ func TestAdminAuthKeepsInferenceAndAdminKeysApart(t *testing.T) {
 // fail closed instead of serving /v1 to anyone.
 func TestV1RejectsEverythingWithoutAPIKeys(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.APIKeys = nil
+	srv.conf().APIKeys = nil
 	for name, setup := range map[string]func(*http.Request){
 		"no key":       nil,
 		"empty bearer": func(r *http.Request) { r.Header.Set("Authorization", "Bearer ") },
 		"any key":      bearer("sk-anything"),
-		"admin key":    bearer(srv.cfg.AdminAPIKeys[0]),
+		"admin key":    bearer(srv.conf().AdminAPIKeys[0]),
 	} {
 		w := serveWith(srv, http.MethodGet, "/v1/models", setup)
 		if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "invalid_api_key") {

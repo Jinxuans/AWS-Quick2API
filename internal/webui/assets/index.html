@@ -69,6 +69,7 @@
           <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="logs">
             运行日志 <span id="nav-log-err" class="tab-badge badge-err hidden">0</span>
           </button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="settings">设置</button>
         </nav>
 
         <div class="topbar-actions">
@@ -330,6 +331,73 @@
           <div id="log-viewer" class="log-viewer" role="log" aria-live="polite"></div>
         </article>
       </section>
+
+      <!-- Settings Tab -->
+      <section id="view-settings" class="tab-view" role="tabpanel">
+        <div class="section-bar">
+          <div>
+            <h2 class="section-title">设置</h2>
+            <p class="section-desc" id="settings-meta">config.yaml</p>
+          </div>
+          <div class="action-row">
+            <button type="button" id="btn-settings-reload" class="btn btn-ghost" title="手动改过 config.yaml 后，按此应用文件里的内容">从文件重新加载</button>
+            <button type="button" id="btn-settings-discard" class="btn btn-secondary" disabled>放弃修改</button>
+            <button type="button" id="btn-settings-save" class="btn btn-primary" disabled>保存</button>
+          </div>
+        </div>
+        <div id="settings-error" class="form-error hidden" role="alert"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">配置项</h3>
+              <p class="panel-desc">保存时先校验，再写回 config.yaml（只改动修改过的行，注释和空行保留），然后生效。</p>
+            </div>
+          </div>
+          <div id="settings-fields" class="settings-fields"></div>
+        </article>
+
+        <div class="settings-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3 class="panel-title">推理 API Key</h3>
+                <p class="panel-desc">访问 /v1/*，保存即生效。</p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" data-key-create="api_keys">生成新 Key</button>
+            </div>
+            <div id="settings-api_keys" class="settings-keys"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3 class="panel-title">管理 API Key</h3>
+                <p class="panel-desc">脚本调用 /admin/*，不能访问 /v1/*。</p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" data-key-create="admin_api_keys">生成新 Key</button>
+            </div>
+            <div id="settings-admin_api_keys" class="settings-keys"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3 class="panel-title">管理员密码</h3>
+                <p class="panel-desc">修改后其他已登录的控制台会话会退出。</p>
+              </div>
+            </div>
+            <form id="settings-password-form" class="settings-password" autocomplete="off">
+              <label class="field-label" for="settings-pass-current">当前密码</label>
+              <input id="settings-pass-current" type="password" class="input" autocomplete="current-password" />
+              <label class="field-label" for="settings-pass-new">新密码（至少 12 个字符）</label>
+              <input id="settings-pass-new" type="password" class="input" autocomplete="new-password" />
+              <label class="field-label" for="settings-pass-confirm">再输一次新密码</label>
+              <input id="settings-pass-confirm" type="password" class="input" autocomplete="new-password" />
+              <p id="settings-pass-locked" class="field-hint hidden"></p>
+              <div><button type="submit" id="settings-pass-save" class="btn btn-primary btn-sm">修改密码</button></div>
+            </form>
+          </article>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -355,6 +423,23 @@
           <button type="submit" id="proxy-save" class="btn btn-primary">保存并生效</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- New API Key Modal: the only time a key is shown in full -->
+  <div id="newkey-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="newkey-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="newkey-modal-title" class="panel-title">新 Key 已生成</h3>
+        <button type="button" id="newkey-close" class="btn btn-ghost btn-icon" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="field-hint">完整 Key 只显示这一次，关闭后只能看到打码后的形式。Key 已写入 config.yaml 并立即生效。</p>
+        <input id="newkey-value" type="text" class="input mono" readonly />
+        <div class="modal-foot">
+          <button type="button" id="newkey-copy" class="btn btn-primary">复制</button>
+        </div>
+      </div>
     </div>
   </div>
 

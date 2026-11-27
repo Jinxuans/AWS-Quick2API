@@ -16,6 +16,8 @@ import (
 	_ "time/tzdata"
 
 	"go.yaml.in/yaml/v3"
+
+	"quick2api/internal/netproxy"
 )
 
 // AdminUsername is the fixed administrator login name for the embedded web console.
@@ -123,53 +125,34 @@ func Default() Config {
 // Load reads an optional YAML config file and overlays environment variables.
 // Unknown keys are rejected so a misspelled setting fails loudly.
 func Load(path string) (Config, error) {
-	cfg := Default()
+	var data []byte
 	if path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, fmt.Errorf("read config %s: %w", path, err)
+		var err error
+		if data, err = os.ReadFile(path); err != nil {
+			return Default(), fmt.Errorf("read config %s: %w", path, err)
 		}
+	}
+	return Parse(data, path)
+}
+
+// Parse is Load on bytes already read; name labels decode errors. The console
+// validates an edit with it before writing the file.
+func Parse(data []byte, name string) (Config, error) {
+	cfg := Default()
+	if len(data) > 0 {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-			return cfg, fmt.Errorf("parse config %s: %w", path, err)
+			return cfg, fmt.Errorf("parse config %s: %w", name, err)
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_LISTEN")); v != "" {
-		cfg.ListenAddrs = splitCSV(v)
+	for _, o := range envOverrides {
+		if v := strings.TrimSpace(os.Getenv(o.env)); v != "" {
+			o.apply(&cfg, v)
+		}
 	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_API_KEYS")); v != "" {
-		cfg.APIKeys = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_ADMIN_API_KEYS")); v != "" {
-		cfg.AdminAPIKeys = splitCSV(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_ADMIN_PASSWORD")); v != "" {
-		cfg.AdminPassword = v
-	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_ACCOUNTS_FILE")); v != "" {
-		cfg.AccountsFile = v
-	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_PROXY_URL")); v != "" {
-		cfg.ProxyURL = v
-	}
-	if strings.EqualFold(os.Getenv("QUICK2API_DEBUG"), "true") || os.Getenv("QUICK2API_DEBUG") == "1" {
-		cfg.Debug = true
-	}
-	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("QUICK2API_CLOUD_SKILLS_AUTO_DISABLE"))); v {
-	case "1", "true":
-		cfg.CloudSkillsAutoDisable = true
-	case "0", "false":
-		cfg.CloudSkillsAutoDisable = false
-	}
-	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("QUICK2API_REQUEST_LOG"))); v {
-	case "1", "true":
-		cfg.RequestLog = boolPtr(true)
-	case "0", "false":
-		cfg.RequestLog = boolPtr(false)
-	}
-	if v := strings.TrimSpace(os.Getenv("QUICK2API_REQUEST_LOG_CONTENT")); v != "" {
-		cfg.RequestLogContent = v
+	if err := netproxy.Validate(cfg.ProxyURL); err != nil {
+		return cfg, fmt.Errorf("proxy_url: %w", err)
 	}
 	if len(cfg.ListenAddrs) == 0 {
 		cfg.ListenAddrs = []string{"127.0.0.1:18082"}

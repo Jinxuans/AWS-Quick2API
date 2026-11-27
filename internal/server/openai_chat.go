@@ -17,7 +17,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request prompt.ChatCompletionRequest
-	if err := decodeJSONBody(r, s.cfg.MaxBodyBytes(), &request); err != nil {
+	if err := decodeJSONBody(r, s.conf().MaxBodyBytes(), &request); err != nil {
 		writeBodyError(w, err)
 		return
 	}

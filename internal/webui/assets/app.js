@@ -27,6 +27,8 @@
     oauthMode: "oauth",
     reqDetail: null,
     reqContent: null,
+    settings: null,
+    settingsDirty: {},
   };
 
   let pollTimer = null;
@@ -1004,6 +1006,9 @@
     if (tab === "logs" && state.logs.length === 0) {
       fetchLogs(true);
     }
+    if (tab === "settings") {
+      fetchSettings();
+    }
   }
 
   function openProxyModal(acctId) {
@@ -1020,6 +1025,236 @@
   function closeProxyModal() {
     $("proxy-modal").classList.add("hidden");
     state.proxyModalAcctId = "";
+  }
+
+  /* Settings (config.yaml) */
+  const APPLY_BADGE = {
+    hot: ["保存即生效", "pill-ok"],
+    new_sessions: ["新会话生效", "pill-cache"],
+    restart: ["重启后生效", "pill-muted"],
+  };
+
+  async function fetchSettings() {
+    try {
+      state.settings = await apiFetch("/admin/config");
+      state.settingsDirty = {};
+      renderSettings();
+    } catch (err) {
+      if (!err.unauthorized) toast("读取设置失败: " + err.message, true);
+    }
+  }
+
+  function settingsControl(f) {
+    const attrs = `data-setting="${esc(f.key)}"${f.locked_by ? " disabled" : ""}`;
+    const v = f.value;
+    switch (f.type) {
+      case "bool":
+        return `<select class="select select-sm" ${attrs}>
+          <option value="true"${v ? " selected" : ""}>true</option>
+          <option value="false"${v ? "" : " selected"}>false</option></select>`;
+      case "int":
+        return `<input type="number" step="1" class="input input-sm mono" value="${esc(v)}" ${attrs} />`;
+      case "list":
+        return `<input type="text" class="input input-sm mono" value="${esc((v || []).join(", "))}" placeholder="用逗号分隔" ${attrs} />`;
+      default:
+        if (f.key === "request_log_content") {
+          return `<select class="select select-sm" ${attrs}>${["off", "errors", "all"]
+            .map((m) => `<option value="${m}"${v === m ? " selected" : ""}>${m}</option>`).join("")}</select>`;
+        }
+        return `<input type="text" class="input input-sm mono" value="${esc(v)}" ${attrs} />`;
+    }
+  }
+
+  function settingsValue(f, el) {
+    switch (f.type) {
+      case "bool":
+        return el.value === "true";
+      case "int":
+        return el.value.trim() === "" ? NaN : Number(el.value);
+      case "list":
+        return el.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+      default:
+        return el.value.trim();
+    }
+  }
+
+  function renderSettings() {
+    const view = state.settings;
+    if (!view) return;
+    $("settings-meta").textContent = `${view.path} · 被环境变量覆盖的项在这里不能修改`;
+    const errEl = $("settings-error");
+    errEl.textContent = view.error ? `config.yaml 现在无法通过校验，保存前请先修正文件：${view.error}` : "";
+    errEl.classList.toggle("hidden", !view.error);
+
+    $("settings-fields").innerHTML = view.fields.map((f) => {
+      const [label, cls] = APPLY_BADGE[f.apply] || APPLY_BADGE.hot;
+      const badges = [`<span class="status-pill ${cls}">${label}</span>`];
+      if (f.locked_by) badges.push(`<span class="status-pill pill-warn" title="由环境变量设置，改文件不会生效">${esc(f.locked_by)}</span>`);
+      if (f.pending_restart) badges.push(`<span class="status-pill pill-warn">待重启</span>`);
+      if (!f.in_file) badges.push(`<span class="status-pill pill-muted" title="文件里没有这一项，显示的是默认值">默认值</span>`);
+      return `<div class="settings-row" data-row="${esc(f.key)}">
+        <div><div class="settings-key">${esc(f.key)}</div>${f.comment ? `<p class="settings-comment">${esc(f.comment)}</p>` : ""}</div>
+        <div>${settingsControl(f)}</div>
+        <div class="settings-badges">${badges.join("")}</div>
+      </div>`;
+    }).join("");
+    $("settings-fields").querySelectorAll("[data-setting]").forEach((el) => {
+      el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => {
+        const key = el.getAttribute("data-setting");
+        const f = view.fields.find((x) => x.key === key);
+        const v = settingsValue(f, el);
+        if (JSON.stringify(v) === JSON.stringify(f.value)) {
+          delete state.settingsDirty[key];
+        } else {
+          state.settingsDirty[key] = v;
+        }
+        el.closest(".settings-row").classList.toggle("dirty", key in state.settingsDirty);
+        updateSettingsButtons();
+      });
+    });
+    renderKeyList("api_keys");
+    renderKeyList("admin_api_keys");
+    const pw = view.admin_password || {};
+    $("settings-pass-locked").textContent = pw.locked_by ? `管理员密码由环境变量 ${pw.locked_by} 设置，不能在这里修改。` : "";
+    $("settings-pass-locked").classList.toggle("hidden", !pw.locked_by);
+    $("settings-pass-save").disabled = !!pw.locked_by;
+    updateSettingsButtons();
+  }
+
+  function updateSettingsButtons() {
+    const dirty = Object.keys(state.settingsDirty).length > 0;
+    $("btn-settings-save").disabled = !dirty;
+    $("btn-settings-discard").disabled = !dirty;
+  }
+
+  function renderKeyList(kind) {
+    const list = (state.settings && state.settings[kind]) || { keys: [] };
+    const lastInference = kind === "api_keys" && list.keys.length <= 1;
+    const notes = [];
+    if (list.locked_by) notes.push(`由环境变量 ${esc(list.locked_by)} 设置，不能在这里修改。`);
+    if (list.from_file) notes.push("来自 api_key_file；生成新 Key 后，这个 Key 会一起写进 config.yaml。");
+    const rows = list.keys.map((k) => `<div class="key-row">
+        <span>${esc(k.masked)} <span class="meta-text">#${esc(k.id)}</span></span>
+        <button type="button" class="btn btn-ghost btn-sm" data-key-revoke="${esc(kind)}" data-key-id="${esc(k.id)}"
+          ${list.locked_by || lastInference ? "disabled" : ""} title="${lastInference ? "最后一个推理 Key 不能吊销" : "吊销后立即失效"}">吊销</button>
+      </div>`);
+    if (rows.length === 0) rows.push(`<div class="settings-empty">未设置</div>`);
+    $("settings-" + kind).innerHTML = rows.join("") + notes.map((n) => `<div class="settings-empty">${n}</div>`).join("");
+    document.querySelector(`[data-key-create="${kind}"]`).disabled = !!list.locked_by;
+  }
+
+  function describeConfigChange(res) {
+    const parts = [];
+    if (res.applied && res.applied.length) parts.push("已生效：" + res.applied.join("、"));
+    if (res.restart && res.restart.length) parts.push("重启后生效：" + res.restart.join("、"));
+    return parts.length ? parts.join("；") : "没有变化";
+  }
+
+  async function onConfigError(err, what) {
+    if (err.unauthorized) return;
+    if (err.code === "config_changed") {
+      toast("config.yaml 在此期间被改过，已重新载入，请重新修改", true);
+      await fetchSettings();
+      return;
+    }
+    toast(what + "失败: " + err.message, true);
+  }
+
+  async function saveSettings() {
+    const values = Object.assign({}, state.settingsDirty);
+    const bad = Object.keys(values).find((k) => typeof values[k] === "number" && !Number.isInteger(values[k]));
+    if (bad) {
+      toast(`${bad} 需要填整数`, true);
+      return;
+    }
+    if ("request_log_content" in values && values.request_log_content !== "off" &&
+      !confirm(`开启对话正文记录（${values.request_log_content}）后，提示词、回复、工具参数和结果会原样写入日志目录，不截断、不脱敏。确定开启？`)) {
+      return;
+    }
+    const btn = $("btn-settings-save");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/admin/config", { method: "PUT", body: { hash: state.settings.hash, values } });
+      toast("已保存。" + describeConfigChange(res));
+      await fetchSettings();
+    } catch (err) {
+      await onConfigError(err, "保存");
+    } finally {
+      updateSettingsButtons();
+    }
+  }
+
+  async function reloadSettingsFromFile() {
+    try {
+      const res = await apiFetch("/admin/config/reload", { method: "POST" });
+      toast("已从文件重新加载。" + describeConfigChange(res));
+      await fetchSettings();
+    } catch (err) {
+      await onConfigError(err, "重新加载");
+    }
+  }
+
+  async function keyAction(kind, action, id) {
+    if (action === "revoke" && !confirm("吊销后使用这个 Key 的客户端会立即无法访问。确定吊销？")) return;
+    try {
+      const res = await apiFetch("/admin/config/keys", { method: "POST", body: { hash: state.settings.hash, kind, action, id } });
+      if (res.key) {
+        $("newkey-value").value = res.key;
+        $("newkey-modal").classList.remove("hidden");
+        $("newkey-value").select();
+      } else {
+        toast("已吊销");
+      }
+      await fetchSettings();
+    } catch (err) {
+      await onConfigError(err, action === "create" ? "生成" : "吊销");
+    }
+  }
+
+  function closeNewKeyModal() {
+    $("newkey-value").value = "";
+    $("newkey-modal").classList.add("hidden");
+  }
+
+  async function changePassword(e) {
+    e.preventDefault();
+    const current = $("settings-pass-current").value;
+    const next = $("settings-pass-new").value;
+    if (next.length < 12) {
+      toast("新密码至少 12 个字符", true);
+      return;
+    }
+    if (next !== $("settings-pass-confirm").value) {
+      toast("两次输入的新密码不一致", true);
+      return;
+    }
+    try {
+      await apiFetch("/admin/config/password", { method: "POST", body: { hash: state.settings.hash, current, new: next } });
+      ["settings-pass-current", "settings-pass-new", "settings-pass-confirm"].forEach((id) => { $(id).value = ""; });
+      toast("密码已修改，其他控制台会话已退出");
+      await fetchSettings();
+    } catch (err) {
+      await onConfigError(err, "修改密码");
+    }
+  }
+
+  function bindSettingsEvents() {
+    $("btn-settings-save").addEventListener("click", saveSettings);
+    $("btn-settings-discard").addEventListener("click", () => {
+      state.settingsDirty = {};
+      renderSettings();
+    });
+    $("btn-settings-reload").addEventListener("click", reloadSettingsFromFile);
+    document.querySelectorAll("[data-key-create]").forEach((b) => {
+      b.addEventListener("click", () => keyAction(b.getAttribute("data-key-create"), "create", ""));
+    });
+    $("view-settings").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-key-revoke]");
+      if (b && !b.disabled) keyAction(b.getAttribute("data-key-revoke"), "revoke", b.getAttribute("data-key-id"));
+    });
+    $("settings-password-form").addEventListener("submit", changePassword);
+    $("newkey-close").addEventListener("click", closeNewKeyModal);
+    $("newkey-copy").addEventListener("click", () => copyToClipboard($("newkey-value").value, "已复制"));
   }
 
   /* Request Detail (conversation log) */
@@ -1610,6 +1845,7 @@
     document.querySelectorAll("[data-goto]").forEach((b) => {
       b.addEventListener("click", () => switchTab(b.getAttribute("data-goto")));
     });
+    bindSettingsEvents();
 
     // Topbar controls
     $("btn-autorefresh").addEventListener("click", () => {

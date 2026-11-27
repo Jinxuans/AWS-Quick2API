@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,10 +47,12 @@ const (
 // Logger owns the log directory. A nil *Logger is a disabled logger: every
 // method is a no-op, so callers never check whether logging is on.
 type Logger struct {
-	root      string
-	retention time.Duration
-	// contentRetention expires content files; <= 0 leaves them to retention.
-	contentRetention time.Duration
+	root string
+	// retention and contentRetention hold time.Durations; SetRetention
+	// changes them while the writer runs. contentRetention expires content
+	// files; <= 0 leaves them to retention.
+	retention        atomic.Int64
+	contentRetention atomic.Int64
 	now              func() time.Time
 
 	mu    sync.Mutex
@@ -89,7 +92,7 @@ type Option func(*Logger)
 // WithContentRetention expires content files after d without writes; d <= 0
 // keeps them as long as the session file.
 func WithContentRetention(d time.Duration) Option {
-	return func(l *Logger) { l.contentRetention = d }
+	return func(l *Logger) { l.contentRetention.Store(int64(d)) }
 }
 
 // Open prepares root, restores the session index and starts the writer.
@@ -106,18 +109,18 @@ func open(root string, retention time.Duration, now func() time.Time, opts ...Op
 		return nil, err
 	}
 	l := &Logger{
-		root:      root,
-		retention: retention,
-		now:       now,
-		index:     make(map[string]link),
-		reqs:      make(map[string]link),
-		systems:   make(map[string]map[string]bool),
-		jobs:      make(chan job, queueSize),
-		done:      make(chan struct{}),
+		root:    root,
+		now:     now,
+		index:   make(map[string]link),
+		reqs:    make(map[string]link),
+		systems: make(map[string]map[string]bool),
+		jobs:    make(chan job, queueSize),
+		done:    make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(l)
 	}
+	l.retention.Store(int64(retention))
 	if err := l.loadIndex(); err != nil {
 		return nil, err
 	}
@@ -165,10 +168,29 @@ func (l *Logger) enqueue(j job) bool {
 }
 
 func (l *Logger) cutoff() int64 {
-	if l.retention <= 0 {
+	retention := l.retentionPeriod()
+	if retention <= 0 {
 		return 0
 	}
-	return l.now().Add(-l.retention).UnixMilli()
+	return l.now().Add(-retention).UnixMilli()
+}
+
+// SetRetention changes how long session and content files are kept; the
+// next sweep applies it.
+func (l *Logger) SetRetention(retention, contentRetention time.Duration) {
+	if l == nil {
+		return
+	}
+	l.retention.Store(int64(retention))
+	l.contentRetention.Store(int64(contentRetention))
+}
+
+func (l *Logger) retentionPeriod() time.Duration {
+	return time.Duration(l.retention.Load())
+}
+
+func (l *Logger) contentPeriod() time.Duration {
+	return time.Duration(l.contentRetention.Load())
 }
 
 // Session describes what stays fixed for a whole conversation.
@@ -532,12 +554,12 @@ func (w *writer) closeAll() {
 // sweep deletes files idle past the retention and compacts the index.
 // Handles are closed first: Windows cannot delete or replace an open file.
 func (w *writer) sweep() {
-	if w.l.retention <= 0 && w.l.contentRetention <= 0 {
+	if w.l.retentionPeriod() <= 0 && w.l.contentPeriod() <= 0 {
 		return
 	}
 	w.closeAll()
 	w.removeExpired()
-	if w.l.retention <= 0 {
+	if w.l.retentionPeriod() <= 0 {
 		return
 	}
 	if err := w.l.rewriteIndex(); err != nil {
@@ -550,11 +572,11 @@ func (w *writer) sweep() {
 // conversation stays as long as it keeps getting turns.
 func (w *writer) removeExpired() {
 	var cutoff, contentCutoff time.Time
-	if w.l.retention > 0 {
-		cutoff = w.l.now().Add(-w.l.retention)
+	if retention := w.l.retentionPeriod(); retention > 0 {
+		cutoff = w.l.now().Add(-retention)
 	}
-	if w.l.contentRetention > 0 {
-		contentCutoff = w.l.now().Add(-w.l.contentRetention)
+	if content := w.l.contentPeriod(); content > 0 {
+		contentCutoff = w.l.now().Add(-content)
 	}
 	if cutoff.IsZero() && contentCutoff.IsZero() {
 		return

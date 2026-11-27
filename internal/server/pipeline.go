@@ -67,7 +67,7 @@ func (s *Server) pumpTurn(
 	}
 	defer func() { directive.firstOut = firstOut }()
 
-	keepAlive := s.cfg.SSEKeepAliveInterval()
+	keepAlive := s.conf().SSEKeepAliveInterval()
 	var ticker *time.Ticker
 	var tick <-chan time.Time
 	if keepAlive > 0 {
@@ -116,7 +116,7 @@ func (s *Server) pumpTurn(
 					sink.Usage(event.Usage)
 				}
 			case "tool_start":
-				if s.cfg.Debug {
+				if s.conf().Debug {
 					log.Printf("[chat] upstream Quick invoked built-in tool=%s account=%s req=%s", event.ToolName, acct.ID, req)
 				}
 			case "guardrail_blocked":
@@ -273,9 +273,12 @@ type completionOptions struct {
 // serveCompletion runs the account-selection/retry loop shared by every
 // protocol and delegates rendering to the sink.
 func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts completionOptions) {
+	// A max_concurrent_turns change swaps the semaphore; release to the one
+	// acquired.
+	sem := *s.sem.Load()
 	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-r.Context().Done():
 		return
 	}
@@ -317,11 +320,11 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	lastRotateErr := ""
 	// A request finding every account's connections in use waits for one to
 	// free up instead of failing, until queueDeadline.
-	queueDeadline := started.Add(s.cfg.QueueWait())
+	queueDeadline := started.Add(s.conf().QueueWait())
 	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
-		turnCtx, cancel := context.WithTimeout(withRequestID(r.Context(), id), s.cfg.RequestTimeout())
+		turnCtx, cancel := context.WithTimeout(withRequestID(r.Context(), id), s.conf().RequestTimeout())
 		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, rl)
 		if err != nil {
 			cancel()
@@ -447,7 +450,7 @@ func (s *Server) waitForConnection(ctx context.Context, deadline time.Time, keep
 	recheck := time.NewTimer(5 * time.Second)
 	defer recheck.Stop()
 	var tick <-chan time.Time
-	if interval := s.cfg.SSEKeepAliveInterval(); interval > 0 {
+	if interval := s.conf().SSEKeepAliveInterval(); interval > 0 {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		tick = ticker.C

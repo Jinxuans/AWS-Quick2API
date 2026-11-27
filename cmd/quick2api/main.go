@@ -164,6 +164,7 @@ func main() {
 
 	handler := server.New(cfg, store, manager)
 	handler.SetLogBuffer(logBuf)
+	handler.SetConfigFile(path)
 	handler.StartCloudSkillsSweeper(bgCtx)
 	if cfg.RequestLogEnabled() {
 		// Content retention applies even with content logging off, so text
@@ -175,9 +176,8 @@ func main() {
 		defer requestLog.Close()
 		handler.SetConversationLog(requestLog)
 		log.Printf("[quick2api] request log: %s (retention %d days)", cfg.RequestLogDir, cfg.LogRetentionDays)
-		if mode := cfg.ContentLogMode(); mode != config.ContentOff {
-			log.Printf("[quick2api] WARNING: request_log_content=%s: conversation text (prompts, replies, tool arguments and results) of %s is written verbatim, without truncation or redaction, to %s/sessions/*.content.jsonl and kept %s. Only a signed-in admin can read it in the console.",
-				mode, contentScope(mode), cfg.RequestLogDir, contentRetentionText(cfg))
+		if warning := cfg.ContentWarning(); warning != "" {
+			log.Printf("[quick2api] WARNING: %s", warning)
 		}
 	}
 	httpServers := make([]*http.Server, 0, len(cfg.ListenAddrs))
@@ -222,24 +222,4 @@ func main() {
 	manager.Close()
 	wg.Wait()
 	log.Printf("[quick2api] shutdown complete")
-}
-
-func contentScope(mode string) string {
-	if mode == config.ContentErrors {
-		return "failed requests"
-	}
-	return "every request"
-}
-
-// contentRetentionText is how long content files actually live: their own
-// retention, never longer than the session files they sit next to.
-func contentRetentionText(cfg config.Config) string {
-	days := cfg.RequestLogContentDays
-	if days <= 0 || (cfg.LogRetentionDays > 0 && cfg.LogRetentionDays < days) {
-		days = cfg.LogRetentionDays
-	}
-	if days <= 0 {
-		return "forever"
-	}
-	return fmt.Sprintf("%d days after their last write", days)
 }

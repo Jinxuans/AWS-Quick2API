@@ -227,7 +227,7 @@ func (s *Server) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_proxy", "invalid_request_error", err.Error())
 		return
 	}
-	effProxy := netproxy.Resolve(acctProxy, s.cfg.ProxyURL)
+	effProxy := netproxy.Resolve(acctProxy, s.conf().ProxyURL)
 
 	tenantURL := strings.TrimRight(strings.TrimSpace(req.TenantURL), "/")
 	region := strings.TrimSpace(req.Region)
@@ -513,7 +513,7 @@ func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request
 		RefreshToken:          tok.RefreshToken,
 	}
 
-	added, updated, err := auth.UpsertAccountsFile(s.cfg.AccountsFile, []auth.Account{acct})
+	added, updated, err := auth.UpsertAccountsFile(s.conf().AccountsFile, []auth.Account{acct})
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "save_account_failed", "api_error", fmt.Sprintf("Failed to persist account: %v", err))
 		return
@@ -606,7 +606,7 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 		}
 		incoming = append(incoming, a)
 	}
-	added, updated, err := auth.UpsertAccountsFile(s.cfg.AccountsFile, incoming)
+	added, updated, err := auth.UpsertAccountsFile(s.conf().AccountsFile, incoming)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "import_failed", "invalid_request_error", err.Error())
 		return

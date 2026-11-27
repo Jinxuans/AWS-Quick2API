@@ -114,7 +114,7 @@ func TestToOpenAIUsageIncludesCacheDetails(t *testing.T) {
 
 func TestServeSSEFormatIncludeUsageAndMidStreamError(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.SSEKeepAliveSec = -1
+	srv.conf().SSEKeepAliveSec = -1
 
 	// 1. Normal SSE stream with include_usage=true
 	evCh := make(chan quick.StreamEvent, 8)
@@ -255,7 +255,7 @@ func TestServeNonStreamingEmptyAndToolOnlyFormat(t *testing.T) {
 
 func TestServeSSEKeepAliveAndPostHeaderEmptyStream(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.SSEKeepAliveSec = 1 // 1s keepalive
+	srv.conf().SSEKeepAliveSec = 1 // 1s keepalive
 	evCh := make(chan quick.StreamEvent, 2)
 	go func() {
 		time.Sleep(1150 * time.Millisecond)
@@ -317,7 +317,7 @@ func TestAdminReloadProxyProbeAndResetCooldown(t *testing.T) {
 	}
 
 	// 2. Hot reload: add t2 on disk, POST /admin/reload picks it up cleanly.
-	if err := os.WriteFile(srv.cfg.AccountsFile, []byte(`{"accounts":[
+	if err := os.WriteFile(srv.conf().AccountsFile, []byte(`{"accounts":[
 		{"id":"t1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000},
 		{"id":"t2","tenant_url":"https://cell2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at2","access_token_expiry":2000000000}
 	]}`), 0o600); err != nil {
@@ -329,7 +329,7 @@ func TestAdminReloadProxyProbeAndResetCooldown(t *testing.T) {
 	}
 
 	// Invalid accounts.json on disk -> 400 and live pool untouched.
-	_ = os.WriteFile(srv.cfg.AccountsFile, []byte(`{invalid`), 0o600)
+	_ = os.WriteFile(srv.conf().AccountsFile, []byte(`{invalid`), 0o600)
 	w = authReq(http.MethodPost, "/admin/reload", "")
 	if w.Code != http.StatusBadRequest || srv.store.AccountCount() != 2 {
 		t.Fatalf("expected 400 on malformed reload with live pool intact, got %d count=%d", w.Code, srv.store.AccountCount())
@@ -494,8 +494,8 @@ func TestWebUIRoutesAndTelemetryEndpoints(t *testing.T) {
 
 func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.AdminPassword = "TestStrongPass!99"
-	srv.adminAuth = newAdminAuthManager(config.AdminUsername, srv.cfg.AdminPassword)
+	srv.conf().AdminPassword = "TestStrongPass!99"
+	srv.adminAuth = newAdminAuthManager(config.AdminUsername, srv.conf().AdminPassword)
 
 	// 1. Unauthenticated /admin/auth/me -> 401.
 	wMe := httptest.NewRecorder()
@@ -586,7 +586,7 @@ func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 
 func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.AdminAPIKeys = []string{"admin-secret"}
+	srv.conf().AdminAPIKeys = []string{"admin-secret"}
 	// Login and import only accept official tenant hosts; a dead global proxy keeps the
 	// post-login usage/identity probes off the network.
 	deadProxyMgr, mgrErr := quick.NewManager(srv.store, "QUICK_WORK_DESKTOP_WINDOWS", true, "socks5h://127.0.0.1:1", false)
@@ -770,7 +770,7 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 
 func TestServeRetryableTransientAuthOverflowAndImageDedup(t *testing.T) {
 	srv := newTestServer(t)
-	srv.cfg.SSEKeepAliveSec = -1
+	srv.conf().SSEKeepAliveSec = -1
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

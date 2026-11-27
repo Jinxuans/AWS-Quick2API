@@ -370,6 +370,13 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
   - 支持在线 **OAuth 回调登录 / JSON 导入**、**拉取实时配额**、**修改单账号代理**、**一键探测出口 IP 与延迟**、**清除冷却**、**启用/禁用**、**删除账号** 以及 **热重载账号**。
 - **模型统计**：按模型汇总、按账号分摊及最新 50 条请求明细（支持按模型与状态筛选、支持重置内存统计）。
 - **运行日志**：内存环形缓冲（最近 1000 条），支持按级别（`INFO`/`WARN`/`ERROR`）、模块标签与关键字实时过滤、暂停跟踪与一键复制；所有日志在入缓冲前自动对 `Bearer`、`aoa_`/`aor_` Token 及代理账密进行脱敏。
+- **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
+  - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
+  - **新会话生效**：`user_locale`、`user_timezone`、`default_surface`，已在池中的云端会话不受影响。
+  - **重启后生效**：`listen_addrs`、`accounts_file`、`api_key_file`、`request_log`、`request_log_dir`、`session_state_file`；保存后标记「待重启」，进程继续用原值。
+  - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
+  - 推理 Key 与管理 Key 只显示打码形式，可「生成新 Key」（完整 Key 只显示一次）和「吊销」（立即失效，最后一个推理 Key 不能吊销）；修改管理员密码需输入当前密码，改后其他控制台会话退出。Key 与密码只能通过登录会话修改，管理 API Key 不行。
+  - 读取时带回文件哈希；期间文件被手工改过则拒绝保存（`409`），界面重新载入后再改。手工改过文件后可点「从文件重新加载」应用（Windows 没有 SIGHUP）。
 
 **安全机制**：
 - 登录成功后下发 `HttpOnly; SameSite=Strict; Path=/admin/` 会话 Cookie（HTTPS 下自动启用 `Secure`），支持默认 24 小时或勾选 14 天保持登录。
@@ -627,6 +634,11 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `GET /admin/metrics` / `POST /admin/metrics/reset` | 查询或重置内存中的 24h 趋势、模型与账号用量统计 |
 | `GET /admin/logs` / `POST /admin/logs/clear` | 查询（支持 `since`/`level`/`tag`/`q`/`limit`）或清空脱敏运行日志 |
 | `POST /admin/reload` | 零停机热重载 `accounts.json` |
+| `GET /admin/config` | 读取 `config.yaml` 各项的当前值、生效方式、环境变量锁定与文件哈希；API Key 只返回打码形式，不返回管理员密码 |
+| `PUT /admin/config` | 修改配置项（`{"hash","values":{"key":value}}`）：校验、只改写对应行、生效；返回 `applied`（已生效）与 `restart`（重启后生效）；文件在读取后被改过返回 `409` |
+| `POST /admin/config/reload` | 按磁盘上的 `config.yaml` 重新应用配置（手工编辑后使用），返回同上 |
+| `POST /admin/config/keys` | 生成或吊销推理 / 管理 Key（`{"hash","kind":"api_keys" \| "admin_api_keys","action":"create" \| "revoke","id"}`）；新 Key 只在本次响应中返回（**仅管理员会话**） |
+| `POST /admin/config/password` | 修改管理员密码（`{"hash","current","new"}`，新密码至少 12 个字符），其他控制台会话退出（**仅管理员会话**） |
 | `POST /admin/oauth/discover` | 生成官方 `quick.aws.com`（`qwSurface`）发现页链接，用于自动提取账号专属 `tenant_url` |
 | `POST /admin/oauth/start` | 发起远程 OAuth PKCE 登录（支持传入 `discovery_callback_url` 或 `tenant_url`，默认作用域 `quicksight:read_write`） |
 | `POST /admin/oauth/callback` | 提交浏览器跳转后的完整回调 URL（`{"state","redirect_url","tenant_url"}`）完成入库与热重载 |

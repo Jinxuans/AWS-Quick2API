@@ -181,9 +181,11 @@ type accountRuntime struct {
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
 type Store struct {
-	path        string
-	refreshLead time.Duration
-	globalProxy string
+	path string
+	// refreshLead (a time.Duration) and globalProxy (a string) change at
+	// runtime: SetRefreshLead, SetGlobalProxy.
+	refreshLead atomic.Int64
+	globalProxy atomic.Value
 	baseTr      *http.Transport
 	oidcBaseURL string // optional override for unit tests; empty -> https://oidc.<region>.amazonaws.com
 
@@ -222,14 +224,14 @@ func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Stor
 	}
 	s := &Store{
 		path:        path,
-		refreshLead: refreshLead,
-		globalProxy: strings.TrimSpace(globalProxy),
 		baseTr:      baseTr,
 		httpClients: make(map[string]*http.Client),
 		runtime:     make(map[string]*accountRuntime),
 		random:      rand.Float64,
 		deleted:     make(map[string]struct{}),
 	}
+	s.refreshLead.Store(int64(refreshLead))
+	s.globalProxy.Store(strings.TrimSpace(globalProxy))
 	if err := s.Load(); err != nil {
 		return nil, err
 	}
@@ -238,7 +240,7 @@ func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Stor
 
 // EffectiveProxyURL resolves an account's outbound proxy URL ("" means direct).
 func (s *Store) EffectiveProxyURL(acct Account) string {
-	return netproxy.Resolve(acct.ProxyURL, s.globalProxy)
+	return netproxy.Resolve(acct.ProxyURL, s.globalProxyURL())
 }
 
 func (s *Store) httpClientForProxy(effectiveProxy string) (*http.Client, error) {
@@ -403,8 +405,8 @@ func (s *Store) Reload() (ReloadResult, error) {
 					a.ExternalID = old.ExternalID
 				}
 			}
-			oldEffProxy := netproxy.Resolve(old.ProxyURL, s.globalProxy)
-			newEffProxy := netproxy.Resolve(a.ProxyURL, s.globalProxy)
+			oldEffProxy := netproxy.Resolve(old.ProxyURL, s.globalProxyURL())
+			newEffProxy := netproxy.Resolve(a.ProxyURL, s.globalProxyURL())
 			if oldEffProxy != newEffProxy {
 				res.ProxyChanged = append(res.ProxyChanged, a.ID)
 			}
@@ -452,8 +454,8 @@ func (s *Store) SetAccountProxy(id, proxyURL string) (changed bool, status Accou
 		return false, AccountStatus{}, fmt.Errorf("account %q not found", id)
 	}
 	oldRaw := target.ProxyURL
-	oldEff := netproxy.Resolve(oldRaw, s.globalProxy)
-	newEff := netproxy.Resolve(proxyURL, s.globalProxy)
+	oldEff := netproxy.Resolve(oldRaw, s.globalProxyURL())
+	newEff := netproxy.Resolve(proxyURL, s.globalProxyURL())
 	target.ProxyURL = proxyURL
 	if saveErr := s.saveLocked(); saveErr != nil {
 		target.ProxyURL = oldRaw
@@ -614,8 +616,8 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		refreshIn = int64(a.RefreshTokenExpiry) - now.Unix()
 	}
 	proxyDisplay := netproxy.Redact(a.ProxyURL)
-	if proxyDisplay == "" && s.globalProxy != "" {
-		proxyDisplay = netproxy.Redact(s.globalProxy) + " (global)"
+	if global := s.globalProxyURL(); proxyDisplay == "" && global != "" {
+		proxyDisplay = netproxy.Redact(global) + " (global)"
 	}
 	st := AccountStatus{
 		ID:                   a.ID,
@@ -889,7 +891,7 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	snap := *acct
 	s.mu.RUnlock()
 
-	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(s.refreshLead)) {
+	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(time.Duration(s.refreshLead.Load()))) {
 		return snap, nil
 	}
 
@@ -912,7 +914,7 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	}
 	snap = *acct
 	s.mu.RUnlock()
-	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(s.refreshLead)) {
+	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(time.Duration(s.refreshLead.Load()))) {
 		return snap, nil
 	}
 
@@ -1151,6 +1153,26 @@ func (s *Store) findLocked(id string) *Account {
 // account down as if its session or monthly quota were exhausted; 0 disables it.
 func (s *Store) SetQuotaStopPercent(percent int) {
 	s.quotaStopPercent.Store(int32(percent))
+}
+
+// SetRefreshLead sets how long before expiry a token is refreshed.
+func (s *Store) SetRefreshLead(lead time.Duration) {
+	s.refreshLead.Store(int64(lead))
+}
+
+// SetGlobalProxy sets the egress proxy of accounts without their own.
+func (s *Store) SetGlobalProxy(proxyURL string) error {
+	proxyURL = strings.TrimSpace(proxyURL)
+	if err := netproxy.Validate(proxyURL); err != nil {
+		return err
+	}
+	s.globalProxy.Store(proxyURL)
+	return nil
+}
+
+func (s *Store) globalProxyURL() string {
+	proxyURL, _ := s.globalProxy.Load().(string)
+	return proxyURL
 }
 
 // UpdateQuota records the latest Quick profile/usage snapshot and proactively applies

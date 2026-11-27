@@ -24,11 +24,10 @@ const (
 // StartQuotaRefresher keeps every enabled account's quota snapshot current,
 // so account selection and quota_stop_percent work from live numbers. An
 // account is measured when its snapshot is missing, older than interval, or
-// quotaTurns turns behind. interval <= 0 disables it.
+// quotaTurns turns behind. interval <= 0 pauses it until
+// SetQuotaRefreshInterval sets one.
 func (m *Manager) StartQuotaRefresher(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
+	m.SetQuotaRefreshInterval(interval)
 	go func() {
 		failed := map[string]time.Time{}
 		timer := time.NewTimer(3 * time.Second)
@@ -39,7 +38,9 @@ func (m *Manager) StartQuotaRefresher(ctx context.Context, interval time.Duratio
 				return
 			case <-timer.C:
 			}
-			m.refreshDueQuotas(ctx, interval, failed, time.Now())
+			if interval := time.Duration(m.quotaEvery.Load()); interval > 0 {
+				m.refreshDueQuotas(ctx, interval, failed, time.Now())
+			}
 			timer.Reset(quotaTick)
 		}
 	}()

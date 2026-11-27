@@ -62,8 +62,25 @@ func newAdminAuthManager(username, password string) *adminAuthManager {
 func (a *adminAuthManager) verifyCredentials(username, password string) bool {
 	uOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(username)), []byte(a.username)) == 1
 	gotHash := sha256.Sum256([]byte(password))
-	pOK := subtle.ConstantTimeCompare(gotHash[:], a.passHash[:]) == 1
+	a.mu.Lock()
+	want := a.passHash
+	a.mu.Unlock()
+	pOK := subtle.ConstantTimeCompare(gotHash[:], want[:]) == 1
 	return uOK && pOK
+}
+
+// setPassword replaces the admin password and signs out every console
+// session except the one holding keepToken.
+func (a *adminAuthManager) setPassword(password, keepToken string) {
+	keep := hashSessionToken(keepToken)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.passHash = sha256.Sum256([]byte(password))
+	for key := range a.sessions {
+		if key != keep {
+			delete(a.sessions, key)
+		}
+	}
 }
 
 func (a *adminAuthManager) checkRateLimit(ip string, now time.Time) (blocked bool, retryAfterSec int) {
@@ -244,7 +261,7 @@ func keyListed(got string, keys []string) bool {
 // inference keys are handed to every API client and must not manage the
 // gateway.
 func (s *Server) hasAdminAPIKey(r *http.Request) bool {
-	return keyListed(requestAPIKey(r), s.cfg.AdminAPIKeys)
+	return keyListed(requestAPIKey(r), s.conf().AdminAPIKeys)
 }
 
 func (s *Server) sessionFromRequest(r *http.Request) (username string, rawToken string, ok bool) {
@@ -280,13 +297,14 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 
 // withAdminSession admits only a signed-in administrator (the console's
 // session cookie). API keys are refused: they are handed to API clients, and
-// what this guards — conversation text — belongs to every client.
+// what this guards (conversation text, keys, the admin password) must not be
+// reachable with one.
 func (s *Server) withAdminSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if _, _, ok := s.sessionFromRequest(r); !ok {
 			writeOpenAIError(w, http.StatusForbidden, "admin_session_required", "authentication_error",
-				"Conversation content is only shown to a signed-in administrator; API keys cannot read it.")
+				"Only a signed-in administrator can do this; API keys are refused.")
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(adminCSRFHeader) != adminCSRFValue {

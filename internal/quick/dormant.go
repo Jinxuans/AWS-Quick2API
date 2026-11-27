@@ -129,7 +129,7 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 	for _, d := range dropped {
 		m.queueDelete(d.accountID, d.thread)
 	}
-	if m.debug {
+	if m.debug.Load() {
 		log.Printf("[quick-ws] dormant conversation %s reason=%s", c.logTag(), reason)
 	}
 }
@@ -209,7 +209,7 @@ func (m *Manager) queueDelete(accountID, thread string) {
 // queueDeleteSince queues a delete that has waited since since; it reports
 // whether the delete was queued.
 func (m *Manager) queueDeleteSince(accountID, thread string, since time.Time) bool {
-	if !m.deleteSession || thread == "" || accountID == "" {
+	if !m.deleteSession.Load() || thread == "" || accountID == "" {
 		return false
 	}
 	m.dormantMu.Lock()
@@ -291,7 +291,7 @@ func (m *Manager) deleteOverFreshSocket(ctx context.Context, accountID string) {
 	defer cancel()
 	conv, err := m.dialConversation(ctx, acct, TurnRequest{RequestID: "cleanup"}, dialOptions{noEvict: true})
 	if err != nil {
-		if m.debug {
+		if m.debug.Load() {
 			log.Printf("[quick-ws] could not open a socket to delete sessions account=%s: %v", accountID, err)
 		}
 		return
