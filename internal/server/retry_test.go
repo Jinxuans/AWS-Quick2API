@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -344,5 +346,23 @@ func TestAnthropicStreamFailsAsEventAfterKeepAlive(t *testing.T) {
 	}
 	if !strings.HasPrefix(body, ": keep-alive") || !strings.Contains(body, "event: error\n") || !strings.Contains(body, `"type":"api_error"`) {
 		t.Fatalf("expected keep-alive then an error event:\n%s", body)
+	}
+}
+
+// A setup that outlived the request reports the request's timeout; only a
+// stream that went quiet is stream_idle_timeout.
+func TestStartErrorTimeoutCodes(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("qbs-event putOutpost response cut off: %w", context.DeadlineExceeded), "request_timeout"},
+		{&quick.UpstreamError{Kind: "error", Code: "stream_idle_timeout", Msg: "stalled"}, "stream_idle_timeout"},
+		{&quick.UpstreamError{Kind: "error", Code: "connect_failed", Msg: "cut off", Retryable: true}, "upstream_error"},
+	}
+	for _, c := range cases {
+		if _, code := classifyStartError(c.err); code != c.want {
+			t.Errorf("classifyStartError(%v) = %q, want %q", c.err, code, c.want)
+		}
 	}
 }

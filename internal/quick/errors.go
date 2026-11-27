@@ -106,7 +106,8 @@ func errorEvent(err error) StreamEvent {
 		// The API client went away; Quick did nothing wrong.
 		return StreamEvent{Kind: "error", ErrorCode: "client_gone", ErrorMsg: err.Error()}
 	case errors.Is(err, context.DeadlineExceeded):
-		return StreamEvent{Kind: "error", ErrorCode: "stream_idle_timeout", ErrorMsg: err.Error()}
+		// Only the request's own deadline ends a turn this way.
+		return StreamEvent{Kind: "error", ErrorCode: "request_timeout", ErrorMsg: err.Error()}
 	}
 	return StreamEvent{Kind: "error", ErrorCode: "upstream_error", ErrorMsg: err.Error()}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -408,8 +409,8 @@ func (m *Manager) fetchActor(ctx context.Context, acct auth.Account) (string, er
 	var identity struct {
 		UserARN string `json:"userArn"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&identity); err != nil {
-		return "", fmt.Errorf("user-info returned invalid JSON: %w", err)
+	if err := decodeResponse(ctx, response.Body, m.effectiveProxy(acct), "user-info", &identity); err != nil {
+		return "", err
 	}
 	if strings.TrimSpace(identity.UserARN) == "" {
 		return "", errors.New("Quick cloud sign-in has no actor")
@@ -845,8 +846,8 @@ func (c *conversation) postEvent(ctx context.Context, envelope map[string]any, k
 		return nil, httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
 	}
 	var outer map[string]any
-	if err := json.NewDecoder(response.Body).Decode(&outer); err != nil {
-		return nil, fmt.Errorf("qbs-event %s returned invalid JSON: %w", kind, err)
+	if err := decodeResponse(ctx, response.Body, c.mgr.effectiveProxy(c.acct), "qbs-event "+kind, &outer); err != nil {
+		return nil, err
 	}
 	if message, _ := outer["errorMessage"].(string); message != "" {
 		return nil, errors.New(message)
@@ -866,6 +867,25 @@ func (c *conversation) postEvent(ctx context.Context, envelope map[string]any, k
 		encoded, err := json.Marshal(value)
 		return json.RawMessage(encoded), err
 	}
+}
+
+// decodeResponse reads a Quick HTTP response body into v. A body that stops
+// arriving (a timeout, a dropped connection) is a network failure like a
+// request that never got through, unless the request's own context ended,
+// which keeps its cause for the caller to classify. Only a body that arrived
+// whole but is not JSON is reported as invalid.
+func decodeResponse(ctx context.Context, body io.Reader, proxyURL, what string, v any) error {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("%s response cut off: %w", what, ctxErr)
+		}
+		return networkFailure(netproxy.SanitizeError(fmt.Errorf("%s response cut off: %w", what, err), proxyURL))
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("%s returned invalid JSON: %w", what, err)
+	}
+	return nil
 }
 
 // register publishes this conversation's tools as a virtual device so Quick

@@ -54,6 +54,8 @@ type mockGateway struct {
 	// response fails with HTTP 500, as when the response is lost.
 	failPuts        int
 	failUnregisters int
+	// cutPuts: next putOutpost responses whose body stops partway.
+	cutPuts int
 
 	// usage answers profile/usage; usageFetches counts the requests.
 	usage        map[string]any
@@ -235,6 +237,13 @@ func newMockGateway(t *testing.T) *mockGateway {
 			if g.failPuts > 0 {
 				g.failPuts--
 				lost = true
+			} else if g.cutPuts > 0 {
+				g.cutPuts--
+				g.mu.Unlock()
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"eventResponse":`))
+				return
 			}
 		case "unregisterOutpost":
 			g.unregisters++
@@ -1373,6 +1382,23 @@ func TestConversationRemovesDeviceAfterLostRegistration(t *testing.T) {
 		defer gateway.mu.Unlock()
 		return len(gateway.puts) == 1 && gateway.unregisters == 2
 	})
+}
+
+// A response whose body stops arriving is the network's failure, retryable
+// on another attempt, not invalid JSON and not a stalled stream.
+func TestConversationCutOffResponseIsNetworkFailure(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.mu.Lock()
+	gateway.cutPuts = 1
+	gateway.mu.Unlock()
+
+	_, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL),
+		toolTurn([]chat.Message{userText("hi")}, []chat.Tool{{Name: "read_file"}}))
+	var upstream *UpstreamError
+	if !errors.As(err, &upstream) || upstream.Code != "connect_failed" || !upstream.Retryable {
+		t.Fatalf("error = %#v, want a retryable connect_failed", err)
+	}
 }
 
 // An unimportable history is the caller's error on every account: it is

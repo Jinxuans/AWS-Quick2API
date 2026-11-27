@@ -249,9 +249,12 @@ func classifyStartError(err error) (int, string) {
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	case errors.As(err, &upstream) && (upstream.Kind == "rate_limited" || upstream.Kind == "usage_blocked"):
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
-	case errors.As(err, &upstream) && upstream.Code == "stream_idle_timeout",
-		errors.Is(err, context.DeadlineExceeded):
+	case errors.As(err, &upstream) && upstream.Code == "stream_idle_timeout":
 		return http.StatusGatewayTimeout, "stream_idle_timeout"
+	case errors.As(err, &upstream) && upstream.Code == "request_timeout",
+		errors.Is(err, context.DeadlineExceeded):
+		// Setup outlived the request: its own deadline, not a stalled stream.
+		return http.StatusGatewayTimeout, "request_timeout"
 	case errors.Is(err, auth.ErrAllCoolingDown):
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	}
