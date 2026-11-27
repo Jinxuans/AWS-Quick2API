@@ -468,115 +468,59 @@
         <div class="modal-head-group">
           <h3 id="oauth-modal-title" class="panel-title">添加 Amazon Quick 账号</h3>
           <div class="seg-group" id="add-acct-tabs" role="tablist">
-            <button type="button" class="seg-btn active" data-add-mode="oauth">OAuth 回调登录</button>
+            <button type="button" class="seg-btn active" data-add-mode="oauth">登录账号</button>
             <button type="button" class="seg-btn" data-add-mode="import">导入 JSON</button>
           </div>
         </div>
         <button type="button" id="oauth-modal-close" class="btn btn-ghost btn-icon" aria-label="关闭">✕</button>
       </div>
 
-      <!-- Mode A: Remote OAuth Callback Login (2-stage Discovery + PKCE OIDC) -->
+      <!-- Mode A: Sign in through quick.aws.com, the way Amazon Quick Desktop does -->
       <div id="add-pane-oauth" class="modal-body">
-        <div class="oauth-note">
-          <strong>什么是租户地址（tenant_url）？</strong> 每个 Amazon Quick 账号都归属各自的后端单元域名（<code class="mono">https://qbs-cell...plato.ai.aws.dev</code>），<strong>没有通用地址</strong>。添加新账号请先用下方「步骤 1」登录官方页面自动获取；若已知该账号的专属地址也可直接填写。
-        </div>
-
-        <!-- Stage 1: Official quick.aws.com qwSurface Discovery -->
-        <div class="oauth-step-box">
-          <div class="oauth-step-head">
-            <span class="step-badge">步骤 1</span>
-            <span class="strong-text">自动获取该账号的租户地址（tenant_url）</span>
-            <span id="oauth-disc-badge" class="status-pill pill-ok hidden" style="margin-left:auto">已提取</span>
-          </div>
-          <p class="field-hint">点击下方按钮打开官方发现页（<code class="mono">quick.aws.com</code>）并登录要添加的账号。登录完成后浏览器会跳到无法打开的 <code class="mono">http://127.0.0.1:18080/...</code>，复制地址栏<strong>完整 URL</strong> 粘贴到下方即可自动提取 <code class="mono">tenant_url</code>。</p>
-          <div class="oauth-url-row">
-            <button type="button" id="btn-oauth-discover" class="btn btn-secondary btn-sm">获取官方发现链接</button>
-            <a id="oauth-disc-open" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm hidden">打开发现页</a>
-            <button type="button" id="oauth-disc-copy" class="btn btn-ghost btn-sm hidden">复制发现链接</button>
-          </div>
-          <input id="oauth-disc-url" type="text" class="input mono hidden" readonly />
-          <div class="input-row">
-            <input id="oauth-disc-callback" type="text" class="input mono" placeholder="粘贴 quick.aws.com 跳转后的 http://127.0.0.1:18080/... 回调 URL" />
-            <button type="button" id="btn-parse-disc" class="btn btn-secondary btn-sm">解析</button>
-          </div>
-        </div>
-
-        <form id="oauth-start-form" class="auth-form" autocomplete="off">
+        <p class="field-hint">点击「登录新账号」，在打开的 quick.aws.com 页面登录要添加的账号，再在 AWS 授权页点「允许」即可。租户地址、Identity Center 与区域都从登录回调中自动读取，不需要填写。已在池中的账号（同一租户、同一邮箱）再次登录会更新原账号。</p>
+        <div class="form-grid-2">
           <div>
-            <div class="label-row">
-              <label class="field-label" for="oauth-tenant-input">租户地址（tenant_url）</label>
-              <button type="button" id="btn-reuse-tenant" class="link-btn hidden" title="仅重登原账号或同租户账号时复用；全新账号请使用步骤 1 获取">复用池内首个地址</button>
-            </div>
-            <input id="oauth-tenant-input" type="url" class="input mono" placeholder="通过步骤 1 自动提取，或手动填入 https://<cell>.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev" required />
+            <label class="field-label" for="oauth-id-input">账号 ID（可选）</label>
+            <input id="oauth-id-input" type="text" class="input mono" placeholder="留空自动生成 social-..." />
           </div>
-          <div class="form-grid-2">
-            <div>
-              <label class="field-label" for="oauth-id-input">账号 ID（可选）</label>
-              <input id="oauth-id-input" type="text" class="input mono" placeholder="留空自动生成 social-..." />
-            </div>
-            <div>
-              <label class="field-label" for="oauth-proxy-input">出口代理（可选）</label>
-              <input id="oauth-proxy-input" type="text" class="input mono" placeholder="socks5://host:port 或 direct" />
-            </div>
+          <div>
+            <label class="field-label" for="oauth-proxy-input">出口代理（可选）</label>
+            <input id="oauth-proxy-input" type="text" class="input mono" placeholder="socks5://host:port 或 direct" />
           </div>
-          <div class="preset-row">
-            <button type="button" class="chip-btn" data-oauth-proxy="">代理：继承全局</button>
-            <button type="button" class="chip-btn" data-oauth-proxy="direct">代理：强制直连</button>
-          </div>
-          <details class="adv-details">
-            <summary>高级 OIDC 参数（区域 / 回调端口 / Scopes / Issuer）</summary>
-            <div class="adv-body">
-              <div class="form-grid-2">
-                <div>
-                  <label class="field-label" for="oauth-region-input">区域（region，留空自动推断）</label>
-                  <input id="oauth-region-input" type="text" class="input mono" placeholder="自动推断（默认 us-east-1）" />
-                </div>
-                <div>
-                  <label class="field-label" for="oauth-port-input">回调端口（127.0.0.1）</label>
-                  <input id="oauth-port-input" type="number" class="input mono" value="18080" min="1024" max="65535" />
-                </div>
-              </div>
-              <div>
-                <label class="field-label" for="oauth-scopes-input">Scopes（逗号分隔，官方默认为 quicksight:read_write）</label>
-                <input id="oauth-scopes-input" type="text" class="input mono" value="quicksight:read_write" />
-              </div>
-              <div>
-                <label class="field-label" for="oauth-issuer-input">Issuer URL（留空自动发现）</label>
-                <input id="oauth-issuer-input" type="url" class="input mono" placeholder="自动从发现回调 / 账号池 / 桌面端识别" />
-              </div>
-            </div>
-          </details>
-          <div class="modal-foot" style="justify-content:space-between;align-items:center">
-            <span class="field-hint">注册与换取 Token 均经上述代理出站</span>
-            <button type="submit" id="oauth-start-btn" class="btn btn-primary">步骤 2：生成 OIDC 授权链接</button>
-          </div>
-        </form>
+        </div>
+        <div class="preset-row">
+          <button type="button" class="chip-btn" data-oauth-proxy="">代理：继承全局</button>
+          <button type="button" class="chip-btn" data-oauth-proxy="direct">代理：强制直连</button>
+        </div>
+        <div class="modal-foot" style="justify-content:space-between;align-items:center">
+          <span class="field-hint">注册客户端、换取 Token 与读取账号信息均经上述代理出站</span>
+          <button type="button" id="oauth-login-btn" class="btn btn-primary">登录新账号</button>
+        </div>
 
-        <div id="oauth-step2" class="oauth-step-box hidden">
+        <div id="oauth-progress" class="oauth-step-box hidden">
           <div class="oauth-step-head">
-            <span class="step-badge">步骤 2</span>
-            <span class="strong-text">打开 OIDC 授权链接并允许访问</span>
-            <span id="oauth-ttl-hint" class="meta-text mono" style="margin-left:auto">有效期 10 分钟</span>
+            <span id="oauth-phase" class="status-pill pill-muted"></span>
+            <span id="oauth-ttl-hint" class="meta-text mono" style="margin-left:auto"></span>
           </div>
           <div class="oauth-url-row">
-            <input id="oauth-auth-url" type="text" class="input mono" readonly />
-            <a id="oauth-open-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">打开授权页</a>
-            <button type="button" id="oauth-copy-url" class="btn btn-secondary btn-sm">复制</button>
+            <input id="oauth-link" type="text" class="input mono" readonly />
+            <a id="oauth-link-open" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">打开</a>
+            <button type="button" id="oauth-link-copy" class="btn btn-secondary btn-sm">复制</button>
           </div>
-          <p class="field-hint">若 AWS 页面提示 <code class="mono">Your session has expired</code>：请勿点浏览器后退或复用超时链接，直接点下方「重新生成」并在新标签页（或无痕窗口）一次性完成登录。</p>
-
-          <div class="oauth-step-head" style="margin-top:6px">
-            <span class="step-badge">步骤 3</span>
-            <span class="strong-text">粘贴跳转后的回调 URL 完成入库</span>
+          <p id="oauth-link-hint" class="field-hint"></p>
+          <details id="oauth-paste-box" class="adv-details">
+            <summary>浏览器不在网关这台机器上？</summary>
+            <form id="oauth-paste-form" class="adv-body" autocomplete="off">
+              <p class="field-hint">登录后和点「允许」后，浏览器各会跳到一个打不开的本机地址（<code class="mono">localhost</code> 或 <code class="mono">127.0.0.1</code>）。依次把地址栏里的完整链接粘贴到这里提交。</p>
+              <div class="input-row">
+                <input id="oauth-paste-input" type="text" class="input mono" placeholder="http://localhost:…/callback?nonce=… 或 http://127.0.0.1:…/?code=…" />
+                <button type="submit" id="oauth-paste-btn" class="btn btn-secondary btn-sm">提交</button>
+              </div>
+            </form>
+          </details>
+          <div class="modal-foot">
+            <button type="button" id="oauth-cancel-btn" class="btn btn-ghost">取消这次登录</button>
           </div>
-          <p class="field-hint">授权后浏览器会跳转到无法访问的 <code class="mono" id="oauth-redir-preview">http://127.0.0.1:18080/oauth/callback</code>，复制地址栏完整 URL（含 <code class="mono">code=</code> 与 <code class="mono">state=</code>）粘贴到下方提交。</p>
-          <form id="oauth-callback-form" class="auth-form" autocomplete="off">
-            <textarea id="oauth-callback-input" class="input textarea mono" rows="3" placeholder="http://127.0.0.1:18080/oauth/callback?code=...&state=..." required></textarea>
-            <div class="modal-foot">
-              <button type="button" id="oauth-reset-flow" class="btn btn-ghost">重新生成</button>
-              <button type="submit" id="oauth-callback-submit" class="btn btn-primary">提交回调并完成登录</button>
-            </div>
-          </form>
         </div>
 
         <div id="oauth-error" class="form-error hidden" role="alert"></div>

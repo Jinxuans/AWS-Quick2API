@@ -3,11 +3,32 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// writeAccountFiles stores each account of an {"accounts":[...]} literal as
+// its own file (01.json, 02.json, ...) in dir, created if missing.
+func writeAccountFiles(t *testing.T, dir, envelope string) {
+	t.Helper()
+	var doc struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal([]byte(envelope), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range doc.Accounts {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%02d.json", i+1)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestDoctorReportOmitsSecretsAndIdentity(t *testing.T) {
 	dir := t.TempDir()

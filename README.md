@@ -52,9 +52,9 @@
   - **一键关闭内置技能**：账号卡片的「内置技能」一栏可检查该账号在 Quick 中开启了几个内置技能，并「全部关闭」或「还原」。网关的会话用不到这些技能，而每个开启的技能都会把目录条目加进每一轮的提示词：实测全部关闭后每轮输入少约 1.26 万 token（约 7 万 → 5.7 万），新会话需要写入的缓存少约 35%，客户端工具、图片、历史导入均不受影响。Quick 对每个技能有两处开关（技能本身与 `skill:<id>` 集成项，两者偶尔不同步），网关两处都关，并跳过网关自身注册的 `quick2api` 技能。关掉的项记录在账号文件的 `cloud_skills_restore`，「还原」只重新打开这些项，原本就关着的不动。开关保存在 Quick 账号里，同一账号在 Quick 网页 / 桌面端也会看到技能被关闭，只建议用于网关专用账号；网页「连接器」页的开关是另一套权限策略，网关不改动。
     默认开启 `cloud_skills_auto_disable`，不用逐个点击：网关在后台依次处理每个账号，启动时、新增账号（Web OAuth 登录、JSON 导入、热重载或 SIGHUP 带来的账号，以及重新启用的账号）时各一次，之后每天复查一次，Quick 新增的默认开启技能也会被关掉；已经全关的账号只读取状态、不做任何切换。在控制台点过「还原」的账号记为手动（账号文件的 `cloud_skills_manual`，卡片上显示「手动」），自动关闭不再处理它，再点一次「全部关闭」即恢复自动处理。失败只记日志，等下次复查重试。池里有自己日常在 Quick 网页 / 桌面端使用的账号时，设为 `false` 关闭，改为在卡片上逐个操作。
 - **多种账号接入方式**
-  - **Web 控制台远程 OAuth 回调登录**：适配无浏览器 VPS 场景，生成 AWS `sso-oidc` PKCE 授权链接并在本地浏览器登录后，复制跳转的 `127.0.0.1` 回调 URL 粘贴提交即可完成入库与热重载。
+  - **Web 控制台一键登录**：与官方桌面端相同的流程，点「登录新账号」后在打开的 `quick.aws.com` 页面登录、在 AWS 授权页点「允许」即可入库，`tenant_url`、Identity Center 与区域从登录回调中自动读取；浏览器不在网关机器上（如无浏览器 VPS）时，把浏览器停住的本机地址粘贴回控制台即可。
   - **Web 控制台 JSON 导入**：可多选文件（如其他工具导出的单账号文件，或旧版 `accounts.json`），也可粘贴单账号对象或账号数组，一次导入。
-  - **命令行工具**：内置 `quick2api login`（支持本地自动回调与 `-headless` 终端粘贴模式）与 Windows 专用的 `quick2api import-desktop`（直接读取已登录的 Amazon Quick 桌面端 Windows 凭据管理器并自动重组分片凭证）。
+  - **命令行工具**：内置 `quick2api login`（同一流程，本机浏览器自动完成，远程时在终端粘贴地址）与 Windows 专用的 `quick2api import-desktop`（直接读取已登录的 Amazon Quick 桌面端 Windows 凭据管理器并自动重组分片凭证）。
 - **内置极简 Web 管理控制台（`/admin/`）**
   - 单文件静态内嵌，零外部 CDN 资源，支持浅色/深色主题切换。
   - 提供 **概览（24 小时流量/Token 趋势图 + KPI + 最近请求）**、**账号池（月度/会话配额进度条、实时冷却倒计时、出口代理修改与 IP 探测、OAuth 登录、启停与删除）**、**模型与账号用量统计**、**实时运行日志（自动脱敏 Token 与代理密码）**。
@@ -282,47 +282,36 @@ logs/sessions/2026/11/23/
 
 提供三种方式添加账号，可按部署环境自由组合：
 
-### 方式一：Web 控制台远程 OAuth 回调登录（推荐，适配远程服务器）
+### 方式一：Web 控制台登录（推荐）
 
-每个 Amazon Quick 账号都绑定了专属的后端单元域名（`tenant_url`，**没有通用地址**），且 AWS `sso-oidc` 仅接受本机回环回调（`http://127.0.0.1:<port>/oauth/callback`）。Web 控制台已内置与官方桌面端一致的两阶段流程，远程部署无需开放额外端口，也无需手动查找 `tenant_url`：
+每个 Amazon Quick 账号绑定专属的后端单元域名（`tenant_url`，**没有通用地址**）和 Identity Center 实例。控制台使用与官方桌面端相同的流程，这些信息都从登录回调中读取，不需要手动填写：
 
 1. 登录 Web 控制台（`/admin/`），进入 **账号池** 页面，点击右上角 **`+ OAuth 登录`**。
-2. **步骤 1（自动获取 `tenant_url`）**：点击 **`获取官方发现链接`** 并打开 `quick.aws.com` 登录页完成账号登录；登录后浏览器会跳到无法访问的 `http://127.0.0.1:18080/...?...`，复制地址栏**完整 URL** 粘贴回「步骤 1」输入框，控制台会自动提取该账号专属的 `tenant_url`、`issuer_url` 与区域（若已知原账号地址也可直接填写）。
-3. **步骤 2（生成 OIDC 授权链接）**：可选填写自定义账号 ID 和单账号出口代理（OIDC 注册与换取 Token 均经该代理出站，默认作用域为官方 `quicksight:read_write`），点击 **`步骤 2：生成 OIDC 授权链接`** 并在浏览器打开完成授权。
-4. **步骤 3（粘贴回调 URL 完成入库）**：复制浏览器跳转后的完整 `http://127.0.0.1:18080/oauth/callback?code=...&state=...` 地址粘贴提交，后端换取 Token 后自动原子写入该账号的文件、触发热重载，并立即拉取初始配额。
+2. 可选填写账号 ID 和单账号出口代理（OIDC 注册与换取 Token 均经该代理出站，默认作用域为官方 `quicksight:read_write`），点击 **`登录新账号`**，浏览器打开 `quick.aws.com` 登录页。
+3. 登录要添加的账号，再在 AWS 授权页点 **「允许」**。后端换取 Token 后原子写入该账号的文件、触发热重载并立即拉取初始配额，控制台自动显示结果。
 
-> **排查提示**：若打开 AWS 授权页提示 `Your session has expired`，请勿点浏览器后退或复用超时链接，直接点「重新生成」并在新标签页（或无痕窗口）一次性完成登录。
+浏览器与网关在同一台机器上时全程自动完成。浏览器在另一台机器上（远程 VPS）时，它会两次停在打不开的本机地址：登录后的 `http://localhost:<port>/callback?...`，以及点「允许」后的 `http://127.0.0.1:<port>/?code=...`。展开弹窗中的「浏览器不在网关这台机器上？」，依次把地址栏里的完整链接粘贴提交即可；第一次提交后控制台会给出授权链接。一次登录 10 分钟内有效，网关无需开放额外端口。
+
+已在池中的账号（同一 `tenant_url`、同一邮箱）再次登录会更新原账号并保留原 ID。
+
+> **排查提示**：若 AWS 授权页提示 `Your session has expired`，不要点浏览器后退或复用旧链接，点「重新登录」并在新标签页（或无痕窗口）一次完成。
 > 在同一弹窗内也可切换到 **「导入 JSON」** 标签页，选择一个或多个账号文件，或粘贴单账号对象 / 数组导入，并支持导入时统一覆盖出口代理。导入的账号与已有账号 ID 相同、或在同一 `tenant_url` 下邮箱 / `external_id` 相同时更新原账号（保留原 ID），否则新增；没有 `id` 的账号自动分配 `account-xxxxxxxx`。
 
-### 方式二：命令行 OAuth PKCE 登录（`quick2api login`）
+### 方式二：命令行登录（`quick2api login`）
 
-适用于本机直接弹窗登录，或通过 SSH 在终端使用 `-headless` 模式粘贴回调 URL：
+与 Web 控制台相同的流程：打印并在浏览器打开登录链接，浏览器在本机时自动完成；在 SSH 等远程终端中，把浏览器停住的两个本机地址依次粘贴到终端回车即可。
 
 ```bash
-# 本机有浏览器：自动启动 127.0.0.1:18080 回调监听并打开浏览器
-./quick2api login \
-  -accounts-dir accounts \
-  -tenant-url https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev \
-  -id my-account-1 \
-  -proxy socks5h://127.0.0.1:1080
+# 本机有浏览器：自动打开登录页
+./quick2api login -accounts-dir accounts -id my-account-1 -proxy socks5h://127.0.0.1:1080
 
-# 远程 SSH / 无图形界面服务器：打印授权链接并在终端粘贴回调 URL
-./quick2api login \
-  -headless \
-  -accounts-dir accounts \
-  -tenant-url https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev
+# 远程 SSH / 无图形界面服务器：只打印链接，在终端粘贴地址
+./quick2api login -no-browser -accounts-dir accounts
 ```
 
-常用参数：`-config`、`-accounts-dir`、`-id`、`-tenant-url`、`-proxy`、`-region`（默认按 `tenant_url` 自动推断，缺省 `us-east-1`）、`-port`（默认 `18080`）、`-headless`、`-issuer-url`、`-scopes`。
+参数：`-config`（从中读取账号目录与全局代理）、`-accounts-dir`、`-id`（新账号 ID，默认 `social-<随机>`；已有账号再次登录保留原 ID）、`-proxy`、`-no-browser`。
 
-每个 Amazon Quick 账号绑定独立的 AWS Identity Center `issuer_url`（`ssoins-...`）。无论是 `quick2api login` 还是 Web 控制台的 `/admin/oauth/start`，都会按以下优先级自动解析 `issuer_url`（避免落回其他实例导致跳转到 AWS Builder ID 或提示会话过期）：
-1. 显式传入的 `-issuer-url` / `issuer_url`；
-2. 官方 `quick.aws.com` 发现回调链接中携带的 `issuer_url` / `idc_instance_id`；
-3. 现有账号目录中与同一 `tenant_url` 匹配的唯一记录（无桌面端环境的远程 VPS 也可复用）；
-4. 本机 Amazon Quick 桌面端配置（`~/.quickwork/profiles.json`）中为同一 `tenant_url` 记录的 `social` 账号；
-5. 以上均未命中时回退默认值并输出警告提示。若命令行未传 `-tenant-url` 且本机桌面端仅存在唯一 `social` 账号，可直接按回车复用该桌面配置，或粘贴新的 `quick.aws.com` 发现回调添加其他账号。
-
-> **官方端点校验**：命令行与 Web 控制台的 OAuth 登录（含发现回调解析、桌面端配置复用）以及「导入 JSON」只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的账号文件不做此校验。
+> **官方端点校验**：Web 控制台与命令行登录读到的端点，以及「导入 JSON」的账号，只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的账号文件不做此校验。
 
 ### 方式三：Windows 桌面端一键导入（`quick2api import-desktop`）
 
@@ -642,9 +631,10 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/config/reload` | 按磁盘上的 `config.yaml` 重新应用配置（手工编辑后使用），返回同上 |
 | `POST /admin/config/keys` | 生成或吊销推理 / 管理 Key（`{"hash","kind":"api_keys" \| "admin_api_keys","action":"create" \| "revoke","id"}`）；新 Key 只在本次响应中返回（**仅管理员会话**） |
 | `POST /admin/config/password` | 修改管理员密码（`{"hash","current","new"}`，新密码至少 12 个字符），其他控制台会话退出（**仅管理员会话**） |
-| `POST /admin/oauth/discover` | 生成官方 `quick.aws.com`（`qwSurface`）发现页链接，用于自动提取账号专属 `tenant_url` |
-| `POST /admin/oauth/start` | 发起远程 OAuth PKCE 登录（支持传入 `discovery_callback_url` 或 `tenant_url`，默认作用域 `quicksight:read_write`） |
-| `POST /admin/oauth/callback` | 提交浏览器跳转后的完整回调 URL（`{"state","redirect_url","tenant_url"}`）完成入库与热重载 |
+| `POST /admin/oauth/login` | 发起一次登录（`{"id","proxy_url"}`，均可选），返回 `login_id` 与 `quick.aws.com` 登录链接 `url`；默认作用域 `quicksight:read_write` |
+| `GET /admin/oauth/login?login_id=` | 查询登录进度：`phase` 为 `login` / `authorize` / `saving` / `done` / `failed`，`authorize` 阶段附 `authorize_url`，`done` 时附入库的账号、`added` 与初始配额结果 |
+| `POST /admin/oauth/paste` | 浏览器不在网关机器上时提交它停住的本机地址（`{"login_id","url"}`），返回同上 |
+| `POST /admin/oauth/cancel` | 取消一次登录（`{"login_id"}`） |
 | `POST /admin/accounts/import` | 导入账号（`{"payload": ..., "files":[{"name","payload"}], "proxy_url": "..."}`）：`payload` 为粘贴的 JSON，`files` 为选择的文件，每项可以是单账号对象、数组或 `{"accounts":[...]}`；出错时指出具体文件 |
 | `POST /admin/accounts/proxy` | 修改单账号出口代理（`{"id","proxy_url"}`）并立即断开旧连接 |
 | `POST /admin/accounts/probe-proxy` | 经指定账号出口探测公网 IP 与延迟（`{"id"}`） |

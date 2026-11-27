@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"quick2api/internal/auth"
-	"quick2api/internal/cli"
 	"quick2api/internal/config"
 	"quick2api/internal/quick"
 	"quick2api/internal/telemetry"
@@ -619,52 +618,33 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 	srv.manager = deadProxyMgr
 	defer deadProxyMgr.Close()
 
-	// Mock AWS sso-oidc endpoints (/client/register and /token).
-	var gotVerifier string
-	var gotRedirect string
-	var gotClientName string
-	var gotScopes []any
-	oidcMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Mock AWS sso-oidc (/client/register, /token) and the tenant's user-info.
+	var gotRedirect, gotIssuer string
+	userEmail := "web@example.com"
+	awsMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch r.URL.Path {
 		case "/client/register":
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			gotClientName, _ = body["clientName"].(string)
-			gotScopes, _ = body["scopes"].([]any)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"clientId":              "mock-client-id",
-				"clientSecret":          "mock-client-secret",
-				"clientSecretExpiresAt": time.Now().Add(24 * time.Hour).Unix(),
-			})
+			gotIssuer, _ = body["issuerUrl"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{"clientId": "mock-client-id", "clientSecret": "mock-client-secret", "clientSecretExpiresAt": time.Now().Add(24 * time.Hour).Unix()})
 		case "/token":
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			if body["code"] != "auth-code-xyz" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if body["clientId"] != "mock-client-id" || body["clientSecret"] != "mock-client-secret" || body["code"] != "auth-code-xyz" {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-				return
-			}
-			gotVerifier, _ = body["codeVerifier"].(string)
 			gotRedirect, _ = body["redirectUri"].(string)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"accessToken":  "aoa_mock_access",
-				"refreshToken": "aor_mock_refresh",
-				"expiresIn":    3600,
-				"tokenType":    "Bearer",
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "aoa_mock_access", "refreshToken": "aor_mock_refresh", "expiresIn": 3600})
+		case "/integration/quick-work/user-info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": userEmail, "displayName": "Web User"})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer oidcMock.Close()
-	srv.oauthBaseURL = oidcMock.URL
+	defer awsMock.Close()
+	srv.oauthBaseURL = awsMock.URL
+	srv.oauthTenantBase = awsMock.URL
 
 	postJSON := func(path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -674,85 +654,97 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 		srv.ServeHTTP(w, req)
 		return w
 	}
+	type loginView struct {
+		LoginID      string `json:"login_id"`
+		Phase        string `json:"phase"`
+		URL          string `json:"url"`
+		AuthorizeURL string `json:"authorize_url"`
+		Added        bool   `json:"added"`
+		Account      *struct {
+			ID    string `json:"id"`
+			Email string `json:"email"`
+		} `json:"account"`
+	}
+	decodeView := func(w *httptest.ResponseRecorder) loginView {
+		t.Helper()
+		var v loginView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatalf("login view %s: %v", w.Body.String(), err)
+		}
+		return v
+	}
+	// signIn runs a whole login the way a browser on another machine does:
+	// open the link, paste the sign-in address, paste the consent address.
+	signIn := func(body string) loginView {
+		t.Helper()
+		w := postJSON("/admin/oauth/login", body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("oauth/login: %d %s", w.Code, w.Body.String())
+		}
+		start := decodeView(w)
+		link, _ := url.Parse(start.URL)
+		surface := strings.Split(link.Query().Get("qwSurface"), ":")
+		if start.Phase != "login" || link.Host != "quick.aws.com" || len(surface) != 4 {
+			t.Fatalf("unexpected start view %+v", start)
+		}
+		nonce, port := surface[1], surface[2]
+		paste := func(raw string) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]string{"login_id": start.LoginID, "url": raw})
+			return postJSON("/admin/oauth/paste", string(b))
+		}
+		signedIn := "http://localhost:" + port + "/callback?nonce=" + nonce + "&issuerUrl=https%3A%2F%2Fidentitycenter.amazonaws.com%2Fssoins-web&tenantUrl=https%3A%2F%2Fcell-web.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev&idcRegion=us-east-1"
+		if w := paste(strings.Replace(signedIn, nonce, "stale", 1)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "oauth_paste_rejected") {
+			t.Fatalf("a stale sign-in address must be refused: %d %s", w.Code, w.Body.String())
+		}
+		w = paste(signedIn)
+		authorizing := decodeView(w)
+		consent, _ := url.Parse(authorizing.AuthorizeURL)
+		if w.Code != http.StatusOK || authorizing.Phase != "authorize" || consent == nil || consent.Query().Get("redirect_uri") != "http://127.0.0.1:"+port {
+			t.Fatalf("sign-in paste: %d %s", w.Code, w.Body.String())
+		}
+		if gotIssuer != "https://identitycenter.amazonaws.com/ssoins-web" {
+			t.Fatalf("client registered for issuer %q", gotIssuer)
+		}
+		w = paste("http://127.0.0.1:" + port + "/?code=auth-code-xyz&state=" + consent.Query().Get("state"))
+		done := decodeView(w)
+		if w.Code != http.StatusOK || done.Phase != "done" || done.Account == nil || gotRedirect != "http://127.0.0.1:"+port {
+			t.Fatalf("consent paste: %d %s (redirect %q)", w.Code, w.Body.String(), gotRedirect)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/admin/oauth/login?login_id="+start.LoginID, nil)
+		req.Header.Set("Authorization", "Bearer admin-secret")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if polled := decodeView(rec); rec.Code != http.StatusOK || polled.Phase != "done" || polled.Account == nil || polled.Account.ID != done.Account.ID {
+			t.Fatalf("polling the login: %d %s", rec.Code, rec.Body.String())
+		}
+		return done
+	}
 
-	// 0. /admin/oauth/discover returns official quick.aws.com qwSurface discovery link.
-	wDisc := postJSON("/admin/oauth/discover", `{"callback_port":19090}`)
-	if wDisc.Code != http.StatusOK {
-		t.Fatalf("oauth/discover failed: %d %s", wDisc.Code, wDisc.Body.String())
-	}
-	var discResp struct {
-		DiscoveryURL string `json:"discovery_url"`
-		CallbackPort int    `json:"callback_port"`
-	}
-	if err := json.Unmarshal(wDisc.Body.Bytes(), &discResp); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(discResp.DiscoveryURL, "https://quick.aws.com/sn?qwSurface=desktop%3A") || discResp.CallbackPort != 19090 {
-		t.Fatalf("unexpected discovery response: %+v", discResp)
-	}
-
-	// 1. Validation checks on /admin/oauth/start.
-	if w := postJSON("/admin/oauth/start", `{"proxy_url":"ftp://bad:21"}`); w.Code != http.StatusBadRequest {
+	if w := postJSON("/admin/oauth/login", `{"proxy_url":"ftp://bad:21"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid proxy_url, got %d: %s", w.Code, w.Body.String())
 	}
-	if w := postJSON("/admin/oauth/start", `{"callback_port":80}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on invalid callback_port, got %d: %s", w.Code, w.Body.String())
-	}
-	if w := postJSON("/admin/oauth/start", `{"discovery_callback_url":"http://127.0.0.1:19090/?foo=bar"}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on discovery URL missing tenant_url, got %d: %s", w.Code, w.Body.String())
+	if w := postJSON("/admin/oauth/paste", `{"login_id":"nope","url":"code=x&state=y"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 pasting into an unknown login, got %d", w.Code)
 	}
 
-	// 2. Start OAuth flow via discovery_callback_url (no account proxy: the dead global proxy makes the best-effort usage probe fail immediately).
-	wStart := postJSON("/admin/oauth/start", `{"id":"web-oauth-1","discovery_callback_url":"http://127.0.0.1:19090/?tenantUrl=https%3A%2F%2Fcell-web.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev&idcRegion=us-east-1","callback_port":19090}`)
-	if wStart.Code != http.StatusOK {
-		t.Fatalf("oauth/start failed: %d %s", wStart.Code, wStart.Body.String())
-	}
-	var startResp struct {
-		State       string   `json:"state"`
-		AuthURL     string   `json:"auth_url"`
-		RedirectURI string   `json:"redirect_uri"`
-		Scopes      []string `json:"scopes"`
-	}
-	if err := json.Unmarshal(wStart.Body.Bytes(), &startResp); err != nil {
-		t.Fatal(err)
-	}
-	if startResp.State == "" || startResp.RedirectURI != "http://127.0.0.1:19090/oauth/callback" {
-		t.Fatalf("unexpected startResp: %+v", startResp)
-	}
-	if gotClientName != "AmazonQuick-Desktop" || len(gotScopes) != 1 || gotScopes[0] != "quicksight:read_write" {
-		t.Fatalf("expected official clientName & quicksight:read_write scope, got name=%q scopes=%v", gotClientName, gotScopes)
-	}
-	parsedAuth, err := url.Parse(startResp.AuthURL)
-	if err != nil || parsedAuth.Query().Get("state") != startResp.State || parsedAuth.Query().Get("code_challenge") == "" || parsedAuth.Query().Get("scopes") != "quicksight:read_write" {
-		t.Fatalf("invalid auth_url: %q", startResp.AuthURL)
-	}
-	// 3. State mismatch and upstream callback error are rejected without consuming the session.
-	wMismatch := postJSON("/admin/oauth/callback", `{"state":"`+startResp.State+`","redirect_url":"http://127.0.0.1:19090/oauth/callback?code=auth-code-xyz&state=wrongstate"}`)
-	if wMismatch.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on state mismatch, got %d", wMismatch.Code)
-	}
-	wOAuthErr := postJSON("/admin/oauth/callback", `{"state":"`+startResp.State+`","redirect_url":"http://127.0.0.1:19090/oauth/callback?error=access_denied&error_description=user_cancelled"}`)
-	if wOAuthErr.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on oauth error param, got %d", wOAuthErr.Code)
-	}
-
-	// 4. Valid CPA-style pasted callback URL completes token exchange, persists, and hot-reloads.
-	cbURL := "http://127.0.0.1:19090/oauth/callback?code=auth-code-xyz&state=" + startResp.State
-	wCB := postJSON("/admin/oauth/callback", `{"redirect_url":"`+cbURL+`"}`)
-	if wCB.Code != http.StatusOK {
-		t.Fatalf("oauth/callback failed: %d %s", wCB.Code, wCB.Body.String())
-	}
-	if gotVerifier == "" || gotRedirect != "http://127.0.0.1:19090/oauth/callback" {
-		t.Fatalf("unexpected token exchange params: verifier=%q redirect=%q", gotVerifier, gotRedirect)
-	}
+	// A new sign-in stores the account with the identity user-info reports.
+	first := signIn(`{"id":"web-oauth-1"}`)
 	acct, ok := srv.store.GetAccount("web-oauth-1")
-	if !ok || acct.AccessToken != "aoa_mock_access" || acct.RefreshToken != "aor_mock_refresh" || acct.ProxyURL != "" {
-		t.Fatalf("expected persisted oauth account, got ok=%v acct=%+v", ok, acct)
+	if !first.Added || !ok || acct.AccessToken != "aoa_mock_access" || acct.RefreshToken != "aor_mock_refresh" || acct.Email != userEmail ||
+		acct.TenantURL != "https://cell-web.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev" || acct.IssuerURL != "https://identitycenter.amazonaws.com/ssoins-web" {
+		t.Fatalf("expected the signed-in account stored, got added=%v ok=%v acct=%+v", first.Added, ok, acct)
+	}
+	// Signing the same account in again updates it, keeping its ID.
+	again := signIn(`{}`)
+	if again.Added || again.Account.ID != "web-oauth-1" || len(srv.store.Statuses()) != 2 {
+		t.Fatalf("a re-login must update web-oauth-1, got %+v with %d accounts", again, len(srv.store.Statuses()))
 	}
 
-	// 5. Replaying consumed state fails with 404.
-	if wReplay := postJSON("/admin/oauth/callback", `{"redirect_url":"`+cbURL+`"}`); wReplay.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 on callback replay, got %d", wReplay.Code)
+	// A login that is cancelled stays readable as failed.
+	w := postJSON("/admin/oauth/login", `{}`)
+	cancelled := decodeView(w)
+	if w := postJSON("/admin/oauth/cancel", `{"login_id":"`+cancelled.LoginID+`"}`); w.Code != http.StatusOK || decodeView(w).Phase != "failed" {
+		t.Fatalf("cancel: %d %s", w.Code, w.Body.String())
 	}
 
 	// 6. Manual JSON import adds account with proxy override and rejects missing tokens and non-official tenants.
@@ -846,124 +838,6 @@ func TestServeRetryableTransientAuthOverflowAndImageDedup(t *testing.T) {
 	dir = srv.serveSSE(w3, cancel, auth.Account{ID: "t1"}, "chatcmpl-ov", 1700000000, "quick-opus-5.5", nil, false, ovCh, true, true, false)
 	if w3.Code != http.StatusBadRequest || !strings.Contains(w3.Body.String(), `"context_length_exceeded"`) || dir.kind != "" {
 		t.Fatalf("expected 400 context_length_exceeded, got code=%d dir=%+v body=%s", w3.Code, dir, w3.Body.String())
-	}
-}
-
-func TestAdminOAuthStartIssuerAndRegionResolution(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-
-	quickworkDir := filepath.Join(home, ".quickwork")
-	if err := os.MkdirAll(quickworkDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	profilesBody := `{"version":1,"entries":[
-		{"provider":"social","login_metadata":{
-			"tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev",
-			"issuer_url":"https://identitycenter.amazonaws.com/ssoins-desktop-shadowed"
-		}},
-		{"provider":"social","login_metadata":{
-			"tenant_url":"https://cell-desktop.dp.appintegrations.eu-west-1.prod.plato.ai.aws.dev/",
-			"issuer_url":"https://identitycenter.amazonaws.com/ssoins-desktop-only/"
-		}},
-		{"provider":"social","login_metadata":{
-			"tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev",
-			"issuer_url":"https://identitycenter.amazonaws.com/ssoins-desktop-fallback"
-		}}
-	]}`
-	if err := os.WriteFile(filepath.Join(quickworkDir, "profiles.json"), []byte(profilesBody), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	accDir := newAccountsDir(t, `{"accounts":[
-		{"id":"p1","tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-pool-primary","region":"us-west-2","access_token":"at1","access_token_expiry":2000000000},
-		{"id":"c1","tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-conflict-1","region":"ap-northeast-1","access_token":"at2","access_token_expiry":2000000000},
-		{"id":"c2","tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-conflict-2","region":"ap-northeast-1","access_token":"at3","access_token_expiry":2000000000}
-	]}`)
-	store, err := auth.NewStore(accDir, 5*time.Minute, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgr, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := config.Default()
-	cfg.AdminAPIKeys = []string{"admin-secret"}
-	cfg.AccountsDir = accDir
-	srv := New(cfg, store, mgr)
-
-	var lastRegisteredIssuer string
-	oidcMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/client/register" {
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			lastRegisteredIssuer, _ = body["issuerUrl"].(string)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"clientId":              "cid",
-				"clientSecret":          "csec",
-				"clientSecretExpiresAt": time.Now().Add(time.Hour).Unix(),
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer oidcMock.Close()
-	srv.oauthBaseURL = oidcMock.URL
-
-	start := func(body string) (int, map[string]any) {
-		lastRegisteredIssuer = ""
-		req := httptest.NewRequest(http.MethodPost, "/admin/oauth/start", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer admin-secret")
-		req.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, req)
-		var resp map[string]any
-		_ = json.Unmarshal(w.Body.Bytes(), &resp)
-		return w.Code, resp
-	}
-
-	// 0. Non-HTTPS explicit issuer_url is rejected with 400.
-	if code, _ := start(`{"tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev","issuer_url":"http://bad.example/ssoins"}`); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for non-HTTPS issuer_url, got %d", code)
-	}
-
-	// 1. Explicit issuer_url overrides both pool and desktop profile.
-	code, resp := start(`{"tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-explicit/"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != "https://identitycenter.amazonaws.com/ssoins-explicit" || resp["region"] != "us-west-2" {
-		t.Fatalf("explicit override failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
-	}
-
-	// 2. Discovery callback issuer/region overrides legacy default values.
-	code, resp = start(`{"discovery_callback_url":"http://127.0.0.1:18080/?tenantUrl=https%3A%2F%2Fcell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev&idcInstanceId=ssoins-from-disc&idcRegion=us-west-2","issuer_url":"` + cli.DefaultSocialIssuerURL + `","region":"us-east-1"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != "https://identitycenter.amazonaws.com/ssoins-from-disc" || resp["region"] != "us-west-2" {
-		t.Fatalf("discovery override failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
-	}
-
-	// 3. Matching pool account wins over desktop profile and inherits region.
-	code, resp = start(`{"tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != "https://identitycenter.amazonaws.com/ssoins-pool-primary" || resp["region"] != "us-west-2" {
-		t.Fatalf("pool issuer resolution failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
-	}
-
-	// 4. Conflicting pool issuers do not guess and fall through to desktop profile.
-	code, resp = start(`{"tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != "https://identitycenter.amazonaws.com/ssoins-desktop-fallback" || resp["region"] != "ap-northeast-1" {
-		t.Fatalf("conflict fallthrough to desktop failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
-	}
-
-	// 5. Desktop profile discovery applies when pool has no match, and region is inferred from tenant_url.
-	code, resp = start(`{"tenant_url":"https://cell-desktop.dp.appintegrations.eu-west-1.prod.plato.ai.aws.dev"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != "https://identitycenter.amazonaws.com/ssoins-desktop-only" || resp["region"] != "eu-west-1" {
-		t.Fatalf("desktop issuer + region inference failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
-	}
-
-	// 6. Unknown tenant falls back to DefaultSocialIssuerURL and inferred region (or us-east-1).
-	code, resp = start(`{"tenant_url":"https://cell-unknown.dp.appintegrations.ca-central-1.prod.plato.ai.aws.dev"}`)
-	if code != http.StatusOK || lastRegisteredIssuer != cli.DefaultSocialIssuerURL || resp["region"] != "ca-central-1" {
-		t.Fatalf("fallback resolution failed: code=%d registered=%q resp=%+v", code, lastRegisteredIssuer, resp)
 	}
 }
 

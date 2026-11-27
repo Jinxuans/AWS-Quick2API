@@ -28,21 +28,23 @@ import (
 type Server struct {
 	// cfg is the running configuration; the console swaps it whole
 	// (config_admin.go), so a request reads one snapshot via conf().
-	cfg           atomic.Pointer[config.Config]
-	store         *auth.Store
-	manager       *quick.Manager
-	metrics       *telemetry.Metrics
-	logs          *telemetry.LogBuffer
-	adminAuth     *adminAuthManager
-	oauthSessions *oauthSessionManager
-	sem           atomic.Pointer[chan struct{}] // max_concurrent_turns
-	mux           *http.ServeMux
-	convlog       *convlog.Logger   // nil when conversation logging is off
-	probeURL      string            // fixed HTTPS IP echo endpoint (overridable in unit tests)
-	oauthBaseURL  string            // optional sso-oidc override for unit tests
-	served        servedModels      // model Quick last reported per region and agent mode
-	skillOps      busyAccounts      // accounts with a built-in skill action running
-	skillSweep    *cloudSkillsQueue // worked only while cloud_skills_auto_disable is on
+	cfg       atomic.Pointer[config.Config]
+	store     *auth.Store
+	manager   *quick.Manager
+	metrics   *telemetry.Metrics
+	logs      *telemetry.LogBuffer
+	adminAuth *adminAuthManager
+	webLogins *webLogins                    // console sign-ins (oauth_admin.go)
+	sem       atomic.Pointer[chan struct{}] // max_concurrent_turns
+	mux       *http.ServeMux
+	convlog   *convlog.Logger // nil when conversation logging is off
+	probeURL  string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
+	// oauthBaseURL and oauthTenantBase point sign-in calls at mocks in tests.
+	oauthBaseURL    string
+	oauthTenantBase string
+	served          servedModels      // model Quick last reported per region and agent mode
+	skillOps        busyAccounts      // accounts with a built-in skill action running
+	skillSweep      *cloudSkillsQueue // worked only while cloud_skills_auto_disable is on
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
@@ -52,16 +54,16 @@ type Server struct {
 func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	adminPass, _ := cfg.EnsureAdminPassword()
 	s := &Server{
-		store:         store,
-		manager:       manager,
-		metrics:       telemetry.NewMetrics(),
-		logs:          telemetry.NewLogBuffer(1000),
-		adminAuth:     newAdminAuthManager(config.AdminUsername, adminPass),
-		oauthSessions: newOAuthSessionManager(),
-		mux:           http.NewServeMux(),
-		probeURL:      "https://api.ipify.org?format=json",
-		skillSweep:    newCloudSkillsQueue(),
-		configPath:    "config.yaml",
+		store:      store,
+		manager:    manager,
+		metrics:    telemetry.NewMetrics(),
+		logs:       telemetry.NewLogBuffer(1000),
+		adminAuth:  newAdminAuthManager(config.AdminUsername, adminPass),
+		webLogins:  newWebLogins(),
+		mux:        http.NewServeMux(),
+		probeURL:   "https://api.ipify.org?format=json",
+		skillSweep: newCloudSkillsQueue(),
+		configPath: "config.yaml",
 	}
 	s.cfg.Store(&cfg)
 	s.setConcurrency(cfg.MaxConcurrentTurn)
@@ -95,9 +97,9 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
 	s.mux.HandleFunc("/admin/requests/content", s.withAdminSession(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/reload", s.withAdminAuth(s.handleAdminReload))
-	s.mux.HandleFunc("/admin/oauth/discover", s.withAdminAuth(s.handleAdminOAuthDiscover))
-	s.mux.HandleFunc("/admin/oauth/start", s.withAdminAuth(s.handleAdminOAuthStart))
-	s.mux.HandleFunc("/admin/oauth/callback", s.withAdminAuth(s.handleAdminOAuthCallback))
+	s.mux.HandleFunc("/admin/oauth/login", s.withAdminAuth(s.handleAdminOAuthLogin))
+	s.mux.HandleFunc("/admin/oauth/paste", s.withAdminAuth(s.handleAdminOAuthPaste))
+	s.mux.HandleFunc("/admin/oauth/cancel", s.withAdminAuth(s.handleAdminOAuthCancel))
 	s.mux.HandleFunc("/admin/accounts/import", s.withAdminAuth(s.handleAdminAccountImport))
 	s.mux.HandleFunc("/admin/accounts/proxy", s.withAdminAuth(s.handleAdminAccountProxy))
 	s.mux.HandleFunc("/admin/accounts/probe-proxy", s.withAdminAuth(s.handleAdminProbeProxy))

@@ -9,109 +9,82 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"quick2api/internal/auth"
-	"quick2api/internal/cli"
 	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
+	"quick2api/internal/oauthlogin"
 	"quick2api/internal/quick"
 )
 
+// Console sign-in runs oauthlogin: each login listens on its own loopback
+// port until it ends. The console polls the login's phase; a browser on
+// another machine pastes the addresses it lands on instead.
+
 const (
-	oauthSessionTTL = 10 * time.Minute
-	maxOAuthPending = 64
+	// maxWebLogins bounds the logins running at once; a new one cancels the
+	// oldest.
+	maxWebLogins = 8
+	// webLoginKeep is how long an ended login stays readable.
+	webLoginKeep = 15 * time.Minute
+	webLoginTTL  = 10 * time.Minute
 )
 
-type pendingOAuthSession struct {
-	state                 string
-	accountID             string
-	proxyURL              string
-	effProxy              string
-	region                string
-	issuerURL             string
-	tenantURL             string
-	redirectURI           string
-	oidcBase              string
-	scopes                []string
-	clientID              string
-	clientSecret          string
-	clientSecretExpiresAt int64
-	codeVerifier          string
-	createdAt             time.Time
-	expiresAt             time.Time
-	inFlight              bool
+type webLogin struct {
+	id      string
+	flow    *oauthlogin.Flow
+	started time.Time
+
+	mu        sync.Mutex
+	accountID string
+	added     bool
+	usageOK   bool
+	usageNote string
 }
 
-type oauthSessionManager struct {
-	mu       sync.Mutex
-	sessions map[string]*pendingOAuthSession
+type webLogins struct {
+	mu     sync.Mutex
+	logins map[string]*webLogin
 }
 
-func newOAuthSessionManager() *oauthSessionManager {
-	return &oauthSessionManager{
-		sessions: make(map[string]*pendingOAuthSession),
-	}
-}
+func newWebLogins() *webLogins { return &webLogins{logins: make(map[string]*webLogin)} }
 
-func (m *oauthSessionManager) put(sess *pendingOAuthSession, now time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for k, v := range m.sessions {
-		if !now.Before(v.expiresAt) {
-			delete(m.sessions, k)
+// add tracks l, forgets logins older than webLoginKeep and cancels the oldest
+// running ones beyond maxWebLogins.
+func (w *webLogins) add(l *webLogin) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var running []*webLogin
+	for id, old := range w.logins {
+		if time.Since(old.started) > webLoginKeep {
+			old.flow.Close()
+			delete(w.logins, id)
+			continue
+		}
+		if p := old.flow.Phase(); p != oauthlogin.PhaseDone && p != oauthlogin.PhaseFailed {
+			running = append(running, old)
 		}
 	}
-	for len(m.sessions) >= maxOAuthPending {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range m.sessions {
-			if oldestKey == "" || v.createdAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.createdAt
+	for len(running) >= maxWebLogins {
+		oldest := 0
+		for i, r := range running {
+			if r.started.Before(running[oldest].started) {
+				oldest = i
 			}
 		}
-		if oldestKey != "" {
-			delete(m.sessions, oldestKey)
-		} else {
-			break
-		}
+		running[oldest].flow.Close()
+		running = append(running[:oldest], running[oldest+1:]...)
 	}
-	m.sessions[sess.state] = sess
+	w.logins[l.id] = l
 }
 
-func (m *oauthSessionManager) acquire(state string, now time.Time) (*pendingOAuthSession, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.sessions[state]
-	if !ok {
-		return nil, "not_found"
-	}
-	if !now.Before(s.expiresAt) {
-		delete(m.sessions, state)
-		return nil, "expired"
-	}
-	if s.inFlight {
-		return nil, "in_flight"
-	}
-	s.inFlight = true
-	cp := *s
-	return &cp, ""
-}
-
-func (m *oauthSessionManager) release(state string, remove bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if remove {
-		delete(m.sessions, state)
-		return
-	}
-	if s, ok := m.sessions[state]; ok {
-		s.inFlight = false
-	}
+func (w *webLogins) get(id string) *webLogin {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.logins[strings.TrimSpace(id)]
 }
 
 func randomOAuthHex(nBytes int) string {
@@ -120,448 +93,204 @@ func randomOAuthHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-func splitOAuthScopes(csv string) []string {
-	parts := strings.Split(csv, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			out = append(out, s)
-		}
-	}
-	if len(out) == 0 {
-		return []string{cli.DefaultOIDCScope}
-	}
-	return out
-}
-func matchPoolMetaForTenant(accounts []auth.Account, tenantURL string) (issuer string, region string) {
-	tenant := strings.TrimRight(strings.TrimSpace(tenantURL), "/")
-	if tenant == "" {
-		return "", ""
-	}
-	var foundIssuer string
-	issuerConflict := false
-	var foundRegion string
-	regionConflict := false
-	for _, a := range accounts {
-		if !strings.EqualFold(strings.TrimRight(strings.TrimSpace(a.TenantURL), "/"), tenant) {
-			continue
-		}
-		if iss, err := netguard.IssuerURL(a.IssuerURL); err == nil {
-			if foundIssuer != "" && !strings.EqualFold(foundIssuer, iss) {
-				issuerConflict = true
-			} else {
-				foundIssuer = iss
-			}
-		}
-		if reg := strings.TrimSpace(a.Region); reg != "" && netguard.Region(reg) == nil {
-			if foundRegion != "" && !strings.EqualFold(foundRegion, reg) {
-				regionConflict = true
-			} else {
-				foundRegion = reg
-			}
-		}
-	}
-	if issuerConflict {
-		foundIssuer = ""
-	}
-	if regionConflict {
-		foundRegion = ""
-	}
-	return foundIssuer, foundRegion
+// webLoginView is what the console shows of a login.
+type webLoginView struct {
+	LoginID      string              `json:"login_id"`
+	Phase        oauthlogin.Phase    `json:"phase"`
+	URL          string              `json:"url"`
+	AuthorizeURL string              `json:"authorize_url,omitempty"`
+	Error        string              `json:"error,omitempty"`
+	ExpiresInSec int                 `json:"expires_in_sec"`
+	Account      *auth.AccountStatus `json:"account,omitempty"`
+	Added        bool                `json:"added,omitempty"`
+	UsageOK      bool                `json:"usage_ok,omitempty"`
+	UsageNote    string              `json:"usage_note,omitempty"`
 }
 
-func (s *Server) handleAdminOAuthDiscover(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
-		return
+func (s *Server) webLoginView(l *webLogin) webLoginView {
+	v := webLoginView{LoginID: l.id, Phase: l.flow.Phase(), URL: l.flow.URL(), AuthorizeURL: l.flow.AuthorizeURL()}
+	if err := l.flow.Err(); err != nil {
+		v.Error = err.Error()
 	}
+	if left := webLoginTTL - time.Since(l.started); left > 0 && v.Phase != oauthlogin.PhaseDone && v.Phase != oauthlogin.PhaseFailed {
+		v.ExpiresInSec = int(left.Seconds())
+	}
+	l.mu.Lock()
+	accountID := l.accountID
+	v.Added, v.UsageOK, v.UsageNote = l.added, l.usageOK, l.usageNote
+	l.mu.Unlock()
+	if accountID != "" {
+		for _, st := range s.store.Statuses() {
+			if st.ID == accountID {
+				st := st
+				v.Account = &st
+				break
+			}
+		}
+	}
+	return v
+}
+
+// handleAdminOAuthLogin starts a login (POST {"id","proxy_url"}) or reports
+// one (GET ?login_id=).
+func (s *Server) handleAdminOAuthLogin(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		l := s.webLogins.get(r.URL.Query().Get("login_id"))
+		if l == nil {
+			writeOpenAIError(w, http.StatusNotFound, "oauth_login_not_found", "invalid_request_error", "This login has ended or was never started; start a new one.")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.webLoginView(l))
+	case http.MethodPost:
+		s.startWebLogin(w, r)
+	default:
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET and POST are allowed.")
+	}
+}
+
+func (s *Server) startWebLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		CallbackPort int `json:"callback_port"`
+		ID       string `json:"id"`
+		ProxyURL string `json:"proxy_url"`
 	}
-	if r.Body != nil && r.ContentLength != 0 {
+	if r.ContentLength != 0 {
 		if err := decodeStrictJSON(r, 4096, &req); err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 			return
 		}
 	}
-	port := req.CallbackPort
-	if port == 0 {
-		port = 18080
-	}
-	if port < 1024 || port > 65535 {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_callback_port", "invalid_request_error", "callback_port must be between 1024 and 65535.")
-		return
-	}
-	nonce := randomOAuthHex(12)
-	discURL := cli.BuildDiscoveryURL(cli.DefaultSocialDiscoveryURL, nonce, port, cli.DefaultDesktopAppVersion)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "ok",
-		"discovery_url":     discURL,
-		"nonce":             nonce,
-		"callback_port":     port,
-		"expected_callback": fmt.Sprintf("http://127.0.0.1:%d/", port),
-	})
-}
-
-func (s *Server) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
-		return
-	}
-	var req struct {
-		ID                   string `json:"id"`
-		TenantURL            string `json:"tenant_url"`
-		DiscoveryCallbackURL string `json:"discovery_callback_url"`
-		ProxyURL             string `json:"proxy_url"`
-		Region               string `json:"region"`
-		IssuerURL            string `json:"issuer_url"`
-		Scopes               string `json:"scopes"`
-		CallbackPort         int    `json:"callback_port"`
-	}
-	if err := decodeStrictJSON(r, 16384, &req); err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
-		return
-	}
-
 	acctProxy := strings.TrimSpace(req.ProxyURL)
 	if err := netproxy.Validate(acctProxy); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_proxy", "invalid_request_error", err.Error())
 		return
 	}
 	effProxy := netproxy.Resolve(acctProxy, s.conf().ProxyURL)
-
-	tenantURL := strings.TrimRight(strings.TrimSpace(req.TenantURL), "/")
-	region := strings.TrimSpace(req.Region)
-	issuer := strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
-	if issuer != "" {
-		canonIssuer, err := netguard.IssuerURL(issuer)
-		if err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_issuer_url", "invalid_request_error", err.Error())
-			return
-		}
-		issuer = canonIssuer
-	}
-
-	if discRaw := strings.TrimSpace(req.DiscoveryCallbackURL); discRaw != "" {
-		disc, err := cli.ParseDiscoveryCallback(discRaw)
-		if err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_discovery_url", "invalid_request_error", err.Error())
-			return
-		}
-		tenantURL = disc.TenantURL
-		if disc.IssuerURL != "" && (issuer == "" || issuer == cli.DefaultSocialIssuerURL) {
-			issuer = disc.IssuerURL
-		}
-		if disc.Region != "" && (region == "" || region == "us-east-1") {
-			region = disc.Region
-		}
-	}
-	snapshot := s.store.AccountsSnapshot()
-	if tenantURL == "" {
-		// Fallback: reuse existing tenant_url from pool if available.
-		for _, existing := range snapshot {
-			if existing.TenantURL != "" {
-				tenantURL = strings.TrimRight(strings.TrimSpace(existing.TenantURL), "/")
-				break
-			}
-		}
-	}
-	if tenantURL == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", "A valid https:// tenant_url (or discovery_callback_url from quick.aws.com) is required.")
-		return
-	}
-	canonTenant, err := netguard.TenantURL(tenantURL)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", err.Error())
-		return
-	}
-	tenantURL = canonTenant
-
-	poolIssuer, poolRegion := matchPoolMetaForTenant(snapshot, tenantURL)
-	if issuer == "" && poolIssuer != "" {
-		issuer = poolIssuer
-	}
-	if issuer == "" {
-		if discovered, ok := cli.DiscoverIssuerForTenant(tenantURL); ok {
-			issuer = discovered
-		} else {
-			issuer = cli.DefaultSocialIssuerURL
-			log.Printf("[admin] warning: no matching issuer found in pool or Quick Desktop for %s; falling back to %s", tenantURL, issuer)
-		}
-	}
-	if region == "" && poolRegion != "" {
-		region = poolRegion
-	}
-	if region == "" {
-		region = cli.InferRegionFromTenantURL(tenantURL)
-	}
-	if region == "" {
-		region = "us-east-1"
-	}
-	if err := netguard.Region(region); err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_region", "invalid_request_error", err.Error())
-		return
-	}
-	port := req.CallbackPort
-	if port == 0 {
-		port = 18080
-	}
-	if port < 1024 || port > 65535 {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_callback_port", "invalid_request_error", "callback_port must be between 1024 and 65535.")
-		return
-	}
-	scopes := splitOAuthScopes(req.Scopes)
-	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/oauth/callback", port)
-
-	oidcBase := s.oauthBaseURL
-	if oidcBase == "" {
-		oidcBase = fmt.Sprintf("https://oidc.%s.amazonaws.com", region)
-	}
-
 	tr, err := netproxy.NewTransport(nil, effProxy)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_proxy", "invalid_request_error", err.Error())
 		return
 	}
-	hc := &http.Client{Transport: tr, Timeout: 25 * time.Second}
-
-	regCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-	defer cancel()
-	clientReg, err := cli.RegisterOIDCClient(regCtx, hc, oidcBase, issuer, redirectURI, scopes, effProxy)
-	if err != nil {
-		log.Printf("[admin] oauth client/register failed region=%s proxy=%s: %v", region, netproxy.Redact(effProxy), err)
-		writeOpenAIError(w, http.StatusBadGateway, "oauth_register_failed", "api_error", err.Error())
+	accountID := strings.TrimSpace(req.ID)
+	if accountID == "" {
+		accountID = "social-" + randomOAuthHex(6)
+	}
+	login := &webLogin{id: randomOAuthHex(12), started: time.Now()}
+	opts := oauthlogin.Options{
+		HTTPClient: &http.Client{Transport: tr, Timeout: 30 * time.Second},
+		Proxy:      effProxy,
+		Timeout:    webLoginTTL,
+		Complete: func(ctx context.Context, res oauthlogin.Result) (string, error) {
+			return s.storeWebLogin(ctx, login, res, accountID, acctProxy)
+		},
+	}
+	if s.oauthBaseURL != "" {
+		opts.OIDCBase = func(string) string { return s.oauthBaseURL }
+	}
+	if s.oauthTenantBase != "" {
+		opts.TenantBase = func(string) string { return s.oauthTenantBase }
+	}
+	if login.flow, err = oauthlogin.Start(opts); err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "oauth_login_failed", "api_error", err.Error())
 		return
 	}
-
-	verifier, challenge := cli.GeneratePKCE()
-	state := randomOAuthHex(16)
-	authURL := cli.BuildAuthorizeURL(oidcBase, clientReg.ClientID, redirectURI, scopes, state, challenge)
-
-	now := time.Now()
-	sess := &pendingOAuthSession{
-		state:                 state,
-		accountID:             strings.TrimSpace(req.ID),
-		proxyURL:              acctProxy,
-		effProxy:              effProxy,
-		region:                region,
-		issuerURL:             issuer,
-		tenantURL:             tenantURL,
-		redirectURI:           redirectURI,
-		oidcBase:              oidcBase,
-		scopes:                scopes,
-		clientID:              clientReg.ClientID,
-		clientSecret:          clientReg.ClientSecret,
-		clientSecretExpiresAt: clientReg.ClientSecretExpiresAt,
-		codeVerifier:          verifier,
-		createdAt:             now,
-		expiresAt:             now.Add(oauthSessionTTL),
-	}
-	s.oauthSessions.put(sess, now)
-	log.Printf("[admin] started web oauth flow region=%s callback_port=%d scopes=%s proxy=%s", region, port, strings.Join(scopes, ","), netproxy.Redact(effProxy))
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"state":          state,
-		"auth_url":       authURL,
-		"redirect_uri":   redirectURI,
-		"region":         region,
-		"issuer_url":     issuer,
-		"scopes":         scopes,
-		"tenant_url":     tenantURL,
-		"proxy":          netproxy.Redact(acctProxy),
-		"expires_in_sec": int(oauthSessionTTL.Seconds()),
-	})
+	s.webLogins.add(login)
+	log.Printf("[admin] web login started login=%s proxy=%s", login.id, netproxy.Redact(effProxy))
+	writeJSON(w, http.StatusOK, s.webLoginView(login))
 }
 
-func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request) {
+// storeWebLogin saves a signed-in account, reloads the pool and probes its
+// quota. It returns the label the browser's final page shows.
+func (s *Server) storeWebLogin(ctx context.Context, l *webLogin, res oauthlogin.Result, accountID, proxyURL string) (string, error) {
+	added, updated, err := auth.UpsertAccounts(s.conf().AccountsDir, []auth.Account{res.Account(accountID, proxyURL, time.Now())})
+	if err != nil {
+		return "", fmt.Errorf("save the account: %w", err)
+	}
+	if _, err := s.ReloadAccounts(); err != nil {
+		return "", fmt.Errorf("saved the account, but reloading the pool failed: %w", err)
+	}
+	stored := ""
+	if len(added) > 0 {
+		stored = added[0]
+	} else if len(updated) > 0 {
+		stored = updated[0]
+	}
+	acct, _ := s.store.GetAccount(stored)
+	usageOK, usageNote := false, ""
+	uctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if raw, err := s.manager.FetchUsage(uctx, acct); err != nil {
+		usageNote = err.Error()
+	} else if q := quick.ParseQuota(raw); q != nil {
+		s.store.UpdateQuota(stored, q)
+		usageOK = true
+	}
+	cancel()
+	if acct.Email == "" {
+		ictx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		_ = s.manager.FetchIdentity(ictx, acct)
+		cancel()
+	}
+	l.mu.Lock()
+	l.accountID, l.added, l.usageOK, l.usageNote = stored, len(added) > 0, usageOK, usageNote
+	l.mu.Unlock()
+	log.Printf("[admin] web login stored account=%s added=%v usage_ok=%v usage_note=%q", stored, len(added) > 0, usageOK, usageNote)
+	if acct, ok := s.store.GetAccount(stored); ok && acct.Email != "" {
+		return acct.Email, nil
+	}
+	return stored, nil
+}
+
+// handleAdminOAuthPaste runs the step of an address a browser on another
+// machine landed on ({"login_id","url"}).
+func (s *Server) handleAdminOAuthPaste(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
 		return
 	}
 	var req struct {
-		State       string `json:"state"`
-		RedirectURL string `json:"redirect_url"`
-		Code        string `json:"code"`
-		TenantURL   string `json:"tenant_url"`
+		LoginID string `json:"login_id"`
+		URL     string `json:"url"`
 	}
 	if err := decodeStrictJSON(r, 16384, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 		return
 	}
-
-	state := strings.TrimSpace(req.State)
-	code := strings.TrimSpace(req.Code)
-	overrideTenant := strings.TrimRight(strings.TrimSpace(req.TenantURL), "/")
-
-	if rawRedirect := strings.TrimSpace(req.RedirectURL); rawRedirect != "" {
-		parseTarget := rawRedirect
-		if !strings.Contains(parseTarget, "://") && strings.Contains(parseTarget, "code=") {
-			parseTarget = "http://127.0.0.1/oauth/callback?" + strings.TrimPrefix(parseTarget, "?")
-		}
-		if strings.Contains(parseTarget, "://") {
-			u, err := url.Parse(parseTarget)
-			if err != nil {
-				writeOpenAIError(w, http.StatusBadRequest, "invalid_callback_url", "invalid_request_error", "Malformed callback URL.")
-				return
-			}
-			q := u.Query()
-			if errCode := strings.TrimSpace(q.Get("error")); errCode != "" {
-				desc := strings.TrimSpace(q.Get("error_description"))
-				msg := errCode
-				if desc != "" {
-					msg += ": " + desc
-				}
-				writeOpenAIError(w, http.StatusBadRequest, "oauth_callback_error", "invalid_request_error", msg)
-				return
-			}
-			if qState := strings.TrimSpace(q.Get("state")); qState != "" {
-				if state != "" && state != qState {
-					writeOpenAIError(w, http.StatusBadRequest, "oauth_state_mismatch", "invalid_request_error", "Callback URL state does not match the active login session.")
-					return
-				}
-				state = qState
-			}
-			if qCode := strings.TrimSpace(q.Get("code")); qCode != "" {
-				code = qCode
-			}
-			if qTenant := strings.TrimRight(strings.TrimSpace(q.Get("tenant_url")), "/"); qTenant != "" && overrideTenant == "" {
-				overrideTenant = qTenant
-			}
-		} else if code == "" {
-			code = rawRedirect
-		}
-	}
-
-	if state == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "missing_state", "invalid_request_error", "OAuth session state is required.")
+	l := s.webLogins.get(req.LoginID)
+	if l == nil {
+		writeOpenAIError(w, http.StatusNotFound, "oauth_login_not_found", "invalid_request_error", "This login has ended or was never started; start a new one.")
 		return
 	}
-	if code == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "missing_code", "invalid_request_error", "Callback URL is missing the authorization `code` parameter.")
-		return
-	}
-	if overrideTenant != "" {
-		canon, err := netguard.TenantURL(overrideTenant)
-		if err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_tenant_url", "invalid_request_error", err.Error())
-			return
+	if _, err := l.flow.Paste(req.URL); err != nil {
+		code := "oauth_login_failed"
+		if oauthlogin.IsRejected(err) {
+			code = "oauth_paste_rejected"
 		}
-		overrideTenant = canon
-	}
-
-	sess, reason := s.oauthSessions.acquire(state, time.Now())
-	if reason != "" {
-		status := http.StatusNotFound
-		msg := "OAuth session not found or already completed. Start a new login."
-		if reason == "expired" {
-			status = http.StatusGone
-			msg = "OAuth login session expired (10 min limit). Generate a new login link."
-		} else if reason == "in_flight" {
-			status = http.StatusConflict
-			msg = "OAuth token exchange is already in progress."
-		}
-		writeOpenAIError(w, status, "oauth_session_"+reason, "invalid_request_error", msg)
+		writeOpenAIError(w, http.StatusBadRequest, code, "invalid_request_error", err.Error())
 		return
 	}
+	writeJSON(w, http.StatusOK, s.webLoginView(l))
+}
 
-	consumed := false
-	defer func() {
-		s.oauthSessions.release(state, consumed)
-	}()
-
-	tenantURL := sess.tenantURL
-	if overrideTenant != "" {
-		tenantURL = overrideTenant
-	}
-
-	tr, err := netproxy.NewTransport(nil, sess.effProxy)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_proxy", "invalid_request_error", err.Error())
+// handleAdminOAuthCancel ends a login ({"login_id"}).
+func (s *Server) handleAdminOAuthCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
 		return
 	}
-	hc := &http.Client{Transport: tr, Timeout: 25 * time.Second}
-
-	exCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-	defer cancel()
-	tok, err := cli.ExchangeAuthCode(exCtx, hc, sess.oidcBase, sess.clientID, sess.clientSecret, sess.redirectURI, code, sess.codeVerifier, sess.effProxy)
-	if err != nil {
-		log.Printf("[admin] oauth token exchange failed region=%s: %v", sess.region, err)
-		writeOpenAIError(w, http.StatusBadGateway, "oauth_exchange_failed", "api_error", err.Error())
+	var req struct {
+		LoginID string `json:"login_id"`
+	}
+	if err := decodeStrictJSON(r, 4096, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 		return
 	}
-
-	acctID := sess.accountID
-	if acctID == "" {
-		acctID = "social-" + randomOAuthHex(6)
-	}
-	expiresIn := tok.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600
-	}
-	now := time.Now().Unix()
-	acct := auth.Account{
-		ID:                    acctID,
-		ProxyURL:              sess.proxyURL,
-		TenantURL:             tenantURL,
-		IssuerURL:             sess.issuerURL,
-		Region:                sess.region,
-		ClientID:              sess.clientID,
-		ClientSecret:          sess.clientSecret,
-		ClientSecretExpiresAt: float64(sess.clientSecretExpiresAt),
-		AccessToken:           tok.AccessToken,
-		AccessTokenExpiry:     float64(now + expiresIn),
-		RefreshToken:          tok.RefreshToken,
-	}
-
-	added, updated, err := auth.UpsertAccounts(s.conf().AccountsDir, []auth.Account{acct})
-	if err != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, "save_account_failed", "api_error", fmt.Sprintf("Failed to persist account: %v", err))
+	l := s.webLogins.get(req.LoginID)
+	if l == nil {
+		writeOpenAIError(w, http.StatusNotFound, "oauth_login_not_found", "invalid_request_error", "This login has ended or was never started.")
 		return
 	}
-	if _, err := s.ReloadAccounts(); err != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, "reload_failed", "api_error", fmt.Sprintf("Saved account but reload failed: %v", err))
-		return
-	}
-	consumed = true
-
-	// Best-effort usage + identity probes to immediately populate quota & email/name on the new card.
-	usageOK := false
-	usageNote := ""
-	uCtx, uCancel := context.WithTimeout(r.Context(), 5*time.Second)
-	rawUsage, uErr := s.manager.FetchUsage(uCtx, acct)
-	uCancel()
-	if uErr == nil {
-		if q := quick.ParseQuota(rawUsage); q != nil {
-			s.store.UpdateQuota(acct.ID, q)
-			usageOK = true
-		}
-		if acct.Email == "" {
-			idCtx, idCancel := context.WithTimeout(r.Context(), 6*time.Second)
-			_ = s.manager.FetchIdentity(idCtx, acct)
-			idCancel()
-		}
-	} else {
-		usageNote = uErr.Error()
-	}
-
-	var statusSnap auth.AccountStatus
-	for _, st := range s.store.Statuses() {
-		if st.ID == acct.ID {
-			statusSnap = st
-			break
-		}
-	}
-	log.Printf("[admin] web oauth login succeeded account=%s added=%v updated=%v usage_ok=%v usage_note=%q", acct.ID, added, updated, usageOK, usageNote)
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     "ok",
-		"account":    statusSnap,
-		"added":      added,
-		"updated":    updated,
-		"usage_ok":   usageOK,
-		"usage_note": usageNote,
-	})
+	l.flow.Close()
+	writeJSON(w, http.StatusOK, s.webLoginView(l))
 }
 
 // handleAdminAccountImport stores pasted JSON and uploaded files, each a
