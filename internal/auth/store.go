@@ -922,7 +922,12 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 		return Account{}, fmt.Errorf("account %s cannot refresh: missing client_id/client_secret/refresh_token", id)
 	}
 
-	refreshed, err := s.doOIDCRefresh(ctx, snap)
+	// The refresh outlives the request that needed it: a client leaving must
+	// not fail it (and cool the account down), nor abandon a refresh token
+	// AWS may already have rotated.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := s.doOIDCRefresh(rctx, snap)
+	cancel()
 	if err != nil {
 		s.mu.Lock()
 		if curRT, ok := s.runtime[id]; ok {
@@ -970,6 +975,10 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	}
 	return out, nil
 }
+
+// refreshTimeout bounds one OIDC token refresh, detached from the request
+// that asked for it.
+const refreshTimeout = 25 * time.Second
 
 // MarkCooldown puts an account on temporary cooldown with a generic reason.
 func (s *Store) MarkCooldown(id string, d time.Duration, reason string) {

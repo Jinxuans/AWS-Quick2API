@@ -96,6 +96,31 @@ func TestStoreConcurrentRefreshAndPersist(t *testing.T) {
 	}
 }
 
+// A forced refresh finishes even when the request that asked for it is
+// cancelled mid-refresh: a departing client must not fail it.
+func TestStoreRefreshSurvivesCancelledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "aoa_fresh", "refreshToken": "aor_rotated", "expiresIn": 3600})
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, `{"accounts":[{"id":"acc-1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",`+
+		`"client_id":"cid","client_secret":"csec","access_token":"aoa_old","access_token_expiry":2000000000,"refresh_token":"aor_old"}]}`)
+	store, err := NewStore(dir, 10*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.oidcBaseURL = srv.URL
+	acct, err := store.EnsureFresh(ctx, "acc-1", true)
+	if err != nil || acct.AccessToken != "aoa_fresh" || acct.RefreshToken != "aor_rotated" {
+		t.Fatalf("refresh = %+v, %v; want the new tokens despite the cancelled request", acct, err)
+	}
+}
+
 func TestStorePerAccountProxyIsolationAndValidation(t *testing.T) {
 	dir := t.TempDir()
 
