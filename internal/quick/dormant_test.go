@@ -231,8 +231,9 @@ func TestDeleteForDeadSocketGoesOutOnAnotherSocket(t *testing.T) {
 	})
 }
 
-// Dormant sessions cannot be reattached after a restart; shutdown deletes them
-// even when no pooled socket is left to carry the delete.
+// Without a session state file nothing can be resumed after a restart;
+// shutdown deletes dormant sessions even when no pooled socket is left to
+// carry the delete.
 func TestShutdownDeletesDormantSessions(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)

@@ -27,6 +27,14 @@ type sessionEntry struct {
 	lastUsed time.Time
 }
 
+// resumable reports a pooled session worth keeping without its socket. A
+// one-shot session is not worth it; Quick cannot route pending tool results
+// through a new socket; a branch is never reattached, as deleting it would
+// leave its root behind.
+func (e *sessionEntry) resumable() bool {
+	return e.evictable && !e.oneShot && e.conv.thread != "" && !e.conv.branched()
+}
+
 // SetSessionTTL configures how long an idle cloud conversation is kept for
 // reuse. Expired conversations are closed and their virtual device removed.
 func (m *Manager) SetSessionTTL(ttl time.Duration) {
@@ -247,6 +255,9 @@ func (m *Manager) takeSession(key, accountID string) *sessionEntry {
 		return nil
 	}
 	delete(m.sessions, key)
+	// A session serving a turn must not be resumed after a crash: Quick may
+	// already hold a user message the gateway never recorded.
+	m.kickState()
 	if entry.accountID != accountID || entry.conv.closed.Load() {
 		if entry.accountID == accountID {
 			entry.conv.close("stale")
@@ -284,6 +295,7 @@ func (c *conversation) publishSession(key string, evictable, oneShot bool) {
 		}
 	}
 	m.sessionsMu.Unlock()
+	m.kickState()
 	if superseded != nil {
 		superseded.close("superseded")
 	}
@@ -326,9 +338,12 @@ func (m *Manager) cleanupSessions() {
 
 // closeSessions closes every pooled conversation and waits, bounded, for their
 // temporary devices to be removed so a restart leaves nothing registered.
-// Dormant sessions cannot be reattached after a restart, so they are deleted
-// first, over the pooled sockets or, briefly, a fresh one per account.
+// With the session state file, resumable pooled sessions go dormant and every
+// dormant session is saved for the next process; everything else is deleted,
+// over its own socket, a pooled one or, briefly, a fresh one per account.
+// Deletes that do not go out within the bound are saved too.
 func (m *Manager) closeSessions() {
+	persist := m.stateEnabled() && m.dormancyTTL() > 0
 	m.forksMu.Lock()
 	settling := make([]*conversation, 0, len(m.settlingConvs))
 	for c := range m.settlingConvs {
@@ -338,31 +353,41 @@ func (m *Manager) closeSessions() {
 	for _, c := range settling {
 		c.close("shutdown")
 	}
-	m.dormantMu.Lock()
-	dormant := m.dormant
-	m.dormant = make(map[string]*dormantSession)
-	m.dormantMu.Unlock()
-	for _, rec := range dormant {
-		m.queueDelete(rec.accountID, rec.thread)
+	if !persist {
+		m.dormantMu.Lock()
+		dormant := m.dormant
+		m.dormant = make(map[string]*dormantSession)
+		m.dormantMu.Unlock()
+		for _, rec := range dormant {
+			m.queueDelete(rec.accountID, rec.thread)
+		}
+	}
+	// Sessions that cannot be resumed leave the pool first and delete
+	// themselves; the kept ones stay pooled so their sockets can carry the
+	// queued deletes.
+	var closing []*sessionEntry
+	m.sessionsMu.Lock()
+	for key, entry := range m.sessions {
+		if !persist || !entry.resumable() || entry.conv.closed.Load() {
+			closing = append(closing, entry)
+			delete(m.sessions, key)
+		}
+	}
+	m.sessionsMu.Unlock()
+	for _, entry := range closing {
+		m.drainDeletes(entry.accountID, entry.conv)
+		entry.conv.close("shutdown")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	m.flushDeletes(ctx, 0)
 	cancel()
-	m.dormantMu.Lock()
-	left := 0
-	for _, list := range m.pendingDeletes {
-		left += len(list)
-	}
-	m.dormantMu.Unlock()
-	if left > 0 {
-		log.Printf("[quick-ws] shutdown: %d cloud sessions could not be deleted without a live socket", left)
-	}
 	m.sessionsMu.Lock()
-	sessions := m.sessions
+	kept := m.sessions
 	m.sessions = make(map[string]*sessionEntry)
 	m.sessionsMu.Unlock()
-	for _, entry := range sessions {
-		entry.conv.close("shutdown")
+	for key, entry := range kept {
+		m.recordDormant(entry.conv, key, "shutdown")
+		entry.conv.closeKeep("shutdown")
 	}
 	drained := make(chan struct{})
 	go func() {
@@ -373,6 +398,18 @@ func (m *Manager) closeSessions() {
 	case <-drained:
 	case <-time.After(6 * time.Second):
 		log.Printf("[quick-ws] shutdown: temporary device cleanup still running")
+	}
+	m.dormantMu.Lock()
+	left := 0
+	for _, list := range m.pendingDeletes {
+		left += len(list)
+	}
+	m.dormantMu.Unlock()
+	if m.stateEnabled() {
+		m.SaveSessionState()
+		log.Printf("[quick-ws] shutdown: saved %d dormant sessions and %d pending deletes for the next start", m.DormantSessions(), left)
+	} else if left > 0 {
+		log.Printf("[quick-ws] shutdown: %d cloud sessions could not be deleted without a live socket", left)
 	}
 }
 

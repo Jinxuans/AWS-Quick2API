@@ -81,6 +81,10 @@ type Config struct {
 	// daily. Accounts an admin restored in the console are left alone. On by
 	// default; set false to leave accounts' skills as they are.
 	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
+	// SessionStateFile keeps the cloud sessions a restart can resume. Empty
+	// derives a name from the first listen address, so instances on
+	// different ports in one directory never share a file.
+	SessionStateFile string `yaml:"session_state_file"`
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -295,6 +299,24 @@ func (c Config) ContentRetention() time.Duration {
 // SessionTTL is how long an idle cloud conversation keeps its socket.
 func (c Config) SessionTTL() time.Duration {
 	return time.Duration(c.SessionTTLSec) * time.Second
+}
+
+// SessionStatePath is the session state file: session_state_file, or one
+// named after the first listen address.
+func (c Config) SessionStatePath() string {
+	if path := strings.TrimSpace(c.SessionStateFile); path != "" {
+		return path
+	}
+	name := "session_state"
+	if len(c.ListenAddrs) > 0 {
+		name += "_" + strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '.' || r == '-' {
+				return r
+			}
+			return '_'
+		}, c.ListenAddrs[0])
+	}
+	return name + ".json"
 }
 
 // QuotaRefreshInterval is how often each account's quota is re-measured in

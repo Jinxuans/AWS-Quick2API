@@ -327,6 +327,11 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	conv.req.Store(req.RequestID)
 	m.liveConvs.Add(1)
+	if opts.resume != nil {
+		// The dormant record is gone from the table; until the socket
+		// closes, the state file lists the session through this socket.
+		m.trackLive(conv)
+	}
 	go conv.readLoop()
 	go conv.pingLoop(m.heartbeat)
 	// Nothing is attached to the thread yet, and a reattach dial must keep the
@@ -722,7 +727,10 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		c.closed.Store(true)
 		close(c.stop)
 		c.slot.markClosing()
-		if deleteSession && c.mgr != nil && c.mgr.deleteSession && reason != "shutdown" {
+		if c.mgr != nil {
+			c.mgr.untrackLive(c)
+		}
+		if deleteSession && c.mgr != nil && c.mgr.deleteSession {
 			// Deleting the root deletes every branch of it too.
 			root := c.rootThread()
 			if isClosed(c.done) || c.writeDelete(root) != nil {
@@ -1025,8 +1033,12 @@ func (c *conversation) store(ctx context.Context, method, path string, body any)
 }
 
 // attachSession binds the freshly created thread to the socket so later turns
-// and imported history land in the same incognito session.
+// and imported history land in the same incognito session. From then on the
+// session state file lists the session.
 func (c *conversation) attachSession() error {
+	if c.mgr != nil {
+		c.mgr.trackLive(c)
+	}
 	return c.write(map[string]any{
 		"type": "session_connect",
 		"payload": map[string]any{

@@ -135,6 +135,19 @@ type Manager struct {
 	// session is closed instead of kept for a branch.
 	settleWait time.Duration
 
+	// liveMu guards live: the conversations holding a cloud session,
+	// pooled or serving a turn (state.go).
+	liveMu sync.Mutex
+	live   map[*conversation]struct{}
+	// stateMu guards the session state file (state.go): its path, "" when
+	// disabled, and the bytes written last.
+	stateMu   sync.Mutex
+	statePath string
+	stateLast []byte
+	stateKick chan struct{}
+	// stateDone closes when the state writer exits.
+	stateDone chan struct{}
+
 	janitorStop chan struct{}
 	closeOnce   sync.Once
 }
@@ -176,6 +189,9 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		forks:          make(map[string]forkPoint),
 		settlingConvs:  make(map[*conversation]struct{}),
 		settleWait:     defaultSettleWait,
+		live:           make(map[*conversation]struct{}),
+		stateKick:      make(chan struct{}, 1),
+		stateDone:      make(chan struct{}),
 		janitorStop:    make(chan struct{}),
 	}
 	go m.janitor()
@@ -223,11 +239,18 @@ func (m *Manager) getIdleTimeout() time.Duration {
 	return m.idleTimeout
 }
 
-// Close ends every pooled and dormant conversation and removes their temporary
-// devices.
+// Close ends every pooled conversation and removes their temporary devices.
+// With the session state file enabled, resumable sessions are kept for the
+// next process and the file is written last; otherwise every cloud session
+// is deleted.
 func (m *Manager) Close() {
-	m.closeOnce.Do(func() { close(m.janitorStop) })
-	m.closeSessions()
+	m.closeOnce.Do(func() {
+		close(m.janitorStop)
+		if m.stateEnabled() {
+			<-m.stateDone
+		}
+		m.closeSessions()
+	})
 }
 
 // ActiveConnections returns the number of live conversation WebSockets,

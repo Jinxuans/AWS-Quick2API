@@ -82,7 +82,7 @@ func (m *Manager) DormantSessions() int {
 func (m *Manager) retire(entry *sessionEntry, key, reason string) {
 	c := entry.conv
 	c.slot.markClosing()
-	if entry.oneShot || !entry.evictable || m.dormancyTTL() <= 0 || c.thread == "" || c.branched() {
+	if !entry.resumable() || m.dormancyTTL() <= 0 {
 		go c.close(reason)
 		return
 	}
@@ -203,16 +203,23 @@ func (m *Manager) dropDormant(accountID string) {
 // could not send it. Only a live socket can delete a session: Quick's REST
 // DELETE leaves it in place.
 func (m *Manager) queueDelete(accountID, thread string) {
+	m.queueDeleteSince(accountID, thread, time.Now())
+}
+
+// queueDeleteSince queues a delete that has waited since since; it reports
+// whether the delete was queued.
+func (m *Manager) queueDeleteSince(accountID, thread string, since time.Time) bool {
 	if !m.deleteSession || thread == "" || accountID == "" {
-		return
+		return false
 	}
 	m.dormantMu.Lock()
 	list := m.pendingDeletes[accountID]
 	if len(list) >= maxPendingDeletes {
 		list = list[1:]
 	}
-	m.pendingDeletes[accountID] = append(list, pendingDelete{thread: thread, since: time.Now()})
+	m.pendingDeletes[accountID] = append(list, pendingDelete{thread: thread, since: since})
 	m.dormantMu.Unlock()
+	return true
 }
 
 // drainDeletes sends the account's queued deletes over conv; whatever conv

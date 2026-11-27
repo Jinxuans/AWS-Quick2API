@@ -232,7 +232,10 @@
 - 拨号失败（例如名额满）时，休眠记录放回原处，下次还能接回。
 - 休眠超过 `dormant_ttl_sec`（默认 1800 s）后排队删除；每个账号最多保留 32 个休眠会话。
 - 粘性路由的 TTL 延长到 `session_ttl + dormant_ttl`，确保续接的请求被路由回持有休眠会话的账号。
-- 进程关闭时先删除所有休眠会话：优先用池内 socket，账号没有池内 socket 时临时开一个，整个过程最多 5 s。池内热会话的关闭行为不变（`shutdown` 不删除）。
+- 进程关闭与重启（2026-11-27 起）：会话状态写入 `session_state_file`（默认按第一个监听地址命名）。池里空闲、可续接的会话记为休眠，休眠会话原样保存；其他会话（处理中、一次性、有待回传工具结果、分支）记为待删除。会话池每有变化，后台最多每秒写一次；一轮开始时立即写一次，所以进程在一轮中途被强制结束，这个会话也只会被删除，不会在 Quick 多出一条网关没记下的 user 消息后被接回。
+  - 正常关闭：先在收到信号时写一次；然后不可续接的会话在自己的 socket 上删除，可续接的转为休眠（关 socket、注销设备、保留云端会话），最后再写一次。没有可写的状态文件时，关闭时删除全部云端会话，不再留下孤儿会话。
+  - 启动：读回状态文件，休眠记录和对应的粘性路由一并恢复（休眠原因为 `restart`）；超过 `dormant_ttl_sec` 或账号已禁用的记录改为删除，账号已不存在的记录丢弃。接回校验沿用"消息数不少于"。
+  - 实机验证（2026-11-27 18:49–18:51，`tmp/e2e/restart.sh`，18092 端口单独实例，quick-haiku-5.5）：两轮对话后状态文件记下 1 个休眠会话（user 消息 2 条）；`taskkill /F` 强制结束，临时设备没有注销；重启后恢复 1 个休眠会话，第 3 轮走 `reattach / dormant / restart`，同一 thread，首字 5.1 s，缓存写 99（前两轮各约 25.7k），暗号答对。强制结束后留在 Quick 的旧设备不影响用同一 outpostId 接回。
 - `InvalidateConn`（401、刷新 token、账号移除或代理变更）会丢弃该账号的休眠会话，并在该账号仍可用的 socket 上删除它们。
 
 ### 10.4 配置
@@ -243,6 +246,7 @@
 | `max_connections_per_account` | 5 | 每账号 Quick 连接上限 |
 | `dormant_ttl_sec` | 1800 | 休眠会话可接回时长；`< 0` 关闭休眠 |
 | `queue_wait_sec` | 60 | 全部账号满时排队时长；`< 0` 不排队 |
+| `session_state_file` | `""`（按监听地址命名） | 重启后接回会话用的状态文件 |
 
 ### 10.5 验证
 
@@ -256,7 +260,10 @@
 | `TestQuickConnectionLimitRetiresIdleSession` | Quick 报超限 → 下调上限 → 空闲会话转休眠 → 新请求成功；该会话之后能接回 |
 | `TestHeadroomRetiresOneShotSessionFirst` | 名额压力下先退役一次性会话（删除，不休眠），关闭时发了 close 帧 |
 | `TestDeleteForDeadSocketGoesOutOnAnotherSocket` | 处理中途断开的 socket 的删除改在另一个 socket 上发送 |
-| `TestShutdownDeletesDormantSessions` | 关闭进程时删除休眠会话，即使已没有池内 socket |
+| `TestShutdownDeletesDormantSessions` | 没有状态文件时，关闭进程删除休眠会话和池内会话，即使已没有池内 socket |
+| `TestRestartResumesSavedSessions` | 正常关闭后重启：池内会话保存为休眠，新进程用原 outpostId 接回，只发新一轮、不导入、不删除 |
+| `TestKilledProcessResumesIdleAndDeletesBusySessions` | 强制结束（不走关闭流程）：空闲会话按最近一次写入接回；正在处理的会话被删除，下一轮导入 |
+| `TestRestoreDropsExpiredAndDisabledSessions` | 过期和账号已禁用的记录改为删除，账号已不存在的记录丢弃 |
 | `TestRequestQueuesForFreeConnection`（server） | 唯一账号的连接全忙时请求排队等待，最终两个请求都成功 |
 
 实机冒烟（2026-11-23 19:18–19:24）：单独启动一个网关实例，只配 `social-a39bd9ba379a`，`session_ttl_sec: 15`；

@@ -7,6 +7,7 @@ accounts.json.lock
 api_key.txt
 *.local.json
 .env
+session_state*.json
 .env.*
 
 # Request logs

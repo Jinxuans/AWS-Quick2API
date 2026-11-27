@@ -128,6 +128,12 @@ func main() {
 	manager.SetMaxSessionsPerAccount(cfg.MaxSessionsPerAccount)
 	manager.SetMaxConnectionsPerAccount(cfg.MaxConnectionsPerAccount)
 	manager.SetDormantTTL(cfg.DormantTTL())
+	statePath := cfg.SessionStatePath()
+	restored, pendingDeletes, err := manager.EnableSessionState(statePath)
+	if err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
+	}
+	log.Printf("[quick2api] session state: %s (restored %d dormant sessions, %d pending deletes)", statePath, restored, pendingDeletes)
 	defer manager.Close()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -203,6 +209,9 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	log.Printf("[quick2api] received signal %s, shutting down...", sig)
+	// Save first: draining requests can outlast the time Windows gives a
+	// closing console window.
+	manager.SaveSessionState()
 	bgCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
