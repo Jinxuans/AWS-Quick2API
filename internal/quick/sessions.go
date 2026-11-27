@@ -630,7 +630,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			send(StreamEvent{Kind: "complete"})
 			return
 		}
-		fail(errors.New("Quick cloud completed with an empty reply"))
+		fail(emptyReply())
 		return
 	}
 	if c.branchPending {

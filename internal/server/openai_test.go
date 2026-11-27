@@ -298,6 +298,23 @@ func TestServeSSEKeepAliveAndPostHeaderEmptyStream(t *testing.T) {
 	}
 }
 
+// A turn whose client left closes its events without a word, as its sends
+// race the cancelled context: that is the client going, not an empty reply
+// to blame on the account.
+func TestPumpTurnReportsDepartedClientNotEmptyStream(t *testing.T) {
+	srv := newTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	events := make(chan quick.StreamEvent)
+	close(events)
+	w := httptest.NewRecorder()
+	dir := srv.pumpTurn(ctx, cancel, "chatcmpl-gone", auth.Account{ID: "t1"}, nil, events, true, true, true,
+		newChatJSONSink(w, "chatcmpl-gone", 1700000000, "quick-opus-5.5"), nil)
+	if dir.status != "client_gone" || dir.httpStatus != 499 || w.Body.Len() != 0 {
+		t.Fatalf("directive = %+v body=%q, want client_gone 499 and no response", dir, w.Body.String())
+	}
+}
+
 func TestAdminReloadProxyProbeAndResetCooldown(t *testing.T) {
 	srv := newTestServer(t)
 
@@ -857,7 +874,7 @@ func (s *Server) serveSSE(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil)
+	return s.pumpTurn(context.Background(), cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil)
 }
 
 func (s *Server) serveNonStreaming(
@@ -873,5 +890,5 @@ func (s *Server) serveNonStreaming(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatJSONSink(w, id, created, model), nil)
+	return s.pumpTurn(context.Background(), cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatJSONSink(w, id, created, model), nil)
 }

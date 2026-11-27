@@ -40,6 +40,7 @@ type turnSink interface {
 // first reply output reached the sink, so time to first token counts what the
 // client saw rather than text the stop filter still holds back.
 func (s *Server) pumpTurn(
+	ctx context.Context,
 	cancel context.CancelFunc,
 	req string,
 	acct auth.Account,
@@ -205,6 +206,17 @@ finalize:
 		reason = "stop_sequence"
 	}
 	if !emitted && !hitStop {
+		// The turn stops sending once its context ends, sometimes before it
+		// could say why: report the end of the request, not an empty reply.
+		// (All 39 production empty_stream failures were clients that left.)
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(), usage: lastUsage, toolCalls: tools}
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			const message = "Quick cloud reply did not finish within the request timeout"
+			sink.Fail(http.StatusGatewayTimeout, "request_timeout", message)
+			return retryDirective{status: "request_timeout", httpStatus: http.StatusGatewayTimeout, errMsg: message, usage: lastUsage, toolCalls: tools}
+		}
 		const message = "Upstream Quick completed with empty response."
 		sink.Fail(http.StatusBadGateway, "empty_stream", message)
 		return retryDirective{status: "empty_stream", httpStatus: http.StatusBadGateway, errMsg: message, usage: lastUsage, toolCalls: tools}
@@ -379,7 +391,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		// JSON sink replaces this with the turn's own report.
 		model := s.served.lookup(acct.Region, opts.target.AgentMode, opts.modelEcho)
 		sink := retryAfterSink{turnSink: opts.newSink(out, id, created, model), s: s, out: out}
-		directive := s.pumpTurn(cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
+		directive := s.pumpTurn(turnCtx, cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
 		cancel()
 		rl.attemptDone(directive)
 		s.served.record(acct.Region, opts.target.AgentMode, directive.usage)

@@ -61,6 +61,12 @@ func skillPreloadMissing(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "skill_preload_missing", Msg: message, Retryable: true}
 }
 
+// emptyReply is a turn Quick completed without any reply content; a fresh
+// session usually answers.
+func emptyReply() *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "empty_reply", Msg: "Quick cloud completed with an empty reply", Retryable: true}
+}
+
 // connectionLimit is an account whose Quick connections are all in use, by
 // this gateway or by another client of the same account.
 func connectionLimit(message string) *UpstreamError {
