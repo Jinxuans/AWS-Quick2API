@@ -3,6 +3,8 @@ package quick
 import (
 	"errors"
 	"testing"
+
+	"quick2api/internal/chat"
 )
 
 func frame(kind string, payload map[string]any) inbound {
@@ -116,5 +118,39 @@ func TestReplySeparatesTextAroundBuiltInTools(t *testing.T) {
 	}
 	if blocks := tr.blocks(); len(blocks) != 1 || blocks[0].Text != want {
 		t.Fatalf("recorded reply = %+v, want the text the client received", blocks)
+	}
+}
+
+// A reply of only invisible characters reaches neither the client nor the
+// recorded history, so the turn ends as an empty reply; leading blanks before
+// visible text still arrive with it.
+func TestReplyHoldsInvisibleOnlyText(t *testing.T) {
+	run := func(deltas ...string) (string, []chat.Block) {
+		tr := newReplyTranslator("smart", "", nil)
+		var text, full string
+		for _, delta := range deltas {
+			full += delta
+			events, _, err := tr.ingest(frame("text_delta", map[string]any{"delta": delta}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				text += event.Text
+			}
+		}
+		events, done, err := tr.ingest(frame("message_complete", map[string]any{"text": full}))
+		if err != nil || !done {
+			t.Fatalf("message_complete: done=%v err=%v", done, err)
+		}
+		for _, event := range events {
+			text += event.Text
+		}
+		return text, tr.blocks()
+	}
+	if text, blocks := run("\u200b", "\n \u200d"); text != "" || len(blocks) != 0 {
+		t.Fatalf("invisible reply = %q, blocks %+v; want nothing", text, blocks)
+	}
+	if text, blocks := run("\u200b\n", "Hi"); text != "\u200b\nHi" || len(blocks) != 1 || blocks[0].Text != text {
+		t.Fatalf("reply = %q, blocks %+v; want the held blanks before the text", text, blocks)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"quick2api/internal/chat"
 )
@@ -36,6 +37,10 @@ type replyTranslator struct {
 	// toolGap is set when Quick ran one of its own tools after text of this
 	// turn: the text that follows gets a paragraph break (see addText).
 	toolGap bool
+	// blank is client text with nothing visible in it (spaces, zero-width
+	// and other format characters) held until visible text follows, so a
+	// reply made only of it ends as an empty reply instead of a blank one.
+	blank string
 
 	// A multi-step turn sends one message_start…message_complete per step;
 	// every message_complete but the last carries continuation_expected.
@@ -335,8 +340,26 @@ func (t *replyTranslator) emit(raw string, finish bool) []StreamEvent {
 	if text == "" {
 		return nil
 	}
+	if t.visible == "" {
+		if invisible(text) {
+			t.blank += text
+			return nil
+		}
+		text, t.blank = t.blank+text, ""
+	}
 	t.visible += text
 	return []StreamEvent{{Kind: "text_delta", Text: text}}
+}
+
+// invisible reports text that shows nothing: whitespace, NUL and format
+// characters such as zero-width spaces.
+func invisible(text string) bool {
+	for _, r := range text {
+		if r != 0 && !unicode.IsSpace(r) && !unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseUsage(payload map[string]any) *TurnUsage {
