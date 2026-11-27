@@ -502,7 +502,14 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	send(StreamEvent{Kind: "sent", Frames: frames})
 
 	translator := newReplyTranslator(req.AgentMode, c.textPrefix, c.registry)
-	hardDeadline := time.NewTimer(turnTimeout)
+	// The reply may run as long as the request does (request_timeout_sec);
+	// a stall is the idle watchdog's to catch. The turn ends a moment before
+	// the request's deadline so its failure still reaches the client.
+	turnLimit := defaultTurnLimit
+	if deadline, ok := ctx.Deadline(); ok {
+		turnLimit = time.Until(deadline) - turnDeadlineMargin
+	}
+	hardDeadline := time.NewTimer(turnLimit)
 	defer hardDeadline.Stop()
 	idleAfter := c.mgr.getIdleTimeout()
 	var idleTimer *time.Timer
@@ -532,7 +539,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			c.leave(forkKey)
 			return
 		case <-hardDeadline.C:
-			fail(timedOut("Quick cloud reply timed out"))
+			fail(requestTimedOut("Quick cloud reply did not finish within the request timeout"))
 			return
 		case <-idleCh:
 			fail(timedOut(fmt.Sprintf("Quick cloud stalled with no events for %s", idleAfter)))
@@ -701,7 +708,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 // waitTurnComplete consumes a staging turn's acknowledgement.
 func (c *conversation) waitTurnComplete(ctx context.Context) error {
 	reply := newReplyTranslator("", "", nil)
-	timer := time.NewTimer(turnTimeout)
+	timer := time.NewTimer(stagingTurnTimeout)
 	defer timer.Stop()
 	for {
 		select {

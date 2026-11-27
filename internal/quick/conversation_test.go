@@ -601,6 +601,47 @@ func TestConversationMultiStepTurnEndsAtFinalMessage(t *testing.T) {
 	}
 }
 
+// A reply that keeps streaming runs until the request's own deadline, not a
+// fixed cap, and fails just before it so the client still hears why.
+func TestConversationTurnRunsUntilRequestDeadline(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
+		for range 30 {
+			if emitInnerFrame(ws, map[string]any{"type": "text_delta", "message_id": "m1", "payload": map[string]any{"delta": "."}}) != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), turnDeadlineMargin+800*time.Millisecond)
+	defer cancel()
+	events, _, err := manager.Turn(ctx, testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("write a lot")}, nil))
+	if err != nil {
+		t.Fatalf("turn failed to start: %v", err)
+	}
+	var text string
+	var failure *StreamEvent
+	for _, event := range collectEvents(t, events) {
+		switch event.Kind {
+		case "text_delta":
+			text += event.Text
+		case "error":
+			failure = &event
+		}
+	}
+	if text == "" {
+		t.Fatal("the reply streamed before the deadline must reach the client")
+	}
+	if failure == nil || failure.ErrorCode != "request_timeout" || failure.Retryable {
+		t.Fatalf("failure = %+v, want a non-retryable request_timeout delivered before the request ended", failure)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the turn must end before the request's deadline, while the client still listens")
+	}
+}
+
 func TestConversationImportsHistoryOnce(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)

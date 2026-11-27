@@ -28,7 +28,15 @@ const (
 	// gateway gates parts of the agent protocol on them.
 	appVersion  = "1.2.4308"
 	channelName = "prod"
-	turnTimeout = 180 * time.Second
+
+	// stagingTurnTimeout bounds the "OK" acknowledgement of one staged part.
+	stagingTurnTimeout = 180 * time.Second
+	// defaultTurnLimit bounds a turn whose context has no deadline; the HTTP
+	// layer always sets one from request_timeout_sec.
+	defaultTurnLimit = 10 * time.Minute
+	// turnDeadlineMargin is how long before the request's deadline a turn
+	// gives up, so the failure is sent while the client still listens.
+	turnDeadlineMargin = 2 * time.Second
 
 	// wsReadLimit admits one maximal event-stream message plus slack for a
 	// WebSocket message that also carries the start of the next frame.

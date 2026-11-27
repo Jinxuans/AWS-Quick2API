@@ -180,7 +180,7 @@ func (s *Server) pumpTurn(
 					}
 				}
 				status := http.StatusBadGateway
-				if code == "stream_idle_timeout" {
+				if code == "stream_idle_timeout" || code == "request_timeout" {
 					status = http.StatusGatewayTimeout
 				} else if code == "context_length_exceeded" {
 					status = http.StatusBadRequest

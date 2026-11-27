@@ -42,7 +42,7 @@ user_timezone: UTC
 # 会话关闭（空闲到期、出错、换账号）时是否删除上游临时会话。
 delete_session: true
 
-# 单次完整请求最大超时（秒）。
+# 单次完整请求最大超时（秒），也是一轮 Quick 回复最长可运行的时间；超时返回 504 request_timeout。
 request_timeout_sec: 600
 
 # 流式响应无新帧时的空闲超时（秒），< 0 关闭。

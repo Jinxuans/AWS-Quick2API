@@ -16,7 +16,7 @@ type UpstreamError struct {
 	Kind string
 	// Code is normalized: "stream_closed", "connect_failed", "connect_timeout",
 	// "delivery_failure", "service_overloaded", "service_error",
-	// "stream_idle_timeout", "frame_too_large", "auth_error",
+	// "stream_idle_timeout", "request_timeout", "frame_too_large", "auth_error",
 	// "context_overflow", "connection_limit", or Quick's own code when none of
 	// these applies.
 	Code string
@@ -46,6 +46,12 @@ func networkFailure(err error) *UpstreamError {
 // timedOut is a reply that stopped arriving.
 func timedOut(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "stream_idle_timeout", Msg: message}
+}
+
+// requestTimedOut is a reply still running when the request's time is up.
+// Not retryable: the request has no time left for another attempt.
+func requestTimedOut(message string) *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "request_timeout", Msg: message}
 }
 
 // connectionLimit is an account whose Quick connections are all in use, by
