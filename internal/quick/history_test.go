@@ -131,6 +131,39 @@ func TestHistoryDropsThinkingBlocks(t *testing.T) {
 	}
 }
 
+// omp 19.2 replays reasoning as a leading <thinking> text block; Quick's
+// content filter stops replies to histories that carry it, so import drops
+// it. Tags elsewhere in the text are kept, and a turn that was only replayed
+// reasoning imports like a reasoning-only turn.
+func TestHistoryDropsReplayedThinkingText(t *testing.T) {
+	messages := []chat.Message{
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "go"}}},
+		{Role: "assistant", Blocks: []chat.Block{
+			{Type: "text", Text: "<thinking>\nplan the read\n</thinking>\n\nreading"},
+			toolUse("t1", "read"),
+		}},
+		{Role: "user", Blocks: []chat.Block{toolResult("t1", "ok")}},
+		{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: "<thinking>only reasoning</thinking>"}}},
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "explain the tag"}}},
+		{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: "Wrap it as <thinking>x</thinking>."}}},
+		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "next"}}},
+	}
+	events, err := historyEvents(messages, "thread-1")
+	if err != nil {
+		t.Fatalf("history with replayed thinking failed to import: %v", err)
+	}
+	var contents []any
+	for _, event := range events {
+		if event["type"] == "message_assistant_complete" {
+			contents = append(contents, event["data"].(map[string]any)["full_content"])
+		}
+	}
+	want := []any{"reading", "Wrap it as <thinking>x</thinking>."}
+	if len(contents) != len(want) || contents[0] != want[0] || contents[1] != want[1] {
+		t.Fatalf("assistant contents = %q, want %q", contents, want)
+	}
+}
+
 // An image-only user turn has no replayable bytes; it keeps a marker instead
 // of being refused or vanishing from the transcript.
 func TestHistoryMarksImageOnlyUserTurn(t *testing.T) {

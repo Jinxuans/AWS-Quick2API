@@ -22,10 +22,11 @@ const historyImagePlaceholder = "[image attached earlier in this conversation]"
 // turn, and that turn's tool results precede its text. A history outside that
 // shape fails with an InvalidRequestError instead of being reordered or
 // trimmed, because a reshaped transcript changes what the model believes
-// happened. Two omissions are safe and kept: reasoning blocks, whose
-// signatures Quick cannot use, and image bytes, which exist only for the
-// current turn (tool-result images become "[image]"; runTurn attaches the
-// latest results' images to the continuation message).
+// happened. Two omissions are safe and kept: reasoning, whose signatures
+// Quick cannot use, including reasoning a client replays as a leading
+// <thinking> text block (see withoutReplayedThinking), and image bytes, which
+// exist only for the current turn (tool-result images become "[image]";
+// runTurn attaches the latest results' images to the continuation message).
 func historyEvents(messages []chat.Message, thread string) ([]map[string]any, error) {
 	if thread == "" {
 		return nil, fmt.Errorf("history import requires a session id")
@@ -174,7 +175,8 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 					// Reasoning signatures mean nothing to Quick, and an
 					// assistant image cannot be replayed.
 				case "text":
-					if block.Text != "" {
+					if text := withoutReplayedThinking(block.Text); text != "" {
+						block.Text = text
 						blocks = append(blocks, block)
 					}
 				case "tool_use":
@@ -233,6 +235,23 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 		return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %s has no tool_result; a fresh Quick session cannot resume another session's pending tool calls", unanswered()))
 	}
 	return events, nil
+}
+
+// withoutReplayedThinking drops a <thinking>…</thinking> block that opens an
+// assistant text: the form some clients (omp 19.2) give reasoning they cannot
+// send back as a reasoning item. With it in an imported assistant turn,
+// Quick's content filter stops the reply; replays of filtered sessions pass
+// once it is removed. Thinking tags anywhere else are the reply's own text.
+func withoutReplayedThinking(text string) string {
+	rest := strings.TrimLeft(text, " \t\r\n")
+	if !strings.HasPrefix(rest, "<thinking>") {
+		return text
+	}
+	end := strings.Index(rest, "</thinking>")
+	if end < 0 {
+		return text
+	}
+	return strings.TrimLeft(rest[end+len("</thinking>"):], " \t\r\n")
 }
 
 func identity(prefix, thread, value string) string {
