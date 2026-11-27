@@ -836,8 +836,10 @@ func anthropicUsage(usage *quick.TurnUsage) map[string]any {
 	if usage == nil {
 		return map[string]any{"input_tokens": 0, "output_tokens": 0}
 	}
+	// Anthropic's input_tokens excludes cached tokens; clients add the two
+	// cache fields to it for the prompt total.
 	report := map[string]any{
-		"input_tokens":  usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens,
+		"input_tokens":  usage.InputTokens,
 		"output_tokens": usage.OutputTokens,
 	}
 	if usage.CacheReadTokens > 0 {

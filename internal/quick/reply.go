@@ -24,9 +24,7 @@ type replyTranslator struct {
 	filter     *clientText
 	tools      []chat.Block
 
-	contextUsage *TurnUsage
-	totalOutput  int
-	hasUsage     bool
+	hasUsage bool
 
 	finished     bool
 	sawThinking  bool
@@ -111,7 +109,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		if usage == nil {
 			return nil, false, nil
 		}
-		t.addUsage(*usage)
+		t.hasUsage = true
 		return []StreamEvent{{Kind: "turn_usage", Usage: usage}}, false, nil
 	case "tool_call":
 		t.active = true
@@ -294,21 +292,6 @@ func paragraphBreak(prev, next string) string {
 		return "\n"
 	}
 	return "\n\n"
-}
-
-func (t *replyTranslator) addUsage(usage TurnUsage) {
-	t.contextUsage = &usage
-	t.totalOutput += usage.OutputTokens
-	t.hasUsage = true
-}
-
-func (t *replyTranslator) usage() *TurnUsage {
-	if !t.hasUsage {
-		return nil
-	}
-	report := *t.contextUsage
-	report.OutputTokens = t.totalOutput
-	return &report
 }
 
 func (t *replyTranslator) finishTools() { t.finished = true }

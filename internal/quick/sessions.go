@@ -486,6 +486,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			log.Printf("[quick-ws] attachment warning %s: %v", c.logTag(), err)
 		}
 		c.startPreloadWatch()
+		c.staged = nil
 		sent, err := c.sendTurn(ctx, req, text, attachments, edit)
 		if err != nil {
 			fail(err)
@@ -595,6 +596,12 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 					return
 				}
 				for _, translated := range events {
+					if translated.Kind == "turn_usage" && c.staged != nil {
+						merged := *translated.Usage
+						merged.add(*c.staged)
+						translated.Usage = &merged
+						c.staged = nil
+					}
 					if translated.Kind == "tool_use" {
 						if containsString(c.pending, translated.Tool.ID) {
 							fail(errors.New("Quick cloud repeated a pending tool call"))
@@ -767,7 +774,8 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 	return len(turns), nil
 }
 
-// waitTurnComplete consumes a staging turn's acknowledgement.
+// waitTurnComplete consumes a staging turn's acknowledgement, keeping its
+// usage in c.staged.
 func (c *conversation) waitTurnComplete(ctx context.Context) error {
 	reply := newReplyTranslator("", "", nil)
 	timer := time.NewTimer(stagingTurnTimeout)
@@ -790,7 +798,16 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 				case "message_start", "text_delta", "text_complete", "message_complete", "turn_usage", "usage_blocked", "rate_limited", "guardrail_blocked", "error",
 					"turn_ended", "turn_completed", "chat_complete",
 					"turn_aborted", "stream_truncated", "turn_failed", "session_error", "stream_error":
-					_, done, err := reply.ingest(event)
+					events, done, err := reply.ingest(event)
+					for _, ev := range events {
+						if ev.Kind != "turn_usage" {
+							continue
+						}
+						if c.staged == nil {
+							c.staged = &TurnUsage{}
+						}
+						c.staged.add(*ev.Usage)
+					}
 					if err != nil || done {
 						return err
 					}

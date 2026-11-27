@@ -203,8 +203,53 @@ func TestMessagesEndpointNonStreaming(t *testing.T) {
 		body.Content[0].Text != "Hello." || body.StopReason != "end_turn" {
 		t.Fatalf("unexpected message body: %s", response.Body.String())
 	}
-	if body.Usage.Input != 16 || body.Usage.Output != 3 || body.Usage.Cache != 5 {
+	if body.Usage.Input != 11 || body.Usage.Output != 3 || body.Usage.Cache != 5 {
 		t.Fatalf("unexpected usage: %+v", body.Usage)
+	}
+}
+
+// A prompt too large for one frame goes out as several user messages, each a
+// billed model call; the reply's usage counts all of them.
+func TestMessagesUsageCountsStagedPrompt(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	calls := 0
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		stub.mu.Lock()
+		calls++
+		stub.mu.Unlock()
+		_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Hello."}})
+		_ = emitGatewayFrame(ws, map[string]any{
+			"type":    "turn_usage",
+			"payload": map[string]any{"input_tokens": 2, "cache_read_tokens": 100, "cache_write_tokens": 40, "output_tokens": 3},
+		})
+		_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Hello."}})
+	}
+	system, _ := json.Marshal(strings.Repeat("Reference note line for the staging test.\n", 4000))
+	response := postJSONTo(t, srv, "/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"system":`+string(system)+`,
+		"messages":[{"role":"user","content":"hi"}]}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("messages failed: %d %s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Usage struct {
+			Input      int `json:"input_tokens"`
+			Output     int `json:"output_tokens"`
+			CacheRead  int `json:"cache_read_input_tokens"`
+			CacheWrite int `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	stub.mu.Lock()
+	n := calls
+	stub.mu.Unlock()
+	if n < 2 {
+		t.Fatalf("expected the prompt staged across several messages, got %d", n)
+	}
+	if u := body.Usage; u.Input != 2*n || u.CacheRead != 100*n || u.CacheWrite != 40*n || u.Output != 3*n {
+		t.Fatalf("usage of %d model calls: got %+v", n, u)
 	}
 }
 

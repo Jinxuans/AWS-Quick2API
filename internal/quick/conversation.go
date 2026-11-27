@@ -208,6 +208,9 @@ type conversation struct {
 	// forkKeys and settling are guarded by the manager's forksMu.
 	forkKeys []string
 	settling chan struct{}
+	// staged sums the usage of a staged prompt's earlier messages, each of
+	// which Quick answers with a model call; the turn's own report adds it.
+	staged *TurnUsage
 
 	// Diagnostics, owned by the goroutine running a turn: when the current
 	// turn started, its inbound frames, and the last permission answered on

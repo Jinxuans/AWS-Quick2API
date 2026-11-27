@@ -61,6 +61,17 @@ type TurnUsage struct {
 	ContextWindow    int     `json:"context_window"`
 }
 
+// add sums another model call's billed tokens and cost into u; the model and
+// context fields stay u's.
+func (u *TurnUsage) add(o TurnUsage) {
+	u.InputTokens += o.InputTokens
+	u.OutputTokens += o.OutputTokens
+	u.CacheReadTokens += o.CacheReadTokens
+	u.CacheWriteTokens += o.CacheWriteTokens
+	u.TotalTokens += o.TotalTokens
+	u.CostUSD += o.CostUSD
+}
+
 // StreamEvent represents a single normalized event delivered to a turn consumer.
 type StreamEvent struct {
 	Kind        string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start", "diagnostic"

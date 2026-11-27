@@ -388,9 +388,11 @@
     const step = plotW / data.length;
     const barW = Math.max(6, Math.min(18, step * 0.56));
 
+    // A bucket's tokens: input, cache read, cache write and output.
+    const bucketTokens = (d) => d.input_tokens + d.cache_read_tokens + d.cache_write_tokens + d.output_tokens;
     let maxVal = 0;
     for (const d of data) {
-      const v = mode === "requests" ? d.requests : (d.input_tokens + d.cache_read_tokens + d.output_tokens);
+      const v = mode === "requests" ? d.requests : bucketTokens(d);
       if (v > maxVal) maxVal = v;
     }
     if (maxVal === 0) maxVal = 1;
@@ -427,7 +429,7 @@
           }
         }
       } else {
-        const totalTok = d.input_tokens + d.cache_read_tokens + d.output_tokens;
+        const totalTok = bucketTokens(d);
         if (totalTok > 0) {
           const totalH = Math.max(2, (totalTok / maxVal) * plotH);
           const cacheH = d.cache_read_tokens > 0 ? (d.cache_read_tokens / totalTok) * totalH : 0;
@@ -457,11 +459,11 @@
     container.querySelectorAll(".chart-bar-bg").forEach((rect) => {
       rect.addEventListener("mouseenter", (e) => {
         const d = data[Number(rect.getAttribute("data-idx"))];
-        const totalTok = d.input_tokens + d.cache_read_tokens + d.output_tokens;
+        const totalTok = bucketTokens(d);
         tooltip.innerHTML = `
           <div class="mono" style="font-weight:600;margin-bottom:2px">${esc(d.label)}</div>
           <div class="mono">请求 ${fmtNum(d.requests)}${d.errors > 0 ? ` · 异常 ${fmtNum(d.errors)}` : ""}</div>
-          <div class="mono">Token ${fmtCompact(totalTok)}（缓存 ${fmtCompact(d.cache_read_tokens)} / 输出 ${fmtCompact(d.output_tokens)}）</div>
+          <div class="mono">Token ${fmtCompact(totalTok)}（缓存读 ${fmtCompact(d.cache_read_tokens)} / 缓存写 ${fmtCompact(d.cache_write_tokens)} / 输出 ${fmtCompact(d.output_tokens)}）</div>
         `;
         tooltip.classList.remove("hidden");
         positionTooltip(e, wrap, tooltip);

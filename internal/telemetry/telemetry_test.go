@@ -102,8 +102,11 @@ func TestMetricsRecordSnapshotAndReset(t *testing.T) {
 	if len(snap.ByModel) != 2 || len(snap.ByAccount) != 1 || len(snap.Hourly) != 24 {
 		t.Fatalf("unexpected breakdown lengths: models=%d accounts=%d hourly=%d", len(snap.ByModel), len(snap.ByAccount), len(snap.Hourly))
 	}
-	if snap.Hourly[23].Requests != 2 || snap.Hourly[23].Errors != 1 {
-		t.Fatalf("expected current hour bucket to hold 2 reqs / 1 err, got %+v", snap.Hourly[23])
+	if snap.Hourly[23].Requests != 2 || snap.Hourly[23].Errors != 1 || snap.Hourly[23].CacheWriteTokens != 2000 {
+		t.Fatalf("expected current hour bucket to hold 2 reqs / 1 err / 2000 cache writes, got %+v", snap.Hourly[23])
+	}
+	if a := snap.ByAccount[0]; a.CacheWriteTokens != 2000 || a.TotalTokens != 70250 {
+		t.Fatalf("account totals must count cache writes, got %+v", a)
 	}
 	if len(snap.Recent) != 2 || snap.Recent[0].ID != "req-2" || snap.Recent[1].ID != "req-1" {
 		t.Fatalf("expected recent newest-first order, got %+v", snap.Recent)

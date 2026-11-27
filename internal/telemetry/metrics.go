@@ -74,28 +74,30 @@ type ModelStats struct {
 
 // AccountUsageStats summarizes request and token activity handled by each pool account.
 type AccountUsageStats struct {
-	AccountID       string `json:"account_id"`
-	Requests        int64  `json:"requests"`
-	Success         int64  `json:"success"`
-	Errors          int64  `json:"errors"`
-	RateLimited     int64  `json:"rate_limited"`
-	InputTokens     int64  `json:"input_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	TotalTokens     int64  `json:"total_tokens"`
-	AvgLatencyMs    int64  `json:"avg_latency_ms"`
-	LastUsedAt      int64  `json:"last_used_at"`
+	AccountID        string `json:"account_id"`
+	Requests         int64  `json:"requests"`
+	Success          int64  `json:"success"`
+	Errors           int64  `json:"errors"`
+	RateLimited      int64  `json:"rate_limited"`
+	InputTokens      int64  `json:"input_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+	CacheReadTokens  int64  `json:"cache_read_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	TotalTokens      int64  `json:"total_tokens"`
+	AvgLatencyMs     int64  `json:"avg_latency_ms"`
+	LastUsedAt       int64  `json:"last_used_at"`
 }
 
 // HourlyBucket holds request and token aggregates for one clock hour.
 type HourlyBucket struct {
-	HourUnix        int64  `json:"hour_unix"`
-	Label           string `json:"label"`
-	Requests        int64  `json:"requests"`
-	Errors          int64  `json:"errors"`
-	InputTokens     int64  `json:"input_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
+	HourUnix         int64  `json:"hour_unix"`
+	Label            string `json:"label"`
+	Requests         int64  `json:"requests"`
+	Errors           int64  `json:"errors"`
+	InputTokens      int64  `json:"input_tokens"`
+	CacheReadTokens  int64  `json:"cache_read_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
 }
 
 // MetricsSnapshot is the JSON payload returned by GET /admin/metrics.
@@ -126,24 +128,26 @@ type modelAgg struct {
 }
 
 type accountAgg struct {
-	requests        int64
-	success         int64
-	errors          int64
-	rateLimited     int64
-	inputTokens     int64
-	outputTokens    int64
-	cacheReadTokens int64
-	totalLatencyMs  int64
-	lastUsedAt      int64
+	requests         int64
+	success          int64
+	errors           int64
+	rateLimited      int64
+	inputTokens      int64
+	outputTokens     int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	totalLatencyMs   int64
+	lastUsedAt       int64
 }
 
 type hourAgg struct {
-	hourUnix        int64
-	requests        int64
-	errors          int64
-	inputTokens     int64
-	cacheReadTokens int64
-	outputTokens    int64
+	hourUnix         int64
+	requests         int64
+	errors           int64
+	inputTokens      int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	outputTokens     int64
 }
 
 // Metrics collects in-memory gateway, model, account, and hourly traffic telemetry.
@@ -271,6 +275,7 @@ func (m *Metrics) Record(rec RequestRecord) {
 		aa.inputTokens += int64(rec.InputTokens)
 		aa.outputTokens += int64(rec.OutputTokens)
 		aa.cacheReadTokens += int64(rec.CacheReadTokens)
+		aa.cacheWriteTokens += int64(rec.CacheWriteTokens)
 		aa.totalLatencyMs += rec.LatencyMs
 		if rec.Timestamp > aa.lastUsedAt {
 			aa.lastUsedAt = rec.Timestamp
@@ -289,6 +294,7 @@ func (m *Metrics) Record(rec RequestRecord) {
 	}
 	hb.inputTokens += int64(rec.InputTokens)
 	hb.cacheReadTokens += int64(rec.CacheReadTokens)
+	hb.cacheWriteTokens += int64(rec.CacheWriteTokens)
 	hb.outputTokens += int64(rec.OutputTokens)
 
 	// Prune hourly buckets older than 48h to keep memory strictly bounded.
@@ -364,17 +370,18 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	accounts := make([]AccountUsageStats, 0, len(m.byAccount))
 	for id, a := range m.byAccount {
 		accounts = append(accounts, AccountUsageStats{
-			AccountID:       id,
-			Requests:        a.requests,
-			Success:         a.success,
-			Errors:          a.errors,
-			RateLimited:     a.rateLimited,
-			InputTokens:     a.inputTokens,
-			OutputTokens:    a.outputTokens,
-			CacheReadTokens: a.cacheReadTokens,
-			TotalTokens:     a.inputTokens + a.cacheReadTokens + a.outputTokens,
-			AvgLatencyMs:    safeAvg(a.totalLatencyMs, a.requests),
-			LastUsedAt:      a.lastUsedAt,
+			AccountID:        id,
+			Requests:         a.requests,
+			Success:          a.success,
+			Errors:           a.errors,
+			RateLimited:      a.rateLimited,
+			InputTokens:      a.inputTokens,
+			OutputTokens:     a.outputTokens,
+			CacheReadTokens:  a.cacheReadTokens,
+			CacheWriteTokens: a.cacheWriteTokens,
+			TotalTokens:      a.inputTokens + a.cacheReadTokens + a.cacheWriteTokens + a.outputTokens,
+			AvgLatencyMs:     safeAvg(a.totalLatencyMs, a.requests),
+			LastUsedAt:       a.lastUsedAt,
 		})
 	}
 	sort.Slice(accounts, func(i, j int) bool {
@@ -398,6 +405,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 			b.Errors = agg.errors
 			b.InputTokens = agg.inputTokens
 			b.CacheReadTokens = agg.cacheReadTokens
+			b.CacheWriteTokens = agg.cacheWriteTokens
 			b.OutputTokens = agg.outputTokens
 		}
 		hourly[i] = b
