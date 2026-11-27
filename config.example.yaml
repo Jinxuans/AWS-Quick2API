@@ -45,7 +45,7 @@ delete_session: true
 # 单次完整请求最大超时（秒），也是一轮 Quick 回复最长可运行的时间；超时返回 504 request_timeout。
 request_timeout_sec: 600
 
-# 流式响应无新帧时的空闲超时（秒），< 0 关闭。
+# 回复没有任何进展时的空闲超时（秒），< 0 关闭。Quick 的保活帧和其他会话的状态帧不算进展；Quick 自带工具运行期间不计时。
 stream_idle_timeout_sec: 120
 
 # 等待上游思考期间发送 SSE 心跳注释的间隔（秒），< 0 关闭。

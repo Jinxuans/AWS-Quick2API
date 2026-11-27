@@ -520,6 +520,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		idleCh = idleTimer.C
 		defer idleTimer.Stop()
 	}
+	var activity turnActivity
 	resetIdle := func() {
 		if idleTimer == nil {
 			return
@@ -529,6 +530,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			case <-idleTimer.C:
 			default:
 			}
+		}
+		if activity.toolRunning() {
+			// Quick's own tool runs silently; the request deadline bounds it.
+			return
 		}
 		idleTimer.Reset(idleAfter)
 	}
@@ -550,7 +555,9 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				fail(connectionLost("Quick cloud connection closed before the reply completed"))
 				return
 			}
-			resetIdle()
+			if activity.observe(batch) {
+				resetIdle()
+			}
 			called := false
 			for _, event := range batch {
 				c.noteInbound(event.kind)
@@ -667,6 +674,56 @@ func hasToolUse(message chat.Message) bool {
 	}
 	return false
 }
+
+// idleNoise names frames Quick sends whatever the turn is doing, many of them
+// about other sessions of the account: a keepalive about every 10 s, run and
+// task lists, titles. They are no sign the reply progresses; while they fed
+// the idle watchdog it never fired (none of 37 production timeouts).
+var idleNoise = map[string]bool{
+	"keepalive": true, "status": true, "runs_updated": true, "task_list_update": true,
+	"title_generated": true, "selected_spaces_list": true, "federate_auth_status": true,
+	"connected": true, "session_established": true, "feed_state_changed": true,
+	"marketplace_refresh_tick": true, "session_summary_updated": true, "session_sync": true,
+	"run_artifacts_saved": true, "usage_update": true,
+}
+
+// turnActivity is what one turn's idle watchdog counts as progress.
+type turnActivity struct {
+	// tools counts Quick's own tools started and not yet finished, by
+	// tool_id. Such a tool sends nothing while it runs (a 150 s script ran
+	// 165–188 s between frames), so the watchdog pauses while one does.
+	tools map[string]int
+}
+
+// observe records a batch of frames and reports whether any shows the reply
+// progressing.
+func (a *turnActivity) observe(batch []inbound) bool {
+	progress := false
+	for _, event := range batch {
+		if idleNoise[event.kind] {
+			continue
+		}
+		progress = true
+		id, _ := event.payload["tool_id"].(string)
+		switch event.kind {
+		case "tool_start":
+			if a.tools == nil {
+				a.tools = make(map[string]int)
+			}
+			a.tools[id]++
+		case "tool_result":
+			// A client tool's result arrives without its tool_start.
+			if a.tools[id] > 1 {
+				a.tools[id]--
+			} else {
+				delete(a.tools, id)
+			}
+		}
+	}
+	return progress
+}
+
+func (a *turnActivity) toolRunning() bool { return len(a.tools) > 0 }
 
 // sendTurn sends the new user turn, staging it across several frames only when
 // a single frame would exceed Quick's size limit. With edit the turn replaces

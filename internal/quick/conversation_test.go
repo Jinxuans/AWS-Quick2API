@@ -1444,6 +1444,56 @@ func TestConversationRetriesFreshSessionWithoutSkillPreload(t *testing.T) {
 	}
 }
 
+// Quick's keepalives (and other sessions' status frames) are not progress: a
+// reply that only gets them stalls into stream_idle_timeout. A built-in tool
+// that runs silently longer than the idle timeout does not.
+func TestConversationIdleWatchdogIgnoresKeepalivesButNotTools(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	manager.SetStreamIdleTimeout(300 * time.Millisecond)
+	quiet := func(ws *websocket.Conn, ticks int) {
+		for range ticks {
+			time.Sleep(100 * time.Millisecond)
+			if emitInnerFrame(ws, map[string]any{"type": "keepalive", "payload": map[string]any{}}) != nil ||
+				emitInnerFrame(ws, map[string]any{"type": "runs_updated", "payload": map[string]any{"thread_id": "other"}}) != nil {
+				return
+			}
+		}
+	}
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
+		if payload["text"] == "run a tool" {
+			_ = emitInnerFrame(ws, map[string]any{"type": "tool_start", "message_id": "m1", "payload": map[string]any{"tool_id": "t1", "tool_name": "run_python"}})
+			quiet(ws, 8)
+			_ = emitInnerFrame(ws, map[string]any{"type": "tool_result", "message_id": "m1", "payload": map[string]any{"tool_id": "t1", "status": "complete"}})
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "message_id": "m1", "payload": map[string]any{"text": "done"}})
+			return
+		}
+		// Keepalives until the gateway gives up on the turn.
+		quiet(ws, 40)
+	}
+	failure := func(text string) *StreamEvent {
+		t.Helper()
+		events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText(text)}, nil))
+		if err != nil {
+			t.Fatalf("%s: turn failed to start: %v", text, err)
+		}
+		for _, event := range collectEvents(t, events) {
+			if event.Kind == "error" {
+				return &event
+			}
+		}
+		return nil
+	}
+	started := time.Now()
+	if got := failure("stall"); got == nil || got.ErrorCode != "stream_idle_timeout" || time.Since(started) > 2*time.Second {
+		t.Fatalf("a reply fed only keepalives = %+v after %s, want stream_idle_timeout within the idle timeout", got, time.Since(started))
+	}
+	if got := failure("run a tool"); got != nil {
+		t.Fatalf("a silent built-in tool must not time out the turn: %+v", got)
+	}
+}
+
 // An unimportable history is the caller's error on every account: it is
 // refused before a connection is spent on it.
 func TestConversationRejectsUnimportableHistoryBeforeDialing(t *testing.T) {
