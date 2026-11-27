@@ -987,6 +987,25 @@ func TestConversationHeartbeatKeepsIdleSessionAlive(t *testing.T) {
 	}
 }
 
+// A pooled socket that still takes writes but delivers nothing (no pong, no
+// keepalive) is half open; it is given up within two heartbeats and a second.
+func TestConversationGivesUpSilentSocket(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	manager.heartbeat = 20 * time.Millisecond
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "hi"}})
+		// Stop reading: pings get no pong, as behind a dead NAT entry.
+		time.Sleep(3 * time.Second)
+	}
+	if text := runTextTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("hello")}, nil)); text != "hi" {
+		t.Fatalf("unexpected reply %q", text)
+	}
+	waitFor(t, "the silent socket to be given up", func() bool {
+		return manager.ActiveConnections() == 0
+	})
+}
+
 func TestConversationStopsGenerationWhenClientLeaves(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)

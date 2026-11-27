@@ -225,6 +225,9 @@ type conversation struct {
 	closeOnce sync.Once
 	// closed marks the socket unusable, either closed here or ended upstream.
 	closed atomic.Bool
+	// lastRead is when the socket last delivered anything, a pong included
+	// (unix nanoseconds); pingLoop gives up on a socket silent too long.
+	lastRead atomic.Int64
 }
 
 // dialOptions qualify a conversation dial.
@@ -345,6 +348,11 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		// closes, the state file lists the session through this socket.
 		m.trackLive(conv)
 	}
+	conv.lastRead.Store(time.Now().UnixNano())
+	ws.SetPongHandler(func(string) error {
+		conv.lastRead.Store(time.Now().UnixNano())
+		return nil
+	})
 	go conv.readLoop()
 	go conv.pingLoop(m.heartbeat)
 	// Nothing is attached to the thread yet, and a reattach dial must keep the
@@ -475,6 +483,7 @@ func (c *conversation) readLoop() {
 			}
 			return
 		}
+		c.lastRead.Store(time.Now().UnixNano())
 		if messageType != websocket.BinaryMessage || len(data) == 0 {
 			continue
 		}
@@ -669,11 +678,14 @@ func (c *conversation) write(frame map[string]any) error {
 }
 
 // pingLoop sends WebSocket and application pings until the conversation ends.
-// A failed write is the only reliable signal of a dead idle socket.
+// A write that fails ends a dead socket; a socket that still takes writes but
+// has delivered nothing (no pong, no keepalive) for two intervals is half
+// open, as when a NAT or proxy dropped it silently, and ends the same way.
 func (c *conversation) pingLoop(interval time.Duration) {
 	if interval <= 0 {
 		return
 	}
+	silentLimit := 2*interval + time.Second
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -683,9 +695,15 @@ func (c *conversation) pingLoop(interval time.Duration) {
 		case <-c.done:
 			return
 		case <-ticker.C:
-			if err := c.ping(); err != nil {
-				if c.mgr == nil || !c.mgr.socketLost(c, "ping_failed") {
-					c.close("ping_failed")
+			reason := ""
+			if time.Since(time.Unix(0, c.lastRead.Load())) > silentLimit {
+				reason = "pong_timeout"
+			} else if err := c.ping(); err != nil {
+				reason = "ping_failed"
+			}
+			if reason != "" {
+				if c.mgr == nil || !c.mgr.socketLost(c, reason) {
+					c.close(reason)
 				}
 				return
 			}
