@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -51,8 +52,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request anthropicRequest
-	if err := decodeJSONBody(r, s.conf().MaxBodyBytes(), &request); err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+	if err := decodeJSONBody(w, r, s.conf().MaxBodyBytes(), &request); err != nil {
+		writeAnthropicBodyError(w, err)
 		return
 	}
 	converted, err := parseAnthropicRequest(request)
@@ -95,9 +96,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Only POST is allowed.")
 		return
 	}
-	body, err := readBody(r, s.conf().MaxBodyBytes())
+	body, err := readBody(w, r, s.conf().MaxBodyBytes())
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicBodyError(w, err)
 		return
 	}
 	tokens := (len(body) + 2) / 3
@@ -866,4 +867,14 @@ func writeAnthropicError(w http.ResponseWriter, status int, kind, message string
 		"type":  "error",
 		"error": map[string]any{"type": kind, "message": message},
 	})
+}
+
+// writeAnthropicBodyError answers an unreadable or oversized request body in
+// Anthropic's error shape; an oversized one is a 413 request_too_large.
+func writeAnthropicBodyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "request_too_large", err.Error())
+		return
+	}
+	writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 }

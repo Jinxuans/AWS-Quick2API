@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -363,6 +364,30 @@ func TestStartErrorTimeoutCodes(t *testing.T) {
 	for _, c := range cases {
 		if _, code := classifyStartError(c.err); code != c.want {
 			t.Errorf("classifyStartError(%v) = %q, want %q", c.err, code, c.want)
+		}
+	}
+}
+
+// An oversized body gets its 413 in the protocol's shape, and the client can
+// read it: the server drains the rest of the body before answering.
+func TestOversizedBodyGetsReadable413(t *testing.T) {
+	srv := newTestServer(t)
+	srv.conf().MaxBodyMB = 1
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	body := `{"model":"quick-opus-5.5","max_tokens":10,"messages":[{"role":"user","content":"` + strings.Repeat("a", 4<<20) + `"}]}`
+	for path, want := range map[string]string{"/v1/messages": `"request_too_large"`, "/v1/chat/completions": `"request_too_large"`} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sk-test-secret")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: the client did not get a response: %v", path, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(got), want) {
+			t.Fatalf("%s: %d %s, want 413 %s", path, resp.StatusCode, got, want)
 		}
 	}
 }

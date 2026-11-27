@@ -60,7 +60,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request responsesRequest
-	if err := decodeJSONBody(r, s.conf().MaxBodyBytes(), &request); err != nil {
+	if err := decodeJSONBody(w, r, s.conf().MaxBodyBytes(), &request); err != nil {
 		writeBodyError(w, err)
 		return
 	}

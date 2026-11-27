@@ -20,7 +20,11 @@ import (
 
 var errBodyTooLarge = errors.New("request body too large")
 
-func readBody(r *http.Request, maxBody int64) ([]byte, error) {
+// readBody reads a request body of at most maxBody bytes. A larger body is
+// drained a little further before the error goes out: a server that answers
+// and closes while the client is still sending makes most clients see a
+// connection reset instead of the 413.
+func readBody(w http.ResponseWriter, r *http.Request, maxBody int64) ([]byte, error) {
 	if maxBody <= 0 {
 		maxBody = 64 << 20
 	}
@@ -29,13 +33,22 @@ func readBody(r *http.Request, maxBody int64) ([]byte, error) {
 		return nil, errors.New("failed to read request body")
 	}
 	if int64(len(body)) > maxBody {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(oversizeDrainTime))
+		_, _ = io.CopyN(io.Discard, r.Body, oversizeDrainBytes)
 		return nil, fmt.Errorf("%w: exceeds %d MB limit", errBodyTooLarge, maxBody>>20)
 	}
 	return body, nil
 }
 
-func decodeJSONBody(r *http.Request, maxBody int64, dst any) error {
-	body, err := readBody(r, maxBody)
+// oversizeDrainBytes and oversizeDrainTime bound how much of an oversized body
+// is read and discarded before the 413 is sent.
+const (
+	oversizeDrainBytes = 8 << 20
+	oversizeDrainTime  = 2 * time.Second
+)
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBody int64, dst any) error {
+	body, err := readBody(w, r, maxBody)
 	if err != nil {
 		return err
 	}
