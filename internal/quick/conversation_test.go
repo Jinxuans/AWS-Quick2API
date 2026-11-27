@@ -924,8 +924,8 @@ func TestModelToolNameLength(t *testing.T) {
 	if len(visible) > 64 {
 		t.Fatalf("model tool name exceeds 64 bytes: %d", len(visible))
 	}
-	if toolAlias(name) != toolAlias(name) || len(toolAlias(name)) > 64 {
-		t.Fatal("tool alias must be stable and bounded")
+	if len(toolAlias(name)) > 64 {
+		t.Fatal("tool alias must stay within 64 bytes")
 	}
 }
 

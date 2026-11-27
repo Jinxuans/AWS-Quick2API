@@ -593,7 +593,6 @@ type messagesStreamSink struct {
 	thinkingOpen bool
 	index        int
 	usage        *quick.TurnUsage
-	finished     bool
 }
 
 func newMessagesStreamSink(out *sseWriter, id, model string, thinking bool) *messagesStreamSink {

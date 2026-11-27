@@ -105,9 +105,8 @@ func modelToolName(device, name string) string {
 }
 
 type toolRegistry struct {
-	tools     []chat.Tool
-	aliases   map[string]chat.Tool // wire alias -> tool
-	promptDoc []string             // documentation that did not fit the wire description
+	tools   []chat.Tool
+	aliases map[string]chat.Tool // wire alias -> tool
 }
 
 func newToolRegistry(tools []chat.Tool) (*toolRegistry, error) {
