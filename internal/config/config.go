@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -30,6 +31,12 @@ var localeRe = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
 // Config holds runtime settings for quick2api, read from a YAML file.
 type Config struct {
 	ListenAddrs []string `yaml:"listen_addrs"`
+	// DataDir holds what the gateway writes: accounts, the generated API key,
+	// key policies, session state and request logs. Relative, it is resolved
+	// against the config file's directory (the working directory without
+	// one); a relative path of those five is resolved against DataDir, so
+	// after Parse they are ready to open wherever the process started.
+	DataDir string `yaml:"data_dir"`
 	// APIKeys authorize /v1/*. When empty, the key in APIKeyFile is used,
 	// generated on first start.
 	APIKeys []string `yaml:"api_keys"`
@@ -91,8 +98,8 @@ type Config struct {
 	// default; set false to leave accounts' skills as they are.
 	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
 	// SessionStateFile keeps the cloud sessions a restart can resume. Empty
-	// derives a name from the first listen address, so instances on
-	// different ports in one directory never share a file.
+	// derives a name in DataDir from the first listen address, so instances
+	// on different ports sharing a data directory never share a file.
 	SessionStateFile string `yaml:"session_state_file"`
 }
 
@@ -102,6 +109,7 @@ func boolPtr(b bool) *bool { return &b }
 func Default() Config {
 	return Config{
 		ListenAddrs:              []string{"127.0.0.1:18082"},
+		DataDir:                  "data",
 		AccountsDir:              "accounts",
 		APIKeyFile:               "api_key.txt",
 		APIKeyPolicyFile:         "api_key_policies.json",
@@ -265,7 +273,38 @@ func Parse(data []byte, name string) (Config, error) {
 	if cfg.RequestLogContentDays == 0 {
 		cfg.RequestLogContentDays = 3
 	}
+	cfg.resolvePaths(name)
 	return cfg, nil
+}
+
+// resolvePaths places DataDir next to the config file named configPath and
+// the data paths in DataDir; absolute paths are kept as written.
+func (c *Config) resolvePaths(configPath string) {
+	base := "."
+	if configPath != "" {
+		base = filepath.Dir(configPath)
+	}
+	c.DataDir = strings.TrimSpace(c.DataDir)
+	if c.DataDir == "" {
+		c.DataDir = "data"
+	}
+	if !filepath.IsAbs(c.DataDir) {
+		c.DataDir = filepath.Join(base, c.DataDir)
+	}
+	in := func(path string) string {
+		path = strings.TrimSpace(path)
+		if filepath.IsAbs(path) {
+			return filepath.Clean(path)
+		}
+		return filepath.Join(c.DataDir, path)
+	}
+	c.AccountsDir = in(c.AccountsDir)
+	c.APIKeyFile = in(c.APIKeyFile)
+	c.APIKeyPolicyFile = in(c.APIKeyPolicyFile)
+	c.RequestLogDir = in(c.RequestLogDir)
+	if strings.TrimSpace(c.SessionStateFile) != "" {
+		c.SessionStateFile = in(c.SessionStateFile)
+	}
 }
 
 // RequestLogEnabled reports whether per-conversation request logs are written.
@@ -305,8 +344,8 @@ func (c Config) SessionTTL() time.Duration {
 	return time.Duration(c.SessionTTLSec) * time.Second
 }
 
-// SessionStatePath is the session state file: session_state_file, or one
-// named after the first listen address.
+// SessionStatePath is the session state file: session_state_file, or one in
+// DataDir named after the first listen address.
 func (c Config) SessionStatePath() string {
 	if path := strings.TrimSpace(c.SessionStateFile); path != "" {
 		return path
@@ -320,7 +359,7 @@ func (c Config) SessionStatePath() string {
 			return '_'
 		}, c.ListenAddrs[0])
 	}
-	return name + ".json"
+	return filepath.Join(c.DataDir, name+".json")
 }
 
 // QuotaRefreshInterval is how often each account's quota is re-measured in

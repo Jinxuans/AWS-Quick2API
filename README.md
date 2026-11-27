@@ -44,7 +44,7 @@
 - **高可靠多账号池与调度**
   - **按剩余配额分配新对话**：后台每隔 `quota_refresh_sec`（默认 10 分钟）查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；每轮最多查 2 个账号，错开请求。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中、已禁用或达到 `quota_stop_percent` 的账号不参与。
   - 自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。
-  - **每个账号一个文件**：账号存放在 `accounts_dir`（默认 `accounts/`）下，每个账号一个 JSON 文件，文件名为 `邮箱__账号ID.json`（没有邮箱时为 `账号ID.json`，邮箱转小写，文件名不允许的字符替换为 `_` 并附加哈希）。任何修改（刷新 Token、切换代理、启用 / 禁用、记录内置技能状态、学到邮箱后改名）只原子重写该账号自己的文件（`0600`），服务端与 `quick2api login` / `import-desktop` / Web 导入同时写入不同账号时互不影响；单个文件损坏或格式不对时跳过并记录日志，不影响其他账号，热重载时保留该文件原来的账号。
+  - **每个账号一个文件**：账号存放在 `accounts_dir`（默认 `data/accounts/`）下，每个账号一个 JSON 文件，文件名为 `邮箱__账号ID.json`（没有邮箱时为 `账号ID.json`，邮箱转小写，文件名不允许的字符替换为 `_` 并附加哈希）。任何修改（刷新 Token、切换代理、启用 / 禁用、记录内置技能状态、学到邮箱后改名）只原子重写该账号自己的文件（`0600`），服务端与 `quick2api login` / `import-desktop` / Web 导入同时写入不同账号时互不影响；单个文件损坏或格式不对时跳过并记录日志，不影响其他账号，热重载时保留该文件原来的账号。
   - **差异化冷却策略**：区分瞬时限流 `rate_limited`（1m–15m 指数退避）与配额受限 `usage_blocked`（自动查询 `profile/usage` 接口，精准识别会话配额、月度配额耗尽或试用订阅过期并设置对应冷却时长）。可用 `quota_stop_percent` 在用量达到指定百分比时提前冷却账号。
   - **429 + `Retry-After`**：没有账号可用（全部冷却、配额耗尽或限流），或请求因上游限流 / 配额受限而失败时返回 `429`，`Retry-After` 为最早一个账号冷却结束的秒数（向上取整，最少 1、最多 3600）；流式响应头已发出（已有输出或心跳）时改为在错误事件消息末尾附加 `(retry after Ns)`。连接数超限排队超时的 `429` 不带该头。
   - **单账号独立出口代理**：支持全局代理及单账号级 `proxy_url` 覆盖（`http` / `https` / `socks5` / `socks5h` / `direct` 强制直连），各账号的 OIDC 刷新、WebSocket 聊天、配额查询与出口探测均严格走各自代理通道。
@@ -123,9 +123,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o qui
 # 1. 复制示例配置文件
 cp config.example.yaml config.yaml
 
-# 账号目录 accounts/ 首次启动时自动创建（0700）。可以先启动服务再通过 Web 控制台 OAuth 登录或导入添加账号，
+# 数据目录 data/（与 config.yaml 同级）首次启动时自动创建（0700），账号、自动生成的 API Key、Key 限制、
+# 会话状态和请求日志都写在这里。可以先启动服务再通过 Web 控制台 OAuth 登录或导入添加账号，
 # 也可以照 accounts.example.json 写好单账号文件放进去：
-# mkdir -p accounts && cp accounts.example.json accounts/my-account.json
+# mkdir -p data/accounts && cp accounts.example.json data/accounts/my-account.json
 
 # 2. 收紧敏感文件权限（Linux/macOS 强烈建议）
 chmod 600 config.yaml
@@ -137,7 +138,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 > **提示**：如果未在环境变量或 `config.yaml` 中设置管理密码，程序启动时会自动生成 20 位随机强密码，并**仅输出到标准错误 `stderr`**（不会进入 Web 日志缓冲区），可在终端或 `journalctl` 中查看。
 >
-> 同理，未配置 `api_keys`（环境变量与 `config.yaml` 均为空）时，首次启动会生成 `sk-q2a-` 开头的随机 API Key 写入 `api_key.txt`（权限 `0600`），Key 本身**仅输出到 `stderr`**；之后每次启动复用该文件，也可直接 `cat api_key.txt` 查看。`/v1/*` 永远不会在无 Key 的情况下对外开放。
+> 同理，未配置 `api_keys`（环境变量与 `config.yaml` 均为空）时，首次启动会生成 `sk-q2a-` 开头的随机 API Key 写入 `data/api_key.txt`（权限 `0600`），Key 本身**仅输出到 `stderr`**；之后每次启动复用该文件，也可直接 `cat data/api_key.txt` 查看。`/v1/*` 永远不会在无 Key 的情况下对外开放。
 
 启动后：
 - OpenAI API 地址：`http://127.0.0.1:18082/v1`
@@ -154,16 +155,19 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 不带 `-config` 启动时读取工作目录下的 `config.yaml`；该文件不存在则只用默认值与环境变量（启动日志会提示）。显式指定的 `-config` 路径不存在会直接报错。
 
+**数据目录**：网关写的所有文件都在 `data_dir` 里，备份或迁移只需复制这一个目录。`data_dir` 写相对路径时按 `config.yaml` 所在目录解析（没有配置文件时按工作目录），与从哪个目录启动无关；`accounts_dir`、`api_key_file`、`api_key_policy_file`、`session_state_file`、`request_log_dir` 写相对路径时放在 `data_dir` 下，写绝对路径则原样使用。启动日志会打印实际的数据目录。
+
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `listen_addrs` | `string[]` | `["127.0.0.1:18082"]` | 监听地址列表，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。 |
+| `data_dir` | `string` | `"data"` | 数据目录，见上文「数据目录」。不存在时启动自动创建。 |
 | `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用 `api_key_file` 中的 Key（不存在则自动生成）。 |
-| `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件，只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
-| `api_key_policy_file` | `string` | `"api_key_policies.json"` | 推理 Key 的限制与用量：可用模型（支持 `*` 通配）、过期时间、每 UTC 日请求数、总 Token 数，在控制台「设置 → 推理 API Key」里编辑。只存 Key 的哈希；文件存在但损坏会拒绝启动。没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
+| `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件（在 `data_dir` 下），只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
+| `api_key_policy_file` | `string` | `"api_key_policies.json"` | 推理 Key 的限制与用量（在 `data_dir` 下）：可用模型（支持 `*` 通配）、过期时间、每 UTC 日请求数、总 Token 数，在控制台「设置 → 推理 API Key」里编辑。只存 Key 的哈希；文件存在但损坏会拒绝启动。没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
 | `cors_allowed_origins` | `string[]` | `[]` | 允许跨域调用 `/v1/*` 的浏览器来源（如 `https://app.example.com`）；留空则对任何来源返回 `Access-Control-Allow-Origin: *`。 |
 | `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`。留空则 `/admin/*` 只接受控制台登录会话。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
-| `accounts_dir` | `string` | `"accounts"` | 账号目录，每个账号一个 JSON 文件，见下文「账号文件」。不存在时启动自动创建。 |
+| `accounts_dir` | `string` | `"accounts"` | 账号目录（在 `data_dir` 下），每个账号一个 JSON 文件，见下文「账号文件」。不存在时启动自动创建。 |
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
 | `default_surface` | `string` | `"QUICK_WORK_DESKTOP_WINDOWS"` | 上报给上游的客户端标识。 |
 | `user_locale` | `string` | `"en-US"` | 上报给上游的用户语言（BCP 47 标签，如 `zh-CN`）。没有用户亲自输入的消息可参照时（例如最近一条只有工具结果或系统通知），模型按它选择回复语言。 |
@@ -179,13 +183,13 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `max_sessions_per_account` | `int` | `4` | 每个账号池中保留的空闲会话上限；超出时退役价值最低的会话（一次性会话优先），有待回传工具结果的会话不会被退役。 |
 | `max_connections_per_account` | `int` | `5` | 每个账号最多同时持有的 Quick 连接数（含拨号中、处理中与空闲）。Quick 限制为 5 且与该账号其他客户端共享；收到连接超限时按网关实际持有数临时下调 2 分钟。 |
 | `dormant_ttl_sec` | `int` | `1800` | 休眠会话可被接回的时长。接回前校验云端会话（不存在或消息数不足则改为导入历史）；到期后在该账号的活连接上删除云端会话。设为 `< 0` 关闭休眠。 |
-| `session_state_file` | `string` | `""` | 记录可续接云端会话的状态文件（每次会话变化时更新，不含凭据，权限 `0600`）。重启后据此接回空闲会话、只发送新增一轮，接不回的会话（休眠到期、账号已禁用、重启时正在处理请求）则删除。进程被强制结束也能接回，只丢最近约 1 秒的变化。留空时按第一个监听地址命名，如 `session_state_127.0.0.1_18082.json`。 |
+| `session_state_file` | `string` | `""` | 记录可续接云端会话的状态文件（在 `data_dir` 下，每次会话变化时更新，不含凭据，权限 `0600`）。重启后据此接回空闲会话、只发送新增一轮，接不回的会话（休眠到期、账号已禁用、重启时正在处理请求）则删除。进程被强制结束也能接回，只丢最近约 1 秒的变化。留空时按第一个监听地址命名，如 `data/session_state_127.0.0.1_18082.json`。 |
 | `queue_wait_sec` | `int` | `60` | 所有账号连接都在用时，请求排队等待空闲连接的最长时间（流式请求期间发送心跳）；设为 `< 0` 直接返回 429。 |
 | `quota_stop_percent` | `int` | `0` | 会话或月度用量达到该百分比（`0`–`100`）时提前冷却账号，冷却类型与时长同配额耗尽；`0` 关闭（仅在 100% 耗尽时冷却）。依赖后台配额刷新得到的最新用量。 |
 | `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
 | `cloud_skills_auto_disable` | `bool` | `true` | 在后台自动关闭所有账号的 Quick 内置技能：启动时、新增或重新启用账号时、之后每天一次；在控制台手动还原过的账号除外。见「一键关闭内置技能」。开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会受影响；池里有自己日常使用的账号时设为 `false`。 |
 | `request_log` | `bool` | `true` | 是否按会话记录请求日志（默认只记元数据，不记对话正文），见下文「请求日志」。 |
-| `request_log_dir` | `string` | `"logs"` | 请求日志目录。 |
+| `request_log_dir` | `string` | `"logs"` | 请求日志目录（在 `data_dir` 下）。 |
 | `log_retention_days` | `int` | `14` | 会话日志最后一次写入后保留的天数；设为 `< 0` 永久保留。 |
 | `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。需开启 `request_log`，见下文「对话正文记录」。 |
 | `request_log_content_days` | `int` | `3` | 正文文件最后一次写入后保留的天数，到期只删正文、元数据照常保留；设为 `< 0` 与 `log_retention_days` 相同。正文不会比所在会话日志活得更久。 |
@@ -196,7 +200,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 每段对话一个 JSONL 文件，类似 Codex / pi 的会话记录。网关看不到客户端的会话边界，因此按历史推断：一轮结束时把「本轮之后的历史」哈希写入索引，下一个请求的历史前缀命中它就写进同一个文件。客户端回退或编辑历史会在同一文件里分叉（`turn_start.parent` 对应上一轮的 `turn_end.key`）；压缩历史（如 `/compact`）后则另起新文件。索引持久化，重启后仍能续接。
 
 ```
-logs/
+data/logs/
 ├── sessions/
 │   ├── index.jsonl                               # 历史键 → 会话文件
 │   └── 2026/11/23/2026-11-23T02-31-00_s_….jsonl  # 一段对话
@@ -211,9 +215,9 @@ logs/
 
 ```bash
 # 今天哪些会话因心跳失败断开过
-rg -l '"detail":"ping_failed"' logs/sessions/2026/11/23
+rg -l '"detail":"ping_failed"' data/logs/sessions/2026/11/23
 # 为什么没复用云端会话
-rg -o '"reason":"[a-z_]+"' logs/sessions -N | sort | uniq -c
+rg -o '"reason":"[a-z_]+"' data/logs/sessions -N | sort | uniq -c
 ```
 
 ### 对话正文记录
@@ -221,7 +225,7 @@ rg -o '"reason":"[a-z_]+"' logs/sessions -N | sort | uniq -c
 排查问题时可以打开 `request_log_content` 记录对话正文。正文写进会话日志旁的同名文件 `<会话文件名>.content.jsonl`（同样 `0600`），与元数据一一对应：每个 `message` 元数据行对应一行正文、块与块顺序一致；系统提示词按哈希每个会话文件只写一次。
 
 ```
-logs/sessions/2026/11/23/
+data/logs/sessions/2026/11/23/
 ├── 2026-11-23T02-31-00_s_….jsonl           # 元数据
 └── 2026-11-23T02-31-00_s_….content.jsonl   # 正文：系统提示词、输入、回复（含思考）、工具参数与工具结果
 ```
@@ -243,7 +247,8 @@ logs/sessions/2026/11/23/
 | `QUICK2API_API_KEYS` | `api_keys` | 逗号分隔的推理 API Key 列表 |
 | `QUICK2API_ADMIN_API_KEYS` | `admin_api_keys` | 逗号分隔的管理 API Key 列表 |
 | `QUICK2API_ADMIN_PASSWORD` | `admin_password` | Web 控制台 `root` 登录密码（推荐使用 `EnvironmentFile` 注入） |
-| `QUICK2API_ACCOUNTS_DIR` | `accounts_dir` | 账号目录路径 |
+| `QUICK2API_DATA_DIR` | `data_dir` | 数据目录路径（相对路径按工作目录） |
+| `QUICK2API_ACCOUNTS_DIR` | `accounts_dir` | 账号目录路径（相对路径在数据目录下） |
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_CLOUD_SKILLS_AUTO_DISABLE` | `cloud_skills_auto_disable` | `true` / `1` 开启，`false` / `0` 关闭 |
@@ -272,6 +277,7 @@ logs/sessions/2026/11/23/
 - 必须有 `id` 和 `tenant_url`；不认识的字段（其他工具导出的 `account_name`、`actor_arn` 等）忽略，程序重写文件时不再保留。
 - 以下文件会被跳过并在运行日志中给出原因，不影响其他账号：JSON 无效、缺少 `id`、`proxy_url` 无效、一个文件里有多个账号（数组或 `{"accounts":[...]}`，请在控制台导入拆分）、`id` 与排在前面的文件重复。热重载时，原来由该文件提供的账号保持不变。
 - 旧版单文件 `accounts.json` 不再读取，`accounts_file` 配置项也已移除（写在 `config.yaml` 里会让启动报未知字段）。迁移方法：启动新版本后在控制台「导入 JSON」中选择旧 `accounts.json` 文件导入，每个账号会拆成一个文件，ID、代理、内置技能状态均保留。
+- 从没有 `data_dir` 的版本升级时，原来放在 `config.yaml` 旁边的 `accounts/`、`logs/`、`api_key.txt`、`api_key_policies.json`、`session_state_*.json` 需要移进 `data/`（或把对应配置项改成绝对路径）；请求日志索引里存的是相对路径，整个 `logs/` 目录搬过去后旧会话照常续接。
 
 - **`proxy_url` 语义**：
   - `""`（留空或省略）：继承全局 `config.yaml` 中的 `proxy_url`。
@@ -305,13 +311,13 @@ logs/sessions/2026/11/23/
 
 ```bash
 # 本机有浏览器：自动打开登录页
-./quick2api login -accounts-dir accounts -id my-account-1 -proxy socks5h://127.0.0.1:1080
+./quick2api login -config config.yaml -id my-account-1 -proxy socks5h://127.0.0.1:1080
 
 # 远程 SSH / 无图形界面服务器：只打印链接，在终端粘贴地址
-./quick2api login -no-browser -accounts-dir accounts
+./quick2api login -config config.yaml -no-browser
 ```
 
-参数：`-config`（从中读取账号目录与全局代理）、`-accounts-dir`、`-id`（新账号 ID，默认 `social-<随机>`；已有账号再次登录保留原 ID）、`-proxy`、`-no-browser`。
+参数：`-config`（从中读取数据目录、账号目录与全局代理；不传时用默认值与环境变量，即工作目录下的 `data/accounts`）、`-accounts-dir`（直接指定账号目录，相对路径按工作目录）、`-id`（新账号 ID，默认 `social-<随机>`；已有账号再次登录保留原 ID）、`-proxy`、`-no-browser`。
 
 > **官方端点校验**：Web 控制台与命令行登录读到的端点，以及「导入 JSON」的账号，只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的账号文件不做此校验。
 
@@ -321,7 +327,7 @@ logs/sessions/2026/11/23/
 
 ```powershell
 # 导入到本地账号目录（可选同时绑定单账号代理）
-.\quick2api.exe import-desktop -accounts-dir accounts -proxy socks5h://127.0.0.1:1080
+.\quick2api.exe import-desktop -config config.yaml -proxy socks5h://127.0.0.1:1080
 ```
 
 导出后可把账号文件复制到服务器的账号目录再热重载，或在 Web 控制台「导入 JSON」中选择这些文件导入。
@@ -367,7 +373,7 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 - **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
   - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
   - **新会话生效**：`user_locale`、`user_timezone`、`default_surface`，已在池中的云端会话不受影响。
-  - **重启后生效**：`listen_addrs`、`accounts_dir`、`api_key_file`、`request_log`、`request_log_dir`、`session_state_file`；保存后标记「待重启」，进程继续用原值。
+  - **重启后生效**：`listen_addrs`、`data_dir`、`accounts_dir`、`api_key_file`、`api_key_policy_file`、`request_log`、`request_log_dir`、`session_state_file`；保存后标记「待重启」，进程继续用原值。
   - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
   - 推理 Key 与管理 Key 只显示打码形式，可「生成新 Key」（完整 Key 只显示一次）和「吊销」（立即失效，最后一个推理 Key 不能吊销）；修改管理员密码需输入当前密码，改后其他控制台会话退出。Key 与密码只能通过登录会话修改，管理 API Key 不行。
   - 读取时带回文件哈希；期间文件被手工改过则拒绝保存（`409`），界面重新载入后再改。手工改过文件后可点「从文件重新加载」应用（Windows 没有 SIGHUP）。
@@ -650,7 +656,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 
 ## 注意事项与许可证
 
-- **凭证安全**：`config.yaml`、账号目录（`accounts/`）、`quick2api.env` 均包含敏感密钥或账号令牌，请务必保持 `0600`（目录 `0700`）权限，切勿提交到公开代码仓库。
+- **凭证安全**：`config.yaml`、数据目录（`data/`，含账号令牌与自动生成的 API Key）、`quick2api.env` 均包含敏感密钥或账号令牌，请务必保持 `0600`（目录 `0700`）权限，切勿提交到公开代码仓库。
 - **上游系统提示词说明**：Amazon Quick 服务端会在每次会话中由云端自动注入其内置系统指令与环境定义，因此上游返回的 `prompt_tokens` 基准会高于用户实际发送的消息长度，这是 Amazon Quick 服务端的固有行为，通常会被上游提示词缓存命中（可在控制台或响应 `cached_tokens` 中观察到较高缓存命中率）。
 - **免责声明**：本项目仅供个人学习、协议研究与自用接口适配，请遵守相关服务条款与当地法律法规。
 

@@ -25,8 +25,8 @@ import (
 // Amazon Quick Desktop does, and stores it in the accounts directory.
 func RunLogin(args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve accounts_dir and global proxy_url")
-	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (overrides config.yaml; default accounts)")
+	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir, accounts_dir and global proxy_url")
+	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (overrides config.yaml; default data/accounts)")
 	accountID := fs.String("id", "", "ID for a new account (default social-<random>; signing a stored account in again keeps its ID)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL (saved as proxy_url on the account)")
 	noBrowser := fs.Bool("no-browser", false, "Print the sign-in link instead of opening a browser")
@@ -34,21 +34,16 @@ func RunLogin(args []string) error {
 		return err
 	}
 
+	// Without -config, the defaults and environment overrides place it.
+	cfg, err := config.Load(strings.TrimSpace(*cfgPath))
+	if err != nil {
+		return err
+	}
 	dir := strings.TrimSpace(*accountsDir)
-	globalProxy := ""
-	if strings.TrimSpace(*cfgPath) != "" {
-		cfg, err := config.Load(*cfgPath)
-		if err != nil {
-			return err
-		}
-		if dir == "" {
-			dir = cfg.AccountsDir
-		}
-		globalProxy = cfg.ProxyURL
-	}
 	if dir == "" {
-		dir = "accounts"
+		dir = cfg.AccountsDir
 	}
+	globalProxy := cfg.ProxyURL
 	acctProxy := strings.TrimSpace(*proxyURL)
 	if err := netproxy.Validate(acctProxy); err != nil {
 		return err

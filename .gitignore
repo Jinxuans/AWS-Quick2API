@@ -1,17 +1,20 @@
-# Runtime secrets & local configs
+# Runtime data: accounts, generated API key, key policies, session state, request logs
+/data/
+
+# Local configs and secrets
 config.yaml
 config.yml
 config.json
-/accounts/
-# Pre-directory account pool, kept only to import it once.
-accounts.json
-api_key.txt
 *.local.json
 .env
-session_state*.json
 .env.*
 
-# Request logs
+# Pre-data_dir layout, kept ignored until it is moved into data/
+/accounts/
+accounts.json
+api_key.txt
+api_key_policies.json
+session_state*.json
 /logs/
 
 # Binaries & build artifacts

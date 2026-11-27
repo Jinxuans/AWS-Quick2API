@@ -6,12 +6,17 @@
 listen_addrs:
   - 127.0.0.1:18082
 
+# 数据目录：账号、自动生成的 API Key、Key 限制、会话状态和请求日志都放在这里，备份或迁移只需复制这一个目录。
+# 相对路径按本配置文件所在目录解析，与从哪个目录启动无关；下面 accounts_dir、api_key_file、
+# api_key_policy_file、session_state_file、request_log_dir 写相对路径时都放在这个目录下，写绝对路径则原样使用。
+data_dir: data
+
 # 访问 /v1/* 的 API Key（推理 Key），不能用于管理 API。
 # 留空时使用 api_key_file 中的 Key：文件不存在则首次启动生成随机 Key 写入（0600），并只打印到 stderr。
 api_keys:
   - sk-replace-with-your-key
 
-# api_keys 为空时存放自动生成 Key 的文件；文件存在但为空会拒绝启动，不会覆盖。
+# api_keys 为空时存放自动生成 Key 的文件（在 data_dir 下）；文件存在但为空会拒绝启动，不会覆盖。
 api_key_file: api_key.txt
 
 # 推理 Key 的限制（可用模型、过期时间、每日请求数、总 Token 数）和用量，在控制台「设置」里编辑。
@@ -29,7 +34,7 @@ admin_api_keys: []
 # 两处都为空时，启动会生成随机强密码并只打印到 stderr。
 admin_password: ""
 
-# 账号目录：每个账号一个 JSON 文件，文件名为「邮箱__账号ID.json」（没有邮箱时为「账号ID.json」），由程序维护。
+# 账号目录（在 data_dir 下）：每个账号一个 JSON 文件，文件名为「邮箱__账号ID.json」（没有邮箱时为「账号ID.json」），由程序维护。
 # 可以直接把单账号 JSON 文件放进来，再热重载；无法读取的文件会被跳过并记录日志，不影响其他账号。
 accounts_dir: accounts
 
@@ -83,9 +88,9 @@ max_connections_per_account: 5
 # 只发送新增一轮而不导入历史。< 0 关闭休眠（退役即删除）。
 dormant_ttl_sec: 1800
 
-# 记录可续接云端会话的状态文件（每次会话变化时更新，不含凭据）。重启后据此接回会话，
+# 记录可续接云端会话的状态文件（在 data_dir 下，每次会话变化时更新，不含凭据）。重启后据此接回会话，
 # 而不是重新导入历史；接不回的会话据此删除。留空时按第一个监听地址命名，
-# 如 session_state_127.0.0.1_18082.json，同目录下不同端口的实例互不干扰。
+# 如 session_state_127.0.0.1_18082.json，共用 data_dir 的不同端口实例互不干扰。
 session_state_file: ""
 
 # 所有账号的连接都在用时，请求排队等待空闲连接的最长时间（秒）；< 0 不排队，直接返回 429。
@@ -106,7 +111,7 @@ cloud_skills_auto_disable: true
 # 按会话记录请求日志（默认只记元数据，不记对话正文）。
 request_log: true
 
-# 请求日志目录。
+# 请求日志目录（在 data_dir 下）。
 request_log_dir: logs
 
 # 会话日志最后一次写入后保留的天数，< 0 永久保留。

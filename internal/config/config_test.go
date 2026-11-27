@@ -47,9 +47,53 @@ request_log_content: off   # must stay the string "off", not a bool
 	if cfg.RequestLogContent != ContentOff {
 		t.Fatalf("request_log_content = %q", cfg.RequestLogContent)
 	}
-	// Unset keys keep their defaults.
-	if cfg.SessionTTLSec != 300 || cfg.AccountsDir != "accounts" {
+	// Unset keys keep their defaults; the data paths sit in data/ next to
+	// the config file.
+	if cfg.SessionTTLSec != 300 || cfg.AccountsDir != filepath.Join(filepath.Dir(path), "data", "accounts") {
 		t.Fatalf("defaults lost: ttl=%d accounts=%q", cfg.SessionTTLSec, cfg.AccountsDir)
+	}
+}
+
+// Relative data paths resolve against data_dir, and a relative data_dir
+// against the config file's directory, wherever the process started;
+// absolute paths are kept.
+func TestDataPathsResolveAgainstDataDir(t *testing.T) {
+	t.Setenv("QUICK2API_DATA_DIR", "")
+	t.Setenv("QUICK2API_ACCOUNTS_DIR", "")
+	elsewhere := t.TempDir()
+	keyFile := filepath.Join(elsewhere, "key.txt")
+	path := writeConfig(t, "data_dir: state\nrequest_log_dir: logs\napi_key_file: "+filepath.ToSlash(keyFile)+"\nsession_state_file: sessions.json\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(filepath.Dir(path), "state")
+	for name, got := range map[string][2]string{
+		"data_dir":            {cfg.DataDir, data},
+		"accounts_dir":        {cfg.AccountsDir, filepath.Join(data, "accounts")},
+		"request_log_dir":     {cfg.RequestLogDir, filepath.Join(data, "logs")},
+		"api_key_policy_file": {cfg.APIKeyPolicyFile, filepath.Join(data, "api_key_policies.json")},
+		"api_key_file":        {cfg.APIKeyFile, keyFile},
+		"session_state_file":  {cfg.SessionStatePath(), filepath.Join(data, "sessions.json")},
+	} {
+		if got[0] != got[1] {
+			t.Errorf("%s = %q, want %q", name, got[0], got[1])
+		}
+	}
+
+	// Without a config file, data/ is in the working directory; the derived
+	// session state file is named after the listen address inside it.
+	t.Setenv("QUICK2API_DATA_DIR", filepath.Join(elsewhere, "env-data"))
+	bare, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(elsewhere, "env-data", "session_state_127.0.0.1_18082.json"); bare.SessionStatePath() != want {
+		t.Fatalf("session state = %q, want %q", bare.SessionStatePath(), want)
+	}
+	t.Setenv("QUICK2API_DATA_DIR", "")
+	if bare, err = Load(""); err != nil || bare.AccountsDir != filepath.Join("data", "accounts") {
+		t.Fatalf("accounts without a config file = %q (%v), want data/accounts", bare.AccountsDir, err)
 	}
 }
 

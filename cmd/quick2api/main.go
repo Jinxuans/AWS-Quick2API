@@ -85,6 +85,7 @@ func main() {
 	} else {
 		log.Printf("[quick2api] config: %s", path)
 	}
+	log.Printf("[quick2api] data dir: %s", cfg.DataDir)
 	adminPass, generatedPass := cfg.EnsureAdminPassword()
 	if generatedPass {
 		// Print generated password only to stderr (never into the in-memory /admin/logs buffer).
