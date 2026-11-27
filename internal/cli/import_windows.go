@@ -17,9 +17,9 @@ import (
 )
 
 var (
-	advapi32       = syscall.NewLazyDLL("advapi32.dll")
-	procCredEnumW  = advapi32.NewProc("CredEnumerateW")
-	procCredFree   = advapi32.NewProc("CredFree")
+	advapi32      = syscall.NewLazyDLL("advapi32.dll")
+	procCredEnumW = advapi32.NewProc("CredEnumerateW")
+	procCredFree  = advapi32.NewProc("CredFree")
 )
 
 type winCredential struct {
@@ -134,4 +134,3 @@ func utf16PtrToString(p *uint16) string {
 	}
 	return string(utf16.Decode(units))
 }
-

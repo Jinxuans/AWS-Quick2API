@@ -738,9 +738,9 @@ func newMessagesJSONSink(w http.ResponseWriter, id, model string, thinking bool)
 	return &messagesJSONSink{w: w, id: id, model: model, thinking: thinking}
 }
 
-func (m *messagesJSONSink) Emitted() bool                { return false }
-func (m *messagesJSONSink) Text(delta string)            { m.parts.text("text", delta) }
-func (m *messagesJSONSink) KeepAlive()                   {}
+func (m *messagesJSONSink) Emitted() bool     { return false }
+func (m *messagesJSONSink) Text(delta string) { m.parts.text("text", delta) }
+func (m *messagesJSONSink) KeepAlive()        {}
 func (m *messagesJSONSink) Usage(usage *quick.TurnUsage) {
 	m.usage = usage
 	if served := servedModel(usage); served != "" {

@@ -19,13 +19,15 @@ session_state*.json
 
 # Binaries & build artifacts
 /quick2api
-/quick2api.exe
-/quick2api.exe~
+*.exe
 *~
 quick2api-*
 *.bak
 *.log
 *.out
+
+# Local scratch: e2e runs and experiments
+/tmp/
 
 # OS & editor files
 .DS_Store

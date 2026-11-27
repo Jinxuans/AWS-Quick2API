@@ -650,6 +650,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/delete` | 永久删除指定账号（`{"id"}`）并原子持久化 |
 | `POST /admin/accounts/reset-cooldown` | 清除单个账号（`{"id"}`）或全部账号（`{}`）的冷却状态 |
 | `POST /admin/accounts/cloud-skills` | 检查、全部关闭或还原账号的 Quick 内置技能（`{"id","action":"check" \| "disable" \| "restore"}`）；关闭约需 1 分钟，同一账号同时只运行一个操作 |
+| `GET /admin/requests/detail?id=` | 查看单个请求的日志元数据：该请求的全部事件行与所在会话最近 200 轮概览，不含对话正文（需开启 `request_log`；只能查本次启动以来最近 4096 个请求，日志过期后查不到） |
 | `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（**仅管理员会话**，需开启 `request_log_content`） |
 
 ---

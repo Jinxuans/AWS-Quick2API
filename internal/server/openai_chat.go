@@ -199,7 +199,7 @@ func (c *chatJSONSink) Usage(usage *quick.TurnUsage) {
 		c.model = served
 	}
 }
-func (c *chatJSONSink) KeepAlive()                   {}
+func (c *chatJSONSink) KeepAlive() {}
 
 func (c *chatJSONSink) Finish(reason string) {
 	calls := make([]map[string]any, 0, len(c.tools))

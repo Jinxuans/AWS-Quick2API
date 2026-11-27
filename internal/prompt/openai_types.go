@@ -219,6 +219,7 @@ func (f *ToolCallFunction) UnmarshalJSON(data []byte) error {
 	f.Arguments = trimmed
 	return nil
 }
+
 // ParseStopSequences parses OpenAI `stop` which can be a single string or []string.
 func ParseStopSequences(raw json.RawMessage) []string {
 	if len(raw) == 0 || string(raw) == "null" {

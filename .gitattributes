@@ -1,0 +1,3 @@
+# Text files use LF in the repository and in every working tree, overriding
+# core.autocrlf (Git for Windows defaults it to true and checks out CRLF).
+* text=auto eol=lf
