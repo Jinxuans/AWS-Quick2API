@@ -288,6 +288,12 @@ func isClientTokenCounter(text string) bool {
 	return count != "" && strings.Trim(count, "0123456789") == ""
 }
 
+// anthropicBillingHeader opens the system block Claude Code adds for
+// Anthropic's billing. It means nothing to Quick, and when a long system
+// prompt is staged into user-role parts Quick's prompt-attack check blocks
+// the part that carries it (5 of 18 replays; 0 of 16 without it).
+const anthropicBillingHeader = "x-anthropic-billing-header:"
+
 func anthropicSystem(raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""
@@ -305,7 +311,7 @@ func anthropicSystem(raw json.RawMessage) string {
 	}
 	parts := make([]string, 0, len(blocks))
 	for _, block := range blocks {
-		if block.Type == "text" && block.Text != "" {
+		if block.Type == "text" && block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeader) {
 			parts = append(parts, block.Text)
 		}
 	}

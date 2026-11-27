@@ -431,6 +431,26 @@ func TestAnthropicRequestLeniency(t *testing.T) {
 	}
 }
 
+// Claude Code's billing header block is not part of the instructions Quick
+// receives; the rest of the system prompt is kept as sent.
+func TestAnthropicSystemDropsBillingHeader(t *testing.T) {
+	converted, err := parseAnthropicRequest(anthropicRequest{
+		Model: "quick-opus-5.5",
+		System: json.RawMessage(`[
+			{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.332.972; cc_entrypoint=cli;"},
+			{"type":"text","text":"You are a security monitor."},
+			{"type":"text","text":"Quote x-anthropic-billing-header: only when asked."}
+		]`),
+		Messages: []anthropicMessage{{Role: "user", Content: json.RawMessage(`"check"`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "You are a security monitor.\n\nQuote x-anthropic-billing-header: only when asked."; converted.System != want {
+		t.Fatalf("system = %q, want %q", converted.System, want)
+	}
+}
+
 func TestToolResultImagesSurviveParsing(t *testing.T) {
 	anthropic, err := parseAnthropicRequest(anthropicRequest{
 		Model: "quick-opus-5.5",
