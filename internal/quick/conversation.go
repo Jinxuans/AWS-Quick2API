@@ -179,6 +179,10 @@ type conversation struct {
 	// turns counts the turns it completed.
 	origin string
 	turns  int
+	// preloadPending watches the first turn until Quick confirms the client
+	// tools' skill; preloadEnforced fails the turn if it does not (tools.go).
+	preloadPending  bool
+	preloadEnforced bool
 
 	// Branching (branch.go). thread is the session the next turn goes to;
 	// root is the session the conversation started on once a branch

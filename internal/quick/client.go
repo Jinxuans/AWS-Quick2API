@@ -106,6 +106,10 @@ type Manager struct {
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64
+	// preloadSeen records that Quick has confirmed a skill preload with
+	// aqe_preload_complete; only then is a fresh session that starts without
+	// one treated as a failed preload (tools.go: startPreloadWatch).
+	preloadSeen atomic.Bool
 	// cleanup tracks background device removal after a conversation closes.
 	cleanup sync.WaitGroup
 

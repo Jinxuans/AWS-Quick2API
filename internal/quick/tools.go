@@ -25,6 +25,46 @@ const connectorName = "mcp__quick2api"
 // instead and replies with text (docs/preload-skills-experiment.md).
 var preloadedSkills = []string{strings.TrimPrefix(connectorName, "mcp__")}
 
+// startPreloadWatch arms the preload check for a session's first turn, the
+// one whose preload_skills Quick acts on: a fresh or imported session that
+// has client tools. Quick confirms with aqe_preload_complete before the model
+// starts. The check is enforced only once Quick has been seen confirming, so
+// a Quick that stops sending the frame costs one retry, not every request.
+func (c *conversation) startPreloadWatch() {
+	c.preloadPending = c.turns == 0 && (c.origin == "new" || c.origin == "import") &&
+		c.registry != nil && !c.registry.empty()
+	c.preloadEnforced = c.preloadPending && c.mgr.preloadSeen.Load()
+}
+
+// checkPreload follows a watched first turn's frames. It fails the turn,
+// retryably, when the model starts before Quick confirmed the skill or Quick
+// reports the preload failed: the model would see no client tools, call them
+// as unknown tools and answer in text that it cannot reach them (2 of 37
+// fresh sessions captured on 2026-11-27, each without the confirmation).
+func (c *conversation) checkPreload(event inbound) error {
+	if !c.preloadPending {
+		return nil
+	}
+	switch event.kind {
+	case "aqe_preload_complete":
+		if name, _ := event.payload["skill_name"].(string); name != "" && name != preloadedSkills[0] {
+			return nil
+		}
+		c.preloadPending = false
+		c.mgr.preloadSeen.Store(true)
+		if ok, _ := event.payload["success"].(bool); !ok && c.preloadEnforced {
+			return skillPreloadMissing("Quick could not load the client tools for this session")
+		}
+	case "text_delta", "thinking_delta", "tool_start", "tool_call", "text_complete", "message_complete":
+		c.preloadPending = false
+		c.mgr.preloadSeen.Store(false)
+		if c.preloadEnforced {
+			return skillPreloadMissing("Quick started the reply before loading the client tools for this session")
+		}
+	}
+	return nil
+}
+
 // toolAlias is the stable wire name Quick registers for a caller tool. The
 // original name is restored on every tool_call, so clients keep their own
 // naming even when it is not a valid Quick identifier.

@@ -485,6 +485,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			}
 			log.Printf("[quick-ws] attachment warning %s: %v", c.logTag(), err)
 		}
+		c.startPreloadWatch()
 		sent, err := c.sendTurn(ctx, req, text, attachments, edit)
 		if err != nil {
 			fail(err)
@@ -553,6 +554,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			called := false
 			for _, event := range batch {
 				c.noteInbound(event.kind)
+				if err := c.checkPreload(event); err != nil {
+					fail(err)
+					return
+				}
 				switch event.kind {
 				case "tree_delta", "tree_sync":
 					// The edit made a branch; the conversation continues there.
@@ -721,6 +726,9 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 				return connectionLost("Quick cloud connection closed while staging")
 			}
 			for _, event := range batch {
+				if err := c.checkPreload(event); err != nil {
+					return err
+				}
 				switch event.kind {
 				case "message_start", "text_delta", "text_complete", "message_complete", "turn_usage", "usage_blocked", "rate_limited", "guardrail_blocked", "error",
 					"turn_ended", "turn_completed", "chat_complete",

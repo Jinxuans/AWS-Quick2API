@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1398,6 +1399,48 @@ func TestConversationCutOffResponseIsNetworkFailure(t *testing.T) {
 	var upstream *UpstreamError
 	if !errors.As(err, &upstream) || upstream.Code != "connect_failed" || !upstream.Retryable {
 		t.Fatalf("error = %#v, want a retryable connect_failed", err)
+	}
+}
+
+// Quick confirms the client tools' skill before a fresh session's model
+// starts. Once it has been seen doing so, a fresh session that starts without
+// the confirmation fails retryably; a miss suspends the check until the next
+// confirmation, so a Quick that stopped sending it costs one retry only.
+func TestConversationRetriesFreshSessionWithoutSkillPreload(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	var unconfirmed atomic.Bool
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		if !unconfirmed.Load() {
+			_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
+		}
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
+	}
+	tools := []chat.Tool{{Name: "read_file"}}
+	turnError := func(text string) *StreamEvent {
+		t.Helper()
+		events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText(text)}, tools))
+		if err != nil {
+			t.Fatalf("%s: turn failed to start: %v", text, err)
+		}
+		for _, event := range collectEvents(t, events) {
+			if event.Kind == "error" {
+				return &event
+			}
+		}
+		return nil
+	}
+
+	if failure := turnError("confirmed"); failure != nil {
+		t.Fatalf("a confirmed preload must succeed: %+v", failure)
+	}
+	unconfirmed.Store(true)
+	failure := turnError("unconfirmed")
+	if failure == nil || failure.ErrorCode != "skill_preload_missing" || !failure.Retryable {
+		t.Fatalf("failure = %+v, want a retryable skill_preload_missing", failure)
+	}
+	if failure := turnError("unconfirmed again"); failure != nil {
+		t.Fatalf("after a miss the check waits for the next confirmation: %+v", failure)
 	}
 }
 

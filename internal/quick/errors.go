@@ -54,6 +54,13 @@ func requestTimedOut(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "request_timeout", Msg: message}
 }
 
+// skillPreloadMissing is a fresh session whose model started without the
+// client tools' skill: its tool calls would fail as unknown tools. Another
+// session usually loads it.
+func skillPreloadMissing(message string) *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "skill_preload_missing", Msg: message, Retryable: true}
+}
+
 // connectionLimit is an account whose Quick connections are all in use, by
 // this gateway or by another client of the same account.
 func connectionLimit(message string) *UpstreamError {
