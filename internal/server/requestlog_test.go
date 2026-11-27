@@ -70,7 +70,7 @@ func TestRequestLogRecordsConversationWithoutContent(t *testing.T) {
 		}})
 	}
 	stub.onToolReply = func(ws *websocket.Conn, payload map[string]any) {
-		_ = emitGatewayFrame(ws, map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 120, "cache_read_tokens": 80, "output_tokens": 7}})
+		_ = emitGatewayFrame(ws, map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 120, "cache_read_tokens": 80, "output_tokens": 7, "served_model_id": testServedModel}})
 		_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "It declares package main."}})
 	}
 	post := func(key, body string) *httptest.ResponseRecorder {
@@ -156,6 +156,9 @@ func TestRequestLogRecordsConversationWithoutContent(t *testing.T) {
 	usage, _ := ends[1]["usage"].(map[string]any)
 	if usage["input"] != float64(120) || usage["cache_read"] != float64(80) || usage["output"] != float64(7) {
 		t.Fatalf("usage must be Quick's raw report: %v", ends[1]["usage"])
+	}
+	if ends[1]["served_model"] != testServedModel || ends[0]["served_model"] != nil {
+		t.Fatalf("turn_end must name the model Quick reported, as Quick names it: first=%v second=%v", ends[0]["served_model"], ends[1]["served_model"])
 	}
 	starts := linesOfType(lines, "turn_start")
 	if len(starts) != 2 || starts[1]["parent"] != ends[0]["key"] || starts[1]["parent"] == nil {

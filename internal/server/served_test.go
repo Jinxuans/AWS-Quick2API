@@ -9,7 +9,28 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const testServedModel = "us.anthropic.claude-opus-5-5"
+// testServedModel is a model as Quick reports it; testClientModel is the name
+// responses give it.
+const (
+	testServedModel = "us.anthropic.claude-opus-5-5"
+	testClientModel = "claude-opus-5-5"
+)
+
+func TestClientModelName(t *testing.T) {
+	for id, want := range map[string]string{
+		"us.anthropic.claude-opus-5-5":                     "claude-opus-5-5",
+		"global.anthropic.claude-haiku-4-5-20251001-v1:0":  "claude-haiku-4-5-20251001",
+		"us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0": "claude-sonnet-4-5-20250929",
+		"anthropic.claude-sonnet-5":                        "claude-sonnet-5",
+		"amazon.nova-pro-v1:0":                             "amazon.nova-pro-v1:0",
+		"us.amazon.nova-pro-v1:0":                          "us.amazon.nova-pro-v1:0",
+		"":                                                 "",
+	} {
+		if got := clientModelName(id); got != want {
+			t.Errorf("clientModelName(%q) = %q, want %q", id, got, want)
+		}
+	}
+}
 
 // replyServedBy answers every turn with text and a turn_usage naming the model
 // Quick served it with.
@@ -41,8 +62,8 @@ func TestJSONResponsesNameServedModel(t *testing.T) {
 			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
 				t.Fatalf("request failed: %d %s", response.Code, response.Body.String())
 			}
-			if body.Model != testServedModel {
-				t.Fatalf("model = %q, want the served model %q", body.Model, testServedModel)
+			if body.Model != testClientModel {
+				t.Fatalf("model = %q, want the served model %q", body.Model, testClientModel)
 			}
 		})
 	}
@@ -79,10 +100,33 @@ func TestStreamNamesLastServedModelForMode(t *testing.T) {
 	if seen := streamModels("quick-opus-5.5", "one"); len(seen) != 1 || !seen["quick-opus-5.5"] {
 		t.Fatalf("a cold stream must name the requested model in every chunk, got %v", seen)
 	}
-	if seen := streamModels("quick-opus-5.5", "two"); len(seen) != 1 || !seen[testServedModel] {
+	if seen := streamModels("quick-opus-5.5", "two"); len(seen) != 1 || !seen[testClientModel] {
 		t.Fatalf("a stream after a served turn must name the served model in every chunk, got %v", seen)
 	}
 	if seen := streamModels("quick-haiku-5.5", "three"); len(seen) != 1 || !seen["quick-haiku-5.5"] {
 		t.Fatalf("another mode must not inherit the served model, got %v", seen)
+	}
+}
+
+// A Responses stream starts before the turn's usage, but its terminal response
+// names the model this turn was served with, even on a cold start.
+func TestResponsesStreamCompletesWithServedModel(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { replyServedBy(ws, testServedModel) }
+	response := postAPI(srv, "/v1/responses", `{"model":"quick-opus-5.5","stream":true,"input":"hi"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("stream failed: %d %s", response.Code, response.Body.String())
+	}
+	models := map[string]string{}
+	for _, frame := range namedFrames(response.Body.String()) {
+		if resp, _ := frame.data["response"].(map[string]any); resp != nil {
+			if model, _ := resp["model"].(string); model != "" {
+				models[frame.event] = model
+			}
+		}
+	}
+	if models["response.created"] != "quick-opus-5.5" || models["response.completed"] != testClientModel {
+		t.Fatalf("created must echo the request on a cold start and completed must name the served model, got %v", models)
 	}
 }

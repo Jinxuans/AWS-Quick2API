@@ -578,6 +578,12 @@
     }).join("");
   }
 
+  /* Model cell: the requested name, with the model Quick served it with below */
+  function modelCell(r) {
+    const served = r.served_model ? `<div class="cell-sub mono">${esc(r.served_model)}</div>` : "";
+    return `<div>${esc(r.model)}</div>${served}`;
+  }
+
   /* Request timing and session cells, shared by both request tables */
   // Output speed counts only the generation phase: tokens over the time after
   // the first output, and only when that phase is long enough to mean much.
@@ -639,7 +645,7 @@
       return `
         <tr${requestRowAttrs(r)}>
           <td class="mono">${esc(fmtClock(r.timestamp))}</td>
-          <td class="mono">${esc(r.model)}</td>
+          <td class="mono">${modelCell(r)}</td>
           <td class="mono" title="${esc(acctCell.title)}">${esc(acctCell.label)}</td>
           ${sessionCell(r)}
           <td class="num mono">${fmtCompact(r.total_tokens)}${cacheTag}</td>
@@ -921,7 +927,7 @@
           <td class="mono">${esc(fmtClock(r.timestamp))}</td>
           <td class="mono" style="color:var(--ink-muted)" title="${esc(r.id || "")}">${esc(shortID)}</td>
           ${sessionCell(r)}
-          <td class="mono">${esc(r.model)}</td>
+          <td class="mono">${modelCell(r)}</td>
           <td class="mono" title="${esc(acctCell.title)}">${esc(acctCell.label)}</td>
           <td>${chips.join(" ") || "-"}</td>
           <td class="num mono">${fmtCompact(r.input_tokens)} / <span style="color:var(--cache)">${fmtCompact(r.cache_read_tokens)}</span> / ${fmtCompact(r.output_tokens)}</td>
@@ -1644,7 +1650,8 @@
     const kv = [
       detailKV("状态", statusPill),
       detailKV("HTTP", esc((end && end.http) || "-")),
-      detailKV("模型", esc(start.model || "-")),
+      detailKV("请求模型", esc(start.model || "-")),
+      detailKV("实际模型", esc((end && end.served_model) || "-")),
       detailKV("模式 / 思考", esc([start.mode, start.effort].filter(Boolean).join(" / ") || "-")),
       detailKV("总耗时", esc(end ? fmtLatency(end.latency_ms) : "--")),
       detailKV("首字", esc(end && end.ttft_ms ? fmtLatency(end.ttft_ms) : "--")),

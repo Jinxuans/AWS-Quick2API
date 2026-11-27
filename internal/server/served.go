@@ -1,6 +1,8 @@
 package server
 
 import (
+	"regexp"
+	"strings"
 	"sync"
 
 	"quick2api/internal/quick"
@@ -41,9 +43,10 @@ func (m *servedModels) record(region, agentMode string, usage *quick.TurnUsage) 
 	m.last[servedKey(region, agentMode)] = served
 }
 
-// servedModel is the model Quick says served the turn: served_model_id, else
-// resolved_model_id, else "".
-func servedModel(usage *quick.TurnUsage) string {
+// servedModelID is the model Quick says served the turn, as Quick names it
+// (a Bedrock model ID such as us.anthropic.claude-opus-5-5): served_model_id,
+// else resolved_model_id, else "". Logs and statistics keep this form.
+func servedModelID(usage *quick.TurnUsage) string {
 	if usage == nil {
 		return ""
 	}
@@ -51,4 +54,34 @@ func servedModel(usage *quick.TurnUsage) string {
 		return usage.ServedModelID
 	}
 	return usage.ResolvedModelID
+}
+
+// servedModel is the served model as a response names it (clientModelName).
+func servedModel(usage *quick.TurnUsage) string {
+	return clientModelName(servedModelID(usage))
+}
+
+// bedrockProfiles are the prefixes of Bedrock's cross-Region inference
+// profiles, which pick where the model runs, not which model it is.
+var bedrockProfiles = []string{"global.", "us-gov.", "us.", "eu.", "apac.", "jp.", "au.", "ca."}
+
+// bedrockVersion is the version Bedrock appends to a dated model ID
+// (anthropic.claude-haiku-4-5-20251001-v1:0).
+var bedrockVersion = regexp.MustCompile(`-v\d+(:\d+)?$`)
+
+// clientModelName turns a Bedrock Anthropic model ID into the name
+// Anthropic's own API returns (us.anthropic.claude-opus-5-5 → claude-opus-5-5),
+// which clients match for context windows and pricing. Any other ID is kept.
+func clientModelName(id string) string {
+	name := id
+	for _, profile := range bedrockProfiles {
+		if strings.HasPrefix(name, profile) {
+			name = name[len(profile):]
+			break
+		}
+	}
+	if !strings.HasPrefix(name, "anthropic.") {
+		return id
+	}
+	return bedrockVersion.ReplaceAllString(strings.TrimPrefix(name, "anthropic."), "")
 }

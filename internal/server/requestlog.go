@@ -332,6 +332,7 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 	}
 	if u := out.usage; u != nil {
 		end.Usage = &convlog.Usage{Input: u.InputTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheWriteTokens, Output: u.OutputTokens}
+		end.ServedModel = servedModelID(u)
 	}
 	if status != "ok" {
 		end.Error = logError(out.status, out.errMsg)

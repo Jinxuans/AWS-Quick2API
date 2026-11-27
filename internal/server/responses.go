@@ -1024,6 +1024,16 @@ func responsesCallItem(tool quick.ToolUse, names responsesToolNames) map[string]
 
 func (r *responsesStreamSink) Usage(usage *quick.TurnUsage) { r.usage = usage }
 
+// finalModel is the model the terminal response names. The stream began with
+// the model Quick last served this mode with; by the end this turn's own
+// report is in, and the terminal response is the object clients keep.
+func (r *responsesStreamSink) finalModel() string {
+	if served := servedModel(r.usage); served != "" {
+		return served
+	}
+	return r.model
+}
+
 func (r *responsesStreamSink) KeepAlive() { r.out.comment("keep-alive") }
 
 func (r *responsesStreamSink) Finish(reason string) {
@@ -1036,7 +1046,7 @@ func (r *responsesStreamSink) Finish(reason string) {
 	event := "response." + status
 	r.emit(event, map[string]any{
 		"type":     event,
-		"response": responsesObject(r.id, r.model, r.created, status, incomplete, r.outputs, r.usage, r.echo),
+		"response": responsesObject(r.id, r.finalModel(), r.created, status, incomplete, r.outputs, r.usage, r.echo),
 	})
 }
 
@@ -1052,7 +1062,7 @@ func (r *responsesStreamSink) Fail(status int, code, message string) {
 	// is response.failed, carrying the output produced before it.
 	r.closeReasoning()
 	r.closeMessage()
-	response := responsesObject(r.id, r.model, r.created, "failed", "", r.outputs, r.usage, r.echo)
+	response := responsesObject(r.id, r.finalModel(), r.created, "failed", "", r.outputs, r.usage, r.echo)
 	response["error"] = map[string]any{"code": code, "message": message}
 	r.emit("response.failed", map[string]any{"type": "response.failed", "response": response})
 }

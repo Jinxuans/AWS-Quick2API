@@ -124,7 +124,10 @@ type TurnEnd struct {
 	TTFTMs    int64  `json:"ttft_ms,omitempty"`
 	Attempts  int    `json:"attempts"`
 	Usage     *Usage `json:"usage,omitempty"`
-	Error     *Error `json:"error,omitempty"`
+	// ServedModel is the model Quick reported serving the reply, as Quick
+	// names it (us.anthropic.claude-opus-5-5); "" when it sent no usage.
+	ServedModel string `json:"served_model,omitempty"`
+	Error       *Error `json:"error,omitempty"`
 }
 
 // Rejected is a request refused before it reached a conversation.

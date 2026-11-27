@@ -11,15 +11,18 @@ import (
 
 // RequestRecord stores privacy-safe metadata for one completed /v1/chat/completions request.
 type RequestRecord struct {
-	ID         string `json:"id"`
-	Timestamp  int64  `json:"timestamp"`
-	Model      string `json:"model"`
-	AccountID  string `json:"account_id,omitempty"`
-	Stream     bool   `json:"stream"`
-	ToolCalls  int    `json:"tool_calls,omitempty"`
-	Status     string `json:"status"` // "ok" or error code
-	HTTPStatus int    `json:"http_status"`
-	LatencyMs  int64  `json:"latency_ms"`
+	ID        string `json:"id"`
+	Timestamp int64  `json:"timestamp"`
+	Model     string `json:"model"`
+	// ServedModel is the model Quick reported serving the request, as Quick
+	// names it; "" when it sent no usage.
+	ServedModel string `json:"served_model,omitempty"`
+	AccountID   string `json:"account_id,omitempty"`
+	Stream      bool   `json:"stream"`
+	ToolCalls   int    `json:"tool_calls,omitempty"`
+	Status      string `json:"status"` // "ok" or error code
+	HTTPStatus  int    `json:"http_status"`
+	LatencyMs   int64  `json:"latency_ms"`
 	// TTFTMs runs from request start to the first reply output handed to the
 	// client on the answering attempt; 0 when nothing was output.
 	TTFTMs           int64   `json:"ttft_ms,omitempty"`

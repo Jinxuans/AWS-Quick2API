@@ -639,6 +639,7 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		rec.CacheWriteTokens = u.CacheWriteTokens
 		rec.TotalTokens = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
 		rec.CostUSD = u.CostUSD
+		rec.ServedModel = servedModelID(u)
 	}
 	s.metrics.Record(rec)
 	s.health.Record(m.httpStatus, rec.TTFTMs)
