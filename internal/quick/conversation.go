@@ -1193,7 +1193,11 @@ func (c *conversation) toolResults(ctx context.Context, results []chat.Block, tr
 			},
 			"error": nil,
 		}
-		if err := c.write(map[string]any{"type": "tool_result", "payload": body}); err != nil {
+		frame := map[string]any{"type": "tool_result", "payload": body}
+		if err := fitToolResult(frame, content); err != nil {
+			return err
+		}
+		if err := c.write(frame); err != nil {
 			return err
 		}
 	}
@@ -1201,9 +1205,45 @@ func (c *conversation) toolResults(ctx context.Context, results []chat.Block, tr
 	return nil
 }
 
+// maxToolResultFrame is the largest tool_result frame sent, as decoded JSON.
+// Quick silently drops a frame over 1 MiB (1,047,788 bytes went through,
+// 1,051,848 did not): the model never sees the result and calls the tool
+// again.
+const maxToolResultFrame = 1_000_000
+
+// fitToolResult shrinks an oversized tool result's text to fit frame under
+// maxToolResultFrame, keeping the head and the tail and saying what was cut,
+// so the model can narrow its next call. content is the frame's text parts.
+func fitToolResult(frame map[string]any, content []any) error {
+	encoded, err := MarshalAIDPInner(frame)
+	if err != nil || len(encoded) <= maxToolResultFrame {
+		return err
+	}
+	var parts []string
+	for _, part := range content {
+		parts = append(parts, part.(map[string]any)["text"].(string))
+	}
+	text := strings.Join(parts, "\n")
+	// JSON escaping makes a text byte cost one or more frame bytes, so
+	// cutting the measured excess in text bytes always fits; re-measure to
+	// be sure.
+	excess := len(encoded) - maxToolResultFrame
+	for keep := len(text) - excess - 1024; keep > 0; keep -= excess + 1024 {
+		head := alignUTF8Floor(text, keep*2/3)
+		tail := alignUTF8Ceil(text, len(text)-(keep-head))
+		note := fmt.Sprintf("\n\n[Quick2API: this tool result was %d bytes, over Quick's 1 MiB message limit; %d bytes from the middle were removed. Re-run the tool on a narrower range to see them.]\n\n", len(text), tail-head)
+		frame["payload"].(map[string]any)["result"].(map[string]any)["content"] = []any{map[string]any{"type": "text", "text": text[:head] + note + text[tail:]}}
+		if encoded, err = MarshalAIDPInner(frame); err != nil || len(encoded) <= maxToolResultFrame {
+			return err
+		}
+		excess = len(encoded) - maxToolResultFrame
+	}
+	return invalidRequest("tool result cannot be shrunk under Quick's message size limit")
+}
+
 // toolImageNote uploads one tool-result image to the session and returns the
-// text that replaces it in the result. A tool_result frame is capped at 64 KB,
-// so images travel as session files rather than inline data. Only an auth
+// text that replaces it in the result. Images travel as session files rather
+// than inline data, which would take a frame's whole budget. Only an auth
 // failure is returned; other failures are reported to the model in the note.
 func (c *conversation) toolImageNote(ctx context.Context, image chat.Image) (string, error) {
 	data, mimeType, err := c.imageBytes(ctx, image)

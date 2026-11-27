@@ -1404,6 +1404,37 @@ func TestConversationRemovesDeviceAfterLostRegistration(t *testing.T) {
 	})
 }
 
+// A tool result over Quick's 1 MiB frame limit is cut in the middle to fit,
+// keeping its head and tail and saying how much was removed; JSON escaping
+// is counted. A result that fits is sent as it is.
+func TestToolResultFitsQuickFrameLimit(t *testing.T) {
+	frameFor := func(text string) (map[string]any, []any) {
+		content := []any{map[string]any{"type": "text", "text": text}}
+		return map[string]any{"type": "tool_result", "payload": map[string]any{
+			"tool_call_id": "t1", "result": map[string]any{"content": content, "isError": false}, "error": nil,
+		}}, content
+	}
+	small, content := frameFor("ok")
+	if err := fitToolResult(small, content); err != nil || small["payload"].(map[string]any)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"] != "ok" {
+		t.Fatalf("a small result must pass unchanged: %v", err)
+	}
+	text := "HEAD-MARK\n" + strings.Repeat("\"quoted\" line\n", 120_000) + "TAIL-MARK"
+	big, content := frameFor(text)
+	if err := fitToolResult(big, content); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := MarshalAIDPInner(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := big["payload"].(map[string]any)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if len(encoded) > maxToolResultFrame || !strings.HasPrefix(got, "HEAD-MARK") || !strings.HasSuffix(got, "TAIL-MARK") ||
+		!strings.Contains(got, "over Quick's 1 MiB message limit") {
+		t.Fatalf("frame %d bytes (limit %d); head=%v tail=%v", len(encoded), maxToolResultFrame,
+			strings.HasPrefix(got, "HEAD-MARK"), strings.HasSuffix(got, "TAIL-MARK"))
+	}
+}
+
 // A response whose body stops arriving is the network's failure, retryable
 // on another attempt, not invalid JSON and not a stalled stream.
 func TestConversationCutOffResponseIsNetworkFailure(t *testing.T) {
