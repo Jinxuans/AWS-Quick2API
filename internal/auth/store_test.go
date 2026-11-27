@@ -280,6 +280,40 @@ func TestStoreDifferentiatedCooldownsAndQuota(t *testing.T) {
 	}
 }
 
+// A quota cooldown the next usage snapshot contradicts (quota left in every
+// window) shrinks to a short recheck; other cooldowns stay as they are.
+func TestStoreQuotaLeftShortensQuotaCooldown(t *testing.T) {
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, `{"accounts":[
+		{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at1","access_token_expiry":2000000000},
+		{"id":"a2","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at2","access_token_expiry":2000000000}
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.MarkCooldownWithKind("a1", CooldownMonthlyQuota, 6*time.Hour, "usage limit")
+	store.MarkCooldownWithKind("a2", CooldownAuthFailed, time.Hour, "refresh failed")
+	left := &QuotaInfo{MonthlyUsed: 50, MonthlyLimit: 600, SessionUsed: 10, SessionLimit: 100}
+	for _, id := range []string{"a1", "a2"} {
+		if kind, _ := store.UpdateQuota(id, left); kind != "" {
+			t.Fatalf("%s: quota left must not set a cooldown, got %q", id, kind)
+		}
+	}
+	for _, st := range store.Statuses() {
+		switch st.ID {
+		case "a1":
+			if st.CooldownRemainingSec > int64(quotaRecheck/time.Second) {
+				t.Fatalf("a1: quota cooldown left = %ds, want at most the recheck", st.CooldownRemainingSec)
+			}
+		case "a2":
+			if st.CooldownRemainingSec < 59*60 {
+				t.Fatalf("a2: auth cooldown left = %ds, want it untouched", st.CooldownRemainingSec)
+			}
+		}
+	}
+}
+
 func TestStoreQuotaStopPercent(t *testing.T) {
 	dir := t.TempDir()
 	writeAccountFiles(t, dir, `{"accounts":[

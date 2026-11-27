@@ -1253,10 +1253,23 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 				rt.cooldownKind = kind
 			}
 			rt.lastError = reason
+		} else if (qc.MonthlyLimit > 0 || qc.SessionLimit > 0) &&
+			(rt.cooldownKind == CooldownSessionQuota || rt.cooldownKind == CooldownMonthlyQuota) {
+			// Quota is left, so the quota cooldown was a guess (a usage
+			// notice whose window could not be classified, or a window that
+			// reset early). Recheck it soon instead of idling the account
+			// for hours; Quick refusing again cools it down again.
+			if recheck := now.Add(quotaRecheck); rt.cooldownUntil.After(recheck) {
+				rt.cooldownUntil = recheck
+			}
 		}
 	}
 	return kind, dur
 }
+
+// quotaRecheck is the most a quota cooldown lasts once a usage snapshot shows
+// quota left.
+const quotaRecheck = 5 * time.Minute
 
 // reachedQuotaStop reports usage at or past stop percent. Quick may omit the
 // percentage, so used/limit counts as well when the limit is known.
