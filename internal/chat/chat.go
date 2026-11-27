@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 )
 
@@ -68,6 +69,11 @@ type Image struct {
 	Data     []byte
 	URL      string
 }
+
+// ErrUnreadableImage is a message image that is neither base64 image data nor
+// an http(s) URL. The request fails with it: a reply that never saw the image
+// would answer a different question.
+var ErrUnreadableImage = errors.New("an image in the messages is neither valid base64 image data nor an http(s) URL")
 
 // ImageDigest identifies an image in a conversation key. The bytes never leave
 // the upload path; only this digest is replayed.

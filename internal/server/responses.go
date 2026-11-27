@@ -263,7 +263,10 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage) error,
 			if role == "" {
 				continue
 			}
-			blocks, images := responsesContent(item.Content, &imageIndex)
+			blocks, images, err := responsesContent(item.Content, &imageIndex)
+			if err != nil {
+				return nil, nil, err
+			}
 			if len(blocks) == 0 {
 				continue
 			}
@@ -370,20 +373,22 @@ func functionArguments(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []chat.Image) {
+// responsesContent converts a message's content. An image it cannot read
+// fails the request: answering without it would answer a different question.
+func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []chat.Image, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
 		if strings.TrimSpace(text) == "" {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return []chat.Block{{Type: "text", Text: text}}, nil
+		return []chat.Block{{Type: "text", Text: text}}, nil, nil
 	}
 	var parts []json.RawMessage
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	blocks := make([]chat.Block, 0, len(parts))
 	var images []chat.Image
@@ -410,10 +415,12 @@ func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []cha
 			}
 		case "input_image", "image_url":
 			url := responsesImageURL(part.ImageURL, part.URL)
-			if image, ok := responsesImage(url, imageIndex); ok {
-				images = append(images, image)
-				blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(image)})
+			image, ok := responsesImage(url, imageIndex)
+			if !ok {
+				return nil, nil, chat.ErrUnreadableImage
 			}
+			images = append(images, image)
+			blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(image)})
 		case "input_file":
 			name := part.Filename
 			if name == "" {
@@ -422,7 +429,7 @@ func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []cha
 			blocks = append(blocks, chat.Block{Type: "text", Text: "[file omitted: Quick cloud cannot read " + name + "]"})
 		}
 	}
-	return blocks, images
+	return blocks, images, nil
 }
 
 func responsesImageURL(raw json.RawMessage, fallback string) string {

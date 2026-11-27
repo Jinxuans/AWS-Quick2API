@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompt"
 )
 
 type namedFrame struct {
@@ -448,6 +450,31 @@ func TestAnthropicSystemDropsBillingHeader(t *testing.T) {
 	}
 	if want := "You are a security monitor.\n\nQuote x-anthropic-billing-header: only when asked."; converted.System != want {
 		t.Fatalf("system = %q, want %q", converted.System, want)
+	}
+}
+
+// A message image the gateway cannot read fails the request in every
+// protocol, instead of being dropped so the model answers without it.
+func TestUnreadableMessageImageFailsRequest(t *testing.T) {
+	const bad = `"data:image/png;base64,***not base64***"`
+	_, anthropicErr := parseAnthropicRequest(anthropicRequest{
+		Model: "quick-opus-5.5",
+		Messages: []anthropicMessage{{Role: "user", Content: json.RawMessage(
+			`[{"type":"text","text":"what is this?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"***"}}]`)}},
+	})
+	_, openaiErr := prompt.Build(prompt.ChatCompletionRequest{
+		Model: "quick-opus-5.5",
+		Messages: []prompt.Message{{Role: "user", Content: json.RawMessage(
+			`[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":` + bad + `}}]`)}},
+	})
+	_, responsesErr := parseResponsesRequest(responsesRequest{
+		Model: "quick-opus-5.5",
+		Input: json.RawMessage(`[{"type":"message","role":"user","content":[{"type":"input_text","text":"what is this?"},{"type":"input_image","image_url":` + bad + `}]}]`),
+	})
+	for name, err := range map[string]error{"anthropic": anthropicErr, "openai": openaiErr, "responses": responsesErr} {
+		if !errors.Is(err, chat.ErrUnreadableImage) {
+			t.Errorf("%s: err = %v, want ErrUnreadableImage", name, err)
+		}
 	}
 }
 

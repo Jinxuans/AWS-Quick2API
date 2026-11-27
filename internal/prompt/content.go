@@ -11,53 +11,54 @@ import (
 
 // ExtractMessageContent extracts text and images from an OpenAI message
 // content value. Both the plain-string and the content-part forms are
-// accepted, including Anthropic-style base64 image sources.
-func ExtractMessageContent(raw json.RawMessage) (string, []chat.Image) {
+// accepted, including Anthropic-style base64 image sources. An image part it
+// cannot read fails with chat.ErrUnreadableImage.
+func ExtractMessageContent(raw json.RawMessage) (string, []chat.Image, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return "", nil
+		return "", nil, nil
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return text, nil
+		return text, nil, nil
 	}
 	var parts []contentPart
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return strings.TrimSpace(string(raw)), nil
+		return strings.TrimSpace(string(raw)), nil, nil
 	}
 	var texts []string
 	var images []chat.Image
 	for _, part := range parts {
+		url := ""
 		switch part.Type {
 		case "text", "input_text", "output_text":
 			if part.Text != "" {
 				texts = append(texts, part.Text)
 			}
+			continue
 		case "image_url", "input_image":
-			if url := extractImageURL(part.ImageURL, part.URL); url != "" {
-				if image, ok := imageFromURL(url, len(images)); ok {
-					images = append(images, image)
-				}
-			}
+			url = extractImageURL(part.ImageURL, part.URL)
 		case "image":
-			if part.Source == nil {
-				continue
-			}
-			if strings.EqualFold(part.Source.Type, "base64") && part.Source.Data != "" {
+			switch {
+			case part.Source == nil:
+			case strings.EqualFold(part.Source.Type, "base64") && part.Source.Data != "":
 				mimeType := strings.TrimSpace(part.Source.MediaType)
 				if mimeType == "" {
 					mimeType = "image/png"
 				}
-				if image, ok := imageFromURL("data:"+mimeType+";base64,"+part.Source.Data, len(images)); ok {
-					images = append(images, image)
-				}
-			} else if url := strings.TrimSpace(part.Source.URL); url != "" {
-				if image, ok := imageFromURL(url, len(images)); ok {
-					images = append(images, image)
-				}
+				url = "data:" + mimeType + ";base64," + part.Source.Data
+			default:
+				url = strings.TrimSpace(part.Source.URL)
 			}
+		default:
+			continue
 		}
+		image, ok := imageFromURL(url, len(images))
+		if !ok {
+			return "", nil, chat.ErrUnreadableImage
+		}
+		images = append(images, image)
 	}
-	return strings.Join(texts, "\n"), images
+	return strings.Join(texts, "\n"), images, nil
 }
 
 type contentPart struct {

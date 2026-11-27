@@ -45,7 +45,10 @@ func Build(req ChatCompletionRequest) (chat.Request, error) {
 		if role != "system" && role != "developer" {
 			break
 		}
-		text, _ := ExtractMessageContent(req.Messages[index].Content)
+		text, _, err := ExtractMessageContent(req.Messages[index].Content)
+		if err != nil {
+			return chat.Request{}, err
+		}
 		if strings.TrimSpace(text) != "" {
 			leading = append(leading, text)
 		}
@@ -71,7 +74,10 @@ func Build(req ChatCompletionRequest) (chat.Request, error) {
 
 func appendMessage(out *chat.Request, message Message, final bool) error {
 	role := strings.ToLower(strings.TrimSpace(message.Role))
-	text, images := ExtractMessageContent(message.Content)
+	text, images, err := ExtractMessageContent(message.Content)
+	if err != nil {
+		return err
+	}
 	blocks := make([]chat.Block, 0, 2+len(images))
 	if strings.TrimSpace(text) != "" {
 		blocks = append(blocks, chat.Block{Type: "text", Text: text})

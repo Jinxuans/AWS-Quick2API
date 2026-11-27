@@ -353,7 +353,7 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 		case "image":
 			image, ok := anthropicImage(rawBlock, imageIndex)
 			if !ok {
-				continue
+				return nil, nil, chat.ErrUnreadableImage
 			}
 			images = append(images, image)
 			out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(image)})
