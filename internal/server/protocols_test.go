@@ -299,6 +299,29 @@ func TestResponsesEndpointStreamAndCustomToolHistory(t *testing.T) {
 	}
 }
 
+// A Responses stream that fails after output started ends with the terminal
+// response.failed, carrying the error and the output produced so far.
+func TestResponsesStreamFailureEndsWithResponseFailed(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		gatewayFrame(ws, "text_delta", map[string]any{"delta": "Partial."})
+		gatewayFrame(ws, "stream_ended", map[string]any{})
+	}
+	response := postJSONTo(t, srv, "/v1/responses", `{"model":"quick-opus-5.5","stream":true,"input":"hi"}`)
+	frames := namedFrames(response.Body.String())
+	if response.Code != http.StatusOK || len(frames) == 0 {
+		t.Fatalf("responses stream: %d %s", response.Code, response.Body.String())
+	}
+	last := frames[len(frames)-1]
+	failed, _ := last.data["response"].(map[string]any)
+	apiErr, _ := failed["error"].(map[string]any)
+	output, _ := failed["output"].([]any)
+	if last.event != "response.failed" || failed["status"] != "failed" || apiErr["code"] == nil || len(output) != 1 {
+		t.Fatalf("terminal event %q: %v", last.event, last.data)
+	}
+}
+
 // A content filter that stops a reply mid-stream must end it as filtered, not
 // as a normal stop or as a length cap without usage.
 func TestStreamedContentFilterEndsFiltered(t *testing.T) {

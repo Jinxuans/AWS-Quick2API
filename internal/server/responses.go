@@ -1044,6 +1044,13 @@ func (r *responsesStreamSink) Fail(status int, code, message string) {
 	r.emit("error", map[string]any{
 		"type": "error", "code": code, "message": message, "param": nil,
 	})
+	// Clients wait for a terminal response.* event; the stream's own failure
+	// is response.failed, carrying the output produced before it.
+	r.closeReasoning()
+	r.closeMessage()
+	response := responsesObject(r.id, r.model, r.created, "failed", "", r.outputs, r.usage, r.echo)
+	response["error"] = map[string]any{"code": code, "message": message}
+	r.emit("response.failed", map[string]any{"type": "response.failed", "response": response})
 }
 
 // responsesJSONSink assembles one complete Responses object.
