@@ -73,3 +73,48 @@ func TestReplyContinuationKeepsTurnOpen(t *testing.T) {
 		t.Fatalf("reply = %q", text)
 	}
 }
+
+// Quick resumes its text after running one of its own tools inside the same
+// message, without a break (captured frames, 2026-11-27). The client gets a
+// paragraph break there; snapshots, which hold the unbroken text, still
+// reconcile, and the recorded reply is what the client saw.
+func TestReplySeparatesTextAroundBuiltInTools(t *testing.T) {
+	tool := func(id string) []inbound {
+		return []inbound{
+			frame("tool_start", map[string]any{"tool_name": "ripgrep", "tool_id": id}),
+			frame("tool_arguments", map[string]any{"tool_id": id}),
+			frame("tool_result", map[string]any{"tool_id": id, "status": "complete"}),
+		}
+	}
+	full := "Searching the file.The flag cut values, retrying.\nA,B,C"
+	steps := append([]inbound{{kind: "message_start", messageID: "m1"}}, tool("t0")...)
+	steps = append(steps, frame("text_delta", map[string]any{"delta": "Searching the file."}))
+	steps = append(steps, tool("t1")...)
+	steps = append(steps, frame("text_delta", map[string]any{"delta": "The flag cut values, retrying.\n"}))
+	steps = append(steps, tool("t2")...)
+	steps = append(steps,
+		frame("text_delta", map[string]any{"delta": "A,B"}),
+		frame("text_complete", map[string]any{"text": full}),
+		frame("message_complete", map[string]any{"text": full}),
+	)
+	tr := newReplyTranslator("smart", "", nil)
+	var text string
+	done := false
+	for _, step := range steps {
+		events, finished, err := tr.ingest(step)
+		if err != nil {
+			t.Fatalf("%s: %v", step.kind, err)
+		}
+		done = done || finished
+		for _, event := range events {
+			text += event.Text
+		}
+	}
+	want := "Searching the file.\n\nThe flag cut values, retrying.\n\nA,B,C"
+	if !done || text != want {
+		t.Fatalf("reply = %q (done=%v), want %q", text, done, want)
+	}
+	if blocks := tr.blocks(); len(blocks) != 1 || blocks[0].Text != want {
+		t.Fatalf("recorded reply = %+v, want the text the client received", blocks)
+	}
+}

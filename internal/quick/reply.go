@@ -30,6 +30,12 @@ type replyTranslator struct {
 	finished     bool
 	sawThinking  bool
 	textReleased bool
+	// held is the client text kept back while the reply could still be the
+	// usage-limit notice; emit releases it whole.
+	held string
+	// toolGap is set when Quick ran one of its own tools after text of this
+	// turn: the text that follows gets a paragraph break (see addText).
+	toolGap bool
 
 	// A multi-step turn sends one message_start…message_complete per step;
 	// every message_complete but the last carries continuation_expected.
@@ -72,8 +78,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		if delta == "" {
 			return nil, false, nil
 		}
-		t.text += delta
-		return t.emit(delta, false), false, nil
+		return t.emit(t.addText(delta), false), false, nil
 	case "text_complete":
 		t.active = true
 		snapshot := stringField(payload, "text")
@@ -87,8 +92,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		if suffix == "" {
 			return nil, false, nil
 		}
-		t.text += suffix
-		return t.emit(suffix, false), false, nil
+		return t.emit(t.addText(suffix), false), false, nil
 	case "thinking_delta":
 		t.active = true
 		delta := stringField(payload, "delta", "text")
@@ -132,17 +136,17 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 			if suffix, err = t.reconcile(snapshot); err != nil {
 				return nil, false, err
 			}
-			t.text += suffix
 		}
+		out := t.addText(suffix)
 		if more {
 			t.continuing = true
-			return t.emit(suffix, false), false, nil
+			return t.emit(out, false), false, nil
 		}
 		if !t.textReleased && !t.hasUsage && strings.TrimSpace(t.text) == usageLimitNotice {
 			return nil, false, &UpstreamError{Kind: "usage_blocked", Code: "usage_blocked", Msg: usageLimitNotice}
 		}
 		t.finished = true
-		return t.emit(suffix, true), true, nil
+		return t.emit(out, true), true, nil
 	case "stream_ended", "turn_ended", "turn_completed", "chat_complete":
 		if event.kind != "stream_ended" && !t.active {
 			// Names other clients treat as terminal; at the start of a turn
@@ -177,7 +181,15 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		return nil, false, &UpstreamError{Kind: "rate_limited", Code: "rate_limited", Msg: message}
 	case "error":
 		return nil, false, event.failure()
-	case "tool_start", "tool_arguments", "tool_result", "tool_result_projection":
+	case "tool_start":
+		// Quick runs its own workspace tools inside a message and resumes
+		// its text without a break; official clients show a tool card there.
+		t.active = true
+		if strings.TrimSpace(t.text) != "" {
+			t.toolGap = true
+		}
+		return nil, false, nil
+	case "tool_arguments", "tool_result", "tool_result_projection":
 		// Quick's own workspace tools are not caller tools.
 		t.active = true
 		return nil, false, nil
@@ -251,6 +263,34 @@ func (t *replyTranslator) nextMessage() []StreamEvent {
 	return events
 }
 
+// addText appends upstream text to the reply and returns the text the client
+// gets for it: the same, preceded by a paragraph break when Quick ran one of
+// its own tools since the previous text. The break goes to the client only;
+// t.text stays exactly what Quick sent, as snapshot reconciliation needs.
+func (t *replyTranslator) addText(text string) string {
+	gap := ""
+	if t.toolGap && strings.TrimSpace(text) != "" {
+		t.toolGap = false
+		gap = paragraphBreak(t.text, text)
+	}
+	t.text += text
+	return gap + text
+}
+
+// paragraphBreak is what puts a blank line between prev and next, counting
+// the newlines they already end and start with.
+func paragraphBreak(prev, next string) string {
+	newlines := len(prev) - len(strings.TrimRight(prev, "\n"))
+	newlines += len(next) - len(strings.TrimLeft(next, "\n"))
+	switch {
+	case newlines >= 2:
+		return ""
+	case newlines == 1:
+		return "\n"
+	}
+	return "\n\n"
+}
+
 func (t *replyTranslator) addUsage(usage TurnUsage) {
 	t.contextUsage = &usage
 	t.totalOutput += usage.OutputTokens
@@ -284,11 +324,12 @@ func (t *replyTranslator) emit(raw string, finish bool) []StreamEvent {
 	// Quick can deliver its quota notice as ordinary text without token usage.
 	// Hold a matching prefix so the server can switch accounts before sending it.
 	if !t.textReleased {
+		t.held += raw
 		if !finish && !t.hasUsage && strings.HasPrefix(usageLimitNotice, strings.TrimSpace(t.text)) {
 			return nil
 		}
 		t.textReleased = true
-		raw = t.text
+		raw, t.held = t.held, ""
 	}
 	text := t.filter.push(raw, finish)
 	if text == "" {
