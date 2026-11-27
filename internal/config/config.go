@@ -34,9 +34,15 @@ type Config struct {
 	// generated on first start.
 	APIKeys []string `yaml:"api_keys"`
 	// AdminAPIKeys authorize scripted /admin/* calls; api_keys never do.
-	AdminAPIKeys  []string `yaml:"admin_api_keys"`
-	APIKeyFile    string   `yaml:"api_key_file"`
-	AdminPassword string   `yaml:"admin_password"`
+	AdminAPIKeys []string `yaml:"admin_api_keys"`
+	APIKeyFile   string   `yaml:"api_key_file"`
+	// APIKeyPolicyFile keeps per-key limits (models, expiry, daily requests,
+	// tokens) and usage, edited in the console.
+	APIKeyPolicyFile string `yaml:"api_key_policy_file"`
+	// CORSAllowedOrigins are the browser origins /v1/* answers; empty
+	// answers every origin.
+	CORSAllowedOrigins []string `yaml:"cors_allowed_origins"`
+	AdminPassword      string   `yaml:"admin_password"`
 	// AccountsDir holds one JSON file per account.
 	AccountsDir    string `yaml:"accounts_dir"`
 	ProxyURL       string `yaml:"proxy_url"`
@@ -98,6 +104,7 @@ func Default() Config {
 		ListenAddrs:              []string{"127.0.0.1:18082"},
 		AccountsDir:              "accounts",
 		APIKeyFile:               "api_key.txt",
+		APIKeyPolicyFile:         "api_key_policies.json",
 		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
 		UserLocale:               "en-US",
 		UserTimezone:             "UTC",
@@ -227,6 +234,16 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if strings.TrimSpace(cfg.APIKeyFile) == "" {
 		cfg.APIKeyFile = "api_key.txt"
+	}
+	if strings.TrimSpace(cfg.APIKeyPolicyFile) == "" {
+		cfg.APIKeyPolicyFile = "api_key_policies.json"
+	}
+	for i, origin := range cfg.CORSAllowedOrigins {
+		origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+		if origin != "*" && !strings.HasPrefix(origin, "http://") && !strings.HasPrefix(origin, "https://") {
+			return cfg, fmt.Errorf("cors_allowed_origins entries must be \"*\" or an origin such as \"https://app.example.com\", got %q", origin)
+		}
+		cfg.CORSAllowedOrigins[i] = origin
 	}
 	if cfg.RequestLog == nil {
 		cfg.RequestLog = boolPtr(true)

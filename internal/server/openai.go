@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
@@ -32,6 +33,8 @@ type Server struct {
 	store     *auth.Store
 	manager   *quick.Manager
 	metrics   *telemetry.Metrics
+	health    *telemetry.HealthWindow // upstream health from recent requests
+	keys      *apikeys.Store          // inference key limits and usage
 	logs      *telemetry.LogBuffer
 	adminAuth *adminAuthManager
 	webLogins *webLogins                    // console sign-ins (oauth_admin.go)
@@ -57,6 +60,8 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		store:      store,
 		manager:    manager,
 		metrics:    telemetry.NewMetrics(),
+		health:     telemetry.NewHealthWindow(),
+		keys:       apikeys.NewMemory(),
 		logs:       telemetry.NewLogBuffer(1000),
 		adminAuth:  newAdminAuthManager(config.AdminUsername, adminPass),
 		webLogins:  newWebLogins(),
@@ -83,17 +88,22 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/auth/logout", s.handleAdminAuthLogout)
 	s.mux.HandleFunc("/admin/auth/me", s.handleAdminAuthMe)
 	s.mux.HandleFunc("/healthz", s.handleHealth)
-	s.mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
-	s.mux.HandleFunc("/v1/models/", s.withAuth(s.handleModelGet))
-	s.mux.HandleFunc("/v1/chat/completions", s.withRequestLog(s.withAuth(s.handleChatCompletions)))
-	s.mux.HandleFunc("/v1/messages", s.withRequestLog(s.withAuth(s.handleMessages)))
-	s.mux.HandleFunc("/v1/messages/count_tokens", s.withAuth(s.handleCountTokens))
-	s.mux.HandleFunc("/v1/responses", s.withRequestLog(s.withAuth(s.handleResponses)))
+	// A key's daily requests count turns only (serveCompletion).
+	s.mux.HandleFunc("/v1/models", s.withKeyAuth(s.handleModels))
+	s.mux.HandleFunc("/v1/models/", s.withKeyAuth(s.handleModelGet))
+	s.mux.HandleFunc("/v1/chat/completions", s.withRequestLog(s.withKeyAuth(s.handleChatCompletions)))
+	s.mux.HandleFunc("/v1/messages", s.withRequestLog(s.withKeyAuth(s.handleMessages)))
+	s.mux.HandleFunc("/v1/messages/count_tokens", s.withKeyAuth(s.handleCountTokens))
+	s.mux.HandleFunc("/v1/responses", s.withRequestLog(s.withKeyAuth(s.handleResponses)))
 	s.mux.HandleFunc("/admin/status", s.withAdminAuth(s.handleAdminStatus))
 	s.mux.HandleFunc("/admin/metrics", s.withAdminAuth(s.handleAdminMetrics))
 	s.mux.HandleFunc("/admin/metrics/reset", s.withAdminAuth(s.handleAdminMetricsReset))
 	s.mux.HandleFunc("/admin/logs", s.withAdminAuth(s.handleAdminLogs))
 	s.mux.HandleFunc("/admin/logs/clear", s.withAdminAuth(s.handleAdminLogsClear))
+	s.mux.HandleFunc("/admin/logs/export", s.withAdminAuth(s.handleAdminLogsExport))
+	// The console's playground runs turns without an inference key.
+	s.mux.HandleFunc("/admin/playground/models", s.withAdminSession(s.handleModels))
+	s.mux.HandleFunc("/admin/playground/chat", s.withRequestLog(s.withAdminSession(s.handleChatCompletions)))
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
 	s.mux.HandleFunc("/admin/requests/content", s.withAdminSession(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/reload", s.withAdminAuth(s.handleAdminReload))
@@ -110,6 +120,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/config", s.withAdminAuth(s.handleAdminConfig))
 	s.mux.HandleFunc("/admin/config/reload", s.withAdminAuth(s.handleAdminConfigReload))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
+	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
 	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))
 	return s
 }
@@ -139,9 +150,16 @@ func (s *Server) ReloadAccounts() (auth.ReloadResult, error) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/admin") {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, openai-beta")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		origin, ok := s.corsOrigin(r)
+		if ok {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, openai-beta")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		}
+		if origin != "*" {
+			// The answer depends on the request's Origin.
+			w.Header().Add("Vary", "Origin")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -150,17 +168,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// withAuth requires an inference key. Startup always configures one
-// (EnsureAPIKey), so a Server without keys admits nobody rather than everyone;
-// admin_api_keys are a separate set and do not open /v1.
-func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !keyListed(requestAPIKey(r), s.conf().APIKeys) {
-			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "authentication_error", "Invalid or missing API key.")
-			return
-		}
-		next(w, r)
+// corsOrigin is the Access-Control-Allow-Origin a /v1 response carries:
+// "*" when cors_allowed_origins is empty or lists "*", else the request's
+// Origin when it is listed.
+func (s *Server) corsOrigin(r *http.Request) (string, bool) {
+	allowed := s.conf().CORSAllowedOrigins
+	if len(allowed) == 0 {
+		return "*", true
 	}
+	origin := r.Header.Get("Origin")
+	for _, a := range allowed {
+		if a == "*" {
+			return "*", true
+		}
+		if origin != "" && strings.EqualFold(a, origin) {
+			return origin, true
+		}
+	}
+	return "", false
 }
 
 func extractBearer(hdr string) string {
@@ -181,6 +206,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusServiceUnavailable
 		label = "degraded"
 	}
+	upstream := s.health.Report()
+	if upstream.Status == "degraded" {
+		// Reported, not a 503: the gateway still serves, and a restart
+		// would not mend Quick.
+		label = "degraded"
+	}
 	w.Header().Set("X-Service", serviceName)
 	writeJSON(w, status, map[string]any{
 		"status":             label,
@@ -188,6 +219,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"enabled_accounts":   enabled,
 		"active_connections": s.manager.ActiveConnections(),
 		"active_sessions":    s.manager.Sessions(),
+		"upstream":           upstream,
 	})
 }
 
@@ -204,6 +236,7 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		"admin_session":       s.isAdminSession(r),
 		// Accounts are swept in the background; see StartCloudSkillsSweeper.
 		"cloud_skills_auto_disable": s.conf().CloudSkillsAutoDisable,
+		"upstream":                  s.health.Report(),
 	}
 	if r.URL.Query().Get("usage") == "1" {
 		usages := map[string]any{}
@@ -531,14 +564,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   data,
+		"data":   s.filterModels(r, data),
 	})
 }
 
 func (s *Server) handleModelGet(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 	resolved, ok := models.Resolve(id, "")
-	if !ok {
+	if !ok || !s.keyAllowsModel(r, id) {
 		writeOpenAIError(w, http.StatusNotFound, "model_not_found", "invalid_request_error", fmt.Sprintf("Model %q not found.", id))
 		return
 	}
@@ -572,6 +605,8 @@ type chatMetrics struct {
 	ttft       time.Duration // 0 when no reply output reached the client
 	sessionID  string
 	sessionNew bool
+	// apiKey is the inference key the request used, "" for the console.
+	apiKey string
 }
 
 func (s *Server) recordChatMetrics(m chatMetrics) {
@@ -606,6 +641,8 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		rec.CostUSD = u.CostUSD
 	}
 	s.metrics.Record(rec)
+	s.health.Record(m.httpStatus, rec.TTFTMs)
+	s.chargeKey(m.apiKey, int64(rec.TotalTokens))
 }
 
 // ---------------------------------------------------------------------------

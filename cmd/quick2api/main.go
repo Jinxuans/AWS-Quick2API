@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
 	"quick2api/internal/cli"
 	"quick2api/internal/config"
@@ -166,6 +167,11 @@ func main() {
 	handler.SetLogBuffer(logBuf)
 	handler.SetConfigFile(path)
 	handler.StartCloudSkillsSweeper(bgCtx)
+	keyPolicies, err := apikeys.Open(cfg.APIKeyPolicyFile)
+	if err != nil {
+		log.Fatalf("[quick2api] %v", err)
+	}
+	handler.SetKeyPolicies(bgCtx, keyPolicies, 10*time.Second)
 	if cfg.RequestLogEnabled() {
 		// Content retention applies even with content logging off, so text
 		// left by an earlier "errors"/"all" run still expires.
@@ -218,6 +224,10 @@ func main() {
 	defer shutdownCancel()
 	for _, srv := range httpServers {
 		_ = srv.Shutdown(shutdownCtx)
+	}
+	// After the servers drained, so the last requests' usage is kept.
+	if err := handler.FlushKeyPolicies(); err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
 	}
 	manager.Close()
 	wg.Wait()

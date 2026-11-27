@@ -69,6 +69,7 @@
           <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="logs">
             运行日志 <span id="nav-log-err" class="tab-badge badge-err hidden">0</span>
           </button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="playground">调试</button>
           <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="settings">设置</button>
         </nav>
 
@@ -308,6 +309,13 @@
             <button type="button" id="btn-logs-pause" class="btn btn-secondary">暂停跟踪</button>
             <button type="button" id="btn-logs-copy" class="btn btn-ghost">复制</button>
             <button type="button" id="btn-logs-clear" class="btn btn-ghost">清空缓冲</button>
+            <select id="log-export-days" class="select select-sm" aria-label="导出范围">
+              <option value="1">近 1 天</option>
+              <option value="3">近 3 天</option>
+              <option value="7">近 7 天</option>
+            </select>
+            <a id="btn-logs-export" class="btn btn-secondary" href="/admin/logs/export?days=1"
+              title="运行日志与请求日志元数据打包为 ZIP；不含对话正文">导出 ZIP</a>
           </div>
         </div>
 
@@ -398,6 +406,45 @@
           </article>
         </div>
       </section>
+
+      <!-- Playground Tab -->
+      <section id="view-playground" class="tab-view" role="tabpanel">
+        <div class="section-bar">
+          <div>
+            <h2 class="section-title">调试</h2>
+            <p class="section-desc">用账号池直接发一轮对话，不需要推理 Key；请求和其他请求一样记入日志与统计。</p>
+          </div>
+          <div class="action-row">
+            <button type="button" id="btn-pg-stop" class="btn btn-ghost" disabled>停止</button>
+            <button type="button" id="btn-pg-send" class="btn btn-primary">发送</button>
+          </div>
+        </div>
+        <div class="pg-grid">
+          <article class="panel pg-form">
+            <label class="field-label" for="pg-model">模型（可填别名，如 quick-opus-5.5-max）</label>
+            <input id="pg-model" type="text" class="input mono" list="pg-models" value="quick-balanced" />
+            <datalist id="pg-models"></datalist>
+            <label class="field-label" for="pg-system">系统提示（可空）</label>
+            <textarea id="pg-system" class="textarea" rows="3"></textarea>
+            <label class="field-label" for="pg-user">用户消息</label>
+            <textarea id="pg-user" class="textarea" rows="6">你好，用一句话介绍你自己。</textarea>
+            <label class="check-inline">
+              <input id="pg-stream" type="checkbox" checked />
+              <span>流式输出</span>
+            </label>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3 class="panel-title">回复</h3>
+                <p class="panel-desc mono" id="pg-meta">--</p>
+              </div>
+            </div>
+            <pre id="pg-thinking" class="log-viewer pg-output pg-thinking hidden"></pre>
+            <pre id="pg-output" class="log-viewer pg-output"></pre>
+          </article>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -440,6 +487,36 @@
           <button type="button" id="newkey-copy" class="btn btn-primary">复制</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- API Key Limit Modal -->
+  <div id="keylimit-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="keylimit-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="keylimit-modal-title" class="panel-title">Key 限制</h3>
+        <button type="button" id="keylimit-close" class="btn btn-ghost btn-icon" aria-label="关闭">✕</button>
+      </div>
+      <form id="keylimit-form" class="modal-body" autocomplete="off">
+        <div class="meta-text">Key：<span id="keylimit-key" class="mono strong-text"></span></div>
+        <div class="meta-text" id="keylimit-usage"></div>
+        <label class="field-label" for="keylimit-name">名称</label>
+        <input id="keylimit-name" type="text" class="input" placeholder="如 team-a" />
+        <label class="field-label" for="keylimit-models">可用模型（逗号分隔，支持 * 通配；留空为全部）</label>
+        <input id="keylimit-models" type="text" class="input mono" placeholder="quick-balanced, quick-opus-*" />
+        <label class="field-label" for="keylimit-expires">过期时间（留空为永不过期）</label>
+        <input id="keylimit-expires" type="datetime-local" class="input" />
+        <label class="field-label" for="keylimit-daily">每日请求数（UTC 日，0 为不限）</label>
+        <input id="keylimit-daily" type="number" class="input" min="0" step="1" value="0" />
+        <label class="field-label" for="keylimit-tokens">总 Token 数（含缓存读写，0 为不限）</label>
+        <input id="keylimit-tokens" type="number" class="input" min="0" step="1" value="0" />
+        <div id="keylimit-error" class="form-error hidden" role="alert"></div>
+        <div class="modal-foot">
+          <button type="button" id="keylimit-reset" class="btn btn-ghost">重置用量</button>
+          <button type="button" id="keylimit-clear" class="btn btn-ghost">清除限制</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
     </div>
   </div>
 

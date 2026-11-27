@@ -342,6 +342,10 @@
     } else {
       setHealthPill("ok", `运行中 · ${ready.length}/${enabled.length}`);
     }
+    const up = st.upstream;
+    if (up && up.status === "degraded" && ready.length > 0) {
+      setHealthPill("warn", `上游异常 · 5xx ${(up.error_rate * 100).toFixed(0)}%`);
+    }
 
     $("kpi-accounts").textContent = `${ready.length} / ${enabled.length}`;
     $("kpi-accounts-sub").textContent = `WS 连接 ${st.active_connections || 0}` + (cooling > 0 ? ` · 冷却 ${cooling}` : " · 全部健康");
@@ -357,7 +361,8 @@
 
     $("kpi-latency").textContent = fmtLatency(t.avg_latency_ms);
     const costStr = t.cost_usd > 0 ? ` · 成本 $${t.cost_usd.toFixed(4)}` : "";
-    $("kpi-latency-sub").textContent = `运行 ${fmtDuration(mt.uptime_sec)}${costStr}`;
+    const upStr = st.upstream && st.upstream.ttft_p50_ms > 0 ? ` · 近 5 分钟首字 P50 ${fmtLatency(st.upstream.ttft_p50_ms)}` : "";
+    $("kpi-latency-sub").textContent = `运行 ${fmtDuration(mt.uptime_sec)}${costStr}${upStr}`;
   }
 
   /* 24h Tufte SVG Chart */
@@ -1009,6 +1014,9 @@
     if (tab === "settings") {
       fetchSettings();
     }
+    if (tab === "playground") {
+      loadPlaygroundModels();
+    }
   }
 
   function openProxyModal(acctId) {
@@ -1133,14 +1141,204 @@
     const notes = [];
     if (list.locked_by) notes.push(`由环境变量 ${esc(list.locked_by)} 设置，不能在这里修改。`);
     if (list.from_file) notes.push("来自 api_key_file；生成新 Key 后，这个 Key 会一起写进 config.yaml。");
-    const rows = list.keys.map((k) => `<div class="key-row">
-        <span>${esc(k.masked)} <span class="meta-text">#${esc(k.id)}</span></span>
-        <button type="button" class="btn btn-ghost btn-sm" data-key-revoke="${esc(kind)}" data-key-id="${esc(k.id)}"
-          ${list.locked_by || lastInference ? "disabled" : ""} title="${lastInference ? "最后一个推理 Key 不能吊销" : "吊销后立即失效"}">吊销</button>
-      </div>`);
+    const inference = kind === "api_keys";
+    const rows = list.keys.map((k) => {
+      const limits = inference ? keyLimitsLine(k.limits) : "";
+      return `<div class="key-row">
+        <div class="key-main">
+          <span>${esc(k.masked)} <span class="meta-text">#${esc(k.id)}</span></span>
+          ${limits}
+        </div>
+        <div class="key-actions">
+          ${inference ? `<button type="button" class="btn btn-ghost btn-sm" data-key-limit="${esc(k.id)}" title="可用模型、过期时间、每日请求数、总 Token 数">限制</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-key-revoke="${esc(kind)}" data-key-id="${esc(k.id)}"
+            ${list.locked_by || lastInference ? "disabled" : ""} title="${lastInference ? "最后一个推理 Key 不能吊销" : "吊销后立即失效"}">吊销</button>
+        </div>
+      </div>`;
+    });
     if (rows.length === 0) rows.push(`<div class="settings-empty">未设置</div>`);
     $("settings-" + kind).innerHTML = rows.join("") + notes.map((n) => `<div class="settings-empty">${n}</div>`).join("");
     document.querySelector(`[data-key-create="${kind}"]`).disabled = !!list.locked_by;
+  }
+
+  const keyBlockedLabels = { expired: "已过期", daily_requests: "今日请求已用完", total_tokens: "Token 已用完" };
+
+  function keyLimitsLine(l) {
+    if (!l) return "";
+    const p = l.policy;
+    const u = l.usage || {};
+    const parts = [];
+    if (!p) parts.push("不限");
+    if (p && p.name) parts.push(esc(p.name));
+    if (p && p.models && p.models.length) parts.push("模型 " + esc(p.models.join(", ")));
+    if (p && p.expires_at) parts.push("到期 " + esc(new Date(p.expires_at * 1000).toLocaleString("zh-CN", { hour12: false })));
+    parts.push(`今日 ${fmtNum(u.day_requests)}${p && p.daily_requests ? " / " + fmtNum(p.daily_requests) : ""} 次`);
+    parts.push(`Token ${fmtCompact(u.tokens)}${p && p.total_tokens ? " / " + fmtCompact(p.total_tokens) : ""}`);
+    const blocked = keyBlockedLabels[l.blocked] || "";
+    return `<span class="key-limits${blocked ? " is-blocked" : ""}">${blocked ? esc(blocked) + " · " : ""}${parts.join(" · ")}</span>`;
+  }
+
+  function toLocalInput(sec) {
+    const d = new Date(sec * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function openKeyLimitModal(id) {
+    const keys = (state.settings && state.settings.api_keys && state.settings.api_keys.keys) || [];
+    const k = keys.find((x) => x.id === id);
+    if (!k) return;
+    state.keyLimitId = id;
+    const l = k.limits || {};
+    const p = l.policy || {};
+    const u = l.usage || {};
+    $("keylimit-key").textContent = `${k.masked} #${k.id}`;
+    $("keylimit-usage").textContent = `已用：今日 ${fmtNum(u.day_requests)} 次 · 累计 ${fmtNum(u.requests)} 次 · ${fmtNum(u.tokens)} Token`;
+    $("keylimit-name").value = p.name || "";
+    $("keylimit-models").value = (p.models || []).join(", ");
+    $("keylimit-expires").value = p.expires_at ? toLocalInput(p.expires_at) : "";
+    $("keylimit-daily").value = p.daily_requests || 0;
+    $("keylimit-tokens").value = p.total_tokens || 0;
+    $("keylimit-clear").disabled = !l.policy;
+    $("keylimit-error").classList.add("hidden");
+    $("keylimit-modal").classList.remove("hidden");
+  }
+
+  function closeKeyLimitModal() {
+    state.keyLimitId = "";
+    $("keylimit-modal").classList.add("hidden");
+  }
+
+  async function keyLimitAction(action) {
+    const body = { id: state.keyLimitId, action };
+    if (action === "set") {
+      const exp = $("keylimit-expires").value;
+      body.policy = {
+        name: $("keylimit-name").value.trim(),
+        models: $("keylimit-models").value.split(",").map((s) => s.trim()).filter(Boolean),
+        expires_at: exp ? Math.floor(new Date(exp).getTime() / 1000) : 0,
+        daily_requests: Math.max(0, parseInt($("keylimit-daily").value, 10) || 0),
+        total_tokens: Math.max(0, parseInt($("keylimit-tokens").value, 10) || 0),
+      };
+    }
+    if (action === "reset_usage" && !confirm("把这个 Key 的今日请求数、累计请求数和 Token 用量清零？")) return;
+    try {
+      await apiFetch("/admin/config/key-policy", { method: "POST", body });
+      toast({ set: "已保存限制", clear: "已清除限制", reset_usage: "已重置用量" }[action]);
+      closeKeyLimitModal();
+      await fetchSettings();
+    } catch (err) {
+      if (err.unauthorized) return;
+      const e = $("keylimit-error");
+      e.textContent = err.message;
+      e.classList.remove("hidden");
+    }
+  }
+
+  /* Playground */
+  async function loadPlaygroundModels() {
+    if (state.pgModelsLoaded) return;
+    try {
+      const data = await apiFetch("/admin/playground/models");
+      $("pg-models").innerHTML = ((data && data.data) || []).map((m) => `<option value="${esc(m.id)}"></option>`).join("");
+      state.pgModelsLoaded = true;
+    } catch (err) {
+      if (!err.unauthorized) toast("获取模型失败: " + err.message, true);
+    }
+  }
+
+  async function sendPlayground() {
+    const model = $("pg-model").value.trim();
+    const user = $("pg-user").value;
+    if (!model || !user.trim()) {
+      toast("先填模型和用户消息", true);
+      return;
+    }
+    const messages = [];
+    const system = $("pg-system").value.trim();
+    if (system) messages.push({ role: "system", content: system });
+    messages.push({ role: "user", content: user });
+    const stream = $("pg-stream").checked;
+    const ctrl = new AbortController();
+    state.pgAbort = ctrl;
+    $("btn-pg-send").disabled = true;
+    $("btn-pg-stop").disabled = false;
+    const out = $("pg-output");
+    const think = $("pg-thinking");
+    out.textContent = "";
+    think.textContent = "";
+    think.classList.add("hidden");
+    $("pg-meta").textContent = "请求中…";
+    const started = performance.now();
+    let first = 0;
+    let usage = null;
+    let finish = "";
+    let reqId = "";
+    const mark = () => { if (!first) first = performance.now(); };
+    const addThinking = (t) => { mark(); think.classList.remove("hidden"); think.textContent += t; think.scrollTop = think.scrollHeight; };
+    const addText = (t) => { mark(); out.textContent += t; out.scrollTop = out.scrollHeight; };
+    try {
+      const resp = await fetch("/admin/playground/chat", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", "X-Requested-With": "quick2api-ui" },
+        body: JSON.stringify({ model, messages, stream, stream_options: stream ? { include_usage: true } : undefined }),
+      });
+      reqId = resp.headers.get("X-Request-Id") || "";
+      if (!resp.ok || !stream) {
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) throw new Error((data && data.error && data.error.message) || `HTTP ${resp.status}`);
+        const choice = (data.choices || [])[0] || {};
+        const msg = choice.message || {};
+        if (msg.reasoning_content) addThinking(msg.reasoning_content);
+        addText(msg.content || (msg.tool_calls ? JSON.stringify(msg.tool_calls, null, 2) : ""));
+        usage = data.usage;
+        finish = choice.finish_reason || "";
+      } else {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let cut;
+          while ((cut = buf.indexOf("\n\n")) >= 0) {
+            const block = buf.slice(0, cut);
+            buf = buf.slice(cut + 2);
+            for (const line of block.split("\n")) {
+              if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+              let ev;
+              try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
+              if (ev.error) throw new Error(ev.error.message || "上游错误");
+              if (ev.usage) usage = ev.usage;
+              const choice = (ev.choices || [])[0];
+              if (!choice) continue;
+              const delta = choice.delta || {};
+              if (delta.reasoning_content) addThinking(delta.reasoning_content);
+              if (delta.content) addText(delta.content);
+              if (delta.tool_calls) addText(JSON.stringify(delta.tool_calls));
+              if (choice.finish_reason) finish = choice.finish_reason;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      addText((out.textContent ? "\n\n" : "") + (err.name === "AbortError" ? "[已停止]" : "[错误] " + err.message));
+      finish = finish || (err.name === "AbortError" ? "stopped" : "error");
+    } finally {
+      const total = performance.now() - started;
+      const parts = [];
+      if (reqId) parts.push(reqId);
+      parts.push(`首字 ${first ? fmtLatency(first - started) : "--"}`, `总计 ${fmtLatency(total)}`);
+      if (finish) parts.push(`结束 ${finish}`);
+      if (usage) parts.push(`Token 入 ${fmtNum(usage.prompt_tokens)} / 出 ${fmtNum(usage.completion_tokens)}`);
+      $("pg-meta").textContent = parts.join(" · ");
+      $("btn-pg-send").disabled = false;
+      $("btn-pg-stop").disabled = true;
+      state.pgAbort = null;
+    }
   }
 
   function describeConfigChange(res) {
@@ -1249,9 +1447,23 @@
       b.addEventListener("click", () => keyAction(b.getAttribute("data-key-create"), "create", ""));
     });
     $("view-settings").addEventListener("click", (e) => {
+      const limit = e.target.closest("[data-key-limit]");
+      if (limit) {
+        openKeyLimitModal(limit.getAttribute("data-key-limit"));
+        return;
+      }
       const b = e.target.closest("[data-key-revoke]");
       if (b && !b.disabled) keyAction(b.getAttribute("data-key-revoke"), "revoke", b.getAttribute("data-key-id"));
     });
+    $("keylimit-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      keyLimitAction("set");
+    });
+    $("keylimit-clear").addEventListener("click", () => keyLimitAction("clear"));
+    $("keylimit-reset").addEventListener("click", () => keyLimitAction("reset_usage"));
+    $("keylimit-close").addEventListener("click", closeKeyLimitModal);
+    $("btn-pg-send").addEventListener("click", sendPlayground);
+    $("btn-pg-stop").addEventListener("click", () => { if (state.pgAbort) state.pgAbort.abort(); });
     $("settings-password-form").addEventListener("submit", changePassword);
     $("newkey-close").addEventListener("click", closeNewKeyModal);
     $("newkey-copy").addEventListener("click", () => copyToClipboard($("newkey-value").value, "已复制"));
@@ -2233,6 +2445,9 @@
         if (!err.unauthorized) toast("清空失败: " + err.message, true);
       }
     });
+    $("log-export-days").addEventListener("change", (e) => {
+      $("btn-logs-export").href = "/admin/logs/export?days=" + encodeURIComponent(e.target.value);
+    });
 
     // Escape closes active modal
     document.addEventListener("keydown", (e) => {
@@ -2243,6 +2458,8 @@
         closeOAuthModal();
       } else if (!$("proxy-modal").classList.contains("hidden")) {
         closeProxyModal();
+      } else if (!$("keylimit-modal").classList.contains("hidden")) {
+        closeKeyLimitModal();
       }
     });
   }

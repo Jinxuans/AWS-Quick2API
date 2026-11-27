@@ -29,7 +29,7 @@ const (
 )
 
 var restartFields = map[string]bool{
-	"listen_addrs": true, "accounts_dir": true, "api_key_file": true, "admin_password": true,
+	"listen_addrs": true, "data_dir": true, "accounts_dir": true, "api_key_file": true, "api_key_policy_file": true, "admin_password": true,
 	"request_log": true, "request_log_dir": true, "session_state_file": true,
 }
 
@@ -241,6 +241,8 @@ type configFieldView struct {
 type keyView struct {
 	ID     string `json:"id"`
 	Masked string `json:"masked"`
+	// Limits are an inference key's policy and usage (api_key_policy_file).
+	Limits *keyLimitView `json:"limits,omitempty"`
 }
 
 type keyListView struct {
@@ -269,6 +271,15 @@ func keyViews(keys []string) []keyView {
 		out = append(out, keyView{ID: keyID(key), Masked: maskKey(key)})
 	}
 	return out
+}
+
+// inferenceKeyViews lists inference keys with their limits and usage.
+func (s *Server) inferenceKeyViews(keys []string) []keyView {
+	views := keyViews(keys)
+	for i, key := range keys {
+		views[i].Limits = s.keyLimits(key)
+	}
+	return views
 }
 
 func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +327,7 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		"hash":   hash,
 		"fields": fields,
 		"api_keys": keyListView{
-			Keys: keyViews(running.APIKeys), LockedBy: locked["api_keys"],
+			Keys: s.inferenceKeyViews(running.APIKeys), LockedBy: locked["api_keys"],
 			FromFile: locked["api_keys"] == "" && len(file.APIKeys) == 0,
 		},
 		"admin_api_keys": keyListView{Keys: keyViews(running.AdminAPIKeys), LockedBy: locked["admin_api_keys"]},

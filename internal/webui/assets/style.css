@@ -1897,6 +1897,63 @@ html, body {
   padding: 14px 18px;
 }
 
+.key-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.key-limits {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.key-limits.is-blocked {
+  color: var(--err, #c0392b);
+}
+
+.key-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.pg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 16px;
+}
+
+.pg-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 18px;
+}
+
+.pg-output {
+  margin: 0;
+  height: auto;
+  min-height: 240px;
+  max-height: 60vh;
+  padding: 12px 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pg-output.pg-thinking {
+  min-height: 0;
+  max-height: 24vh;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+@media (max-width: 980px) {
+  .pg-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 980px) {
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);

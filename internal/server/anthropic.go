@@ -66,6 +66,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("Unsupported model %q.", request.Model))
 		return
 	}
+	if !s.keyAllowsTarget(r, request.Model, target) {
+		writeAnthropicError(w, http.StatusForbidden, "permission_error", modelNotAllowed(request.Model))
+		return
+	}
 	modelEcho := target.RequestedModel
 	if modelEcho == "" {
 		modelEcho = request.Model

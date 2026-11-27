@@ -14,6 +14,13 @@ api_keys:
 # api_keys 为空时存放自动生成 Key 的文件；文件存在但为空会拒绝启动，不会覆盖。
 api_key_file: api_key.txt
 
+# 推理 Key 的限制（可用模型、过期时间、每日请求数、总 Token 数）和用量，在控制台「设置」里编辑。
+# 文件里只存 Key 的哈希，不存 Key 本身；文件存在但损坏会拒绝启动，避免限制被悄悄解除。
+api_key_policy_file: api_key_policies.json
+
+# 允许跨域调用 /v1/* 的浏览器来源，如 https://app.example.com；留空则允许任何来源（原行为）。
+cors_allowed_origins: []
+
 # 脚本调用 /admin/* 用的管理 Key（Authorization: Bearer 或 x-api-key），与 api_keys 互相独立。
 # 留空则 /admin/* 只接受控制台登录会话。
 admin_api_keys: []

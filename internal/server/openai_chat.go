@@ -35,6 +35,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "model_not_found", "invalid_request_error", fmt.Sprintf("Unsupported model %q.", request.Model))
 		return
 	}
+	if !s.keyAllowsTarget(r, request.Model, target) {
+		writeOpenAIError(w, http.StatusForbidden, "model_not_allowed", "permission_error", modelNotAllowed(request.Model))
+		return
+	}
 	modelEcho := target.RequestedModel
 	if modelEcho == "" {
 		modelEcho = target.CanonicalID

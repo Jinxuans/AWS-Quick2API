@@ -285,6 +285,14 @@ type completionOptions struct {
 // serveCompletion runs the account-selection/retry loop shared by every
 // protocol and delegates rendering to the sink.
 func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts completionOptions) {
+	// The turn counts toward its key's daily requests; a concurrent request
+	// may have used the last one since withKeyAuth checked.
+	if key := requestKey(r.Context()); key != "" {
+		if err := s.keys.Admit(key, true); err != nil {
+			s.writeKeyLimit(w, r, err)
+			return
+		}
+	}
 	// A max_concurrent_turns change swaps the semaphore; release to the one
 	// acquired.
 	sem := *s.sem.Load()
@@ -377,7 +385,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
 				status: errCode, httpStatus: status,
-				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(),
+				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
 			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: err.Error()})
 			fail(status, errCode, message)
@@ -435,7 +443,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
 				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
-				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(),
+				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
 			rl.end(r.Context(), turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg})
 			return

@@ -159,6 +159,8 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `listen_addrs` | `string[]` | `["127.0.0.1:18082"]` | 监听地址列表，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。 |
 | `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用 `api_key_file` 中的 Key（不存在则自动生成）。 |
 | `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件，只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
+| `api_key_policy_file` | `string` | `"api_key_policies.json"` | 推理 Key 的限制与用量：可用模型（支持 `*` 通配）、过期时间、每 UTC 日请求数、总 Token 数，在控制台「设置 → 推理 API Key」里编辑。只存 Key 的哈希；文件存在但损坏会拒绝启动。没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
+| `cors_allowed_origins` | `string[]` | `[]` | 允许跨域调用 `/v1/*` 的浏览器来源（如 `https://app.example.com`）；留空则对任何来源返回 `Access-Control-Allow-Origin: *`。 |
 | `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`。留空则 `/admin/*` 只接受控制台登录会话。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
 | `accounts_dir` | `string` | `"accounts"` | 账号目录，每个账号一个 JSON 文件，见下文「账号文件」。不存在时启动自动创建。 |
