@@ -40,7 +40,7 @@
   - **连接名额管理与会话休眠**：按账号统计全部 Quick 连接（拨号中、处理中、空闲），不超过 Quick 每账号 5 条的上限；名额紧张、空闲超时或 Quick 主动断开时，空闲会话关闭连接但保留云端会话（休眠），下一轮用同一设备 ID 接回，只发送新增一轮。全部账号满时请求排队等待，不直接报错。
   - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
-  - **响应里的 `model` 是实际服务的模型**：三种协议都按各自规范，用 Quick 每轮 `turn_usage` 报告的 `served_model_id`（例如 `us.anthropic.claude-opus-5-5`）填写响应的 `model`，而不是原样回显请求里的 `quick-opus-5.5`。非流式响应用本轮的报告；流式响应要在本轮用量到达前就写出 `model`，所以用同一区域、同一档位上一轮报告的模型，网关启动后某档位第一次流式请求仍回显请求的模型名。`/v1/models`、请求日志和统计仍按请求的模型名记录。
+  - **响应里的 `model` 是实际服务的模型**：三种协议都按各自规范，用 Quick 每轮 `turn_usage` 报告的 `served_model_id`（例如 `us.anthropic.claude-opus-5-5`）填写响应的 `model`，而不是原样回显请求里的 `quick-smart`。非流式响应用本轮的报告；流式响应要在本轮用量到达前就写出 `model`，所以用同一区域、同一档位上一轮报告的模型，网关启动后某档位第一次流式请求仍回显请求的模型名。`/v1/models`、请求日志和统计仍按请求的模型名记录。
 - **高可靠多账号池与调度**
   - **按剩余配额分配新对话**：后台每隔 `quota_refresh_sec`（默认 10 分钟）查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；每轮最多查 2 个账号，错开请求。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中、已禁用或达到 `quota_stop_percent` 的账号不参与。
   - 自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。
@@ -64,28 +64,31 @@
 
 ## 支持的模型与推理控制
 
-通过 `GET /v1/models` 暴露以下 6 个标准模型：
+通过 `GET /v1/models` 暴露 Quick 的 3 个档位。ID 用档位名而不是 Claude 型号，Quick 更换底层模型后名字仍然准确：
 
-| 模型 ID | 上游 `agent_mode` | 默认 `thinking_effort` | 上下文窗口 | 最大输出 | 图像 / 工具 / 思考 |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| `quick-haiku-5.5` | `fast` | `off` | 1,000,000 | 64,000 | 图像 / 工具 |
-| `quick-sonnet-5.5` | `balanced` | `off` | 1,000,000 | 64,000 | 图像 / 工具 / 思考 |
-| `quick-sonnet-5.5-thinking` | `balanced` | `high` | 1,000,000 | 64,000 | 图像 / 工具 / 思考 |
-| `quick-opus-5.5` | `smart` | `off` | 1,000,000 | 64,000 | 图像 / 工具 / 思考 |
-| `quick-opus-5.5-thinking` | `smart` | `high` | 1,000,000 | 64,000 | 图像 / 工具 / 思考 |
-| `quick-opus-5.5-max` | `smart` | `max` | 1,000,000 | 64,000 | 图像 / 工具 / 思考 |
+| 模型 ID | 上游 `agent_mode` | `thinking_effort` 上限（默认 `off`） | 上下文窗口 | 最大输出 |
+| :--- | :--- | :--- | :---: | :---: |
+| `quick-fast` | `fast` | `high` | 1,000,000 | 64,000 |
+| `quick-balanced` | `balanced` | `high` | 1,000,000 | 64,000 |
+| `quick-smart` | `smart` | `max` | 1,000,000 | 64,000 |
 
-### 动态调整思考强度与模型别名
+三个档位都支持图像、工具调用和思考。
 
-除了直接选择上述标准模型外，还可通过以下任意方式动态覆盖思考深度（优先级：显式请求参数 > 模型后缀 > 模型默认值）：
+### 思考强度
 
-1. **请求体参数**：
-   - OpenAI 风格：`reasoning_effort`（支持 `none`/`off`、`minimal`/`low`、`medium`、`high`、`max`/`xhigh`）或 `reasoning: { "effort": "high" }`。
-   - Anthropic / 兼容风格：`thinking: { "type": "enabled", "budget_tokens": 16384 }`（自动按预算映射为 `low` / `medium` / `high` / `max`）。
-2. **模型名后缀**：
-   - 括号后缀：例如 `quick-opus-5.5(high)`、`quick-sonnet-5.5(medium)`、`quick-opus-5.5(max)`。
-   - 连字符后缀：`-off` / `-none` / `-low` / `-medium` / `-high` / `-thinking` / `-max` / `-xhigh`。
-3. **常见前缀自动剥离**：兼容 `quick/`、`amazon-quick/`、`[quick]-`、`[aws]-` 前缀以及 `fast` / `balanced` / `smart` / `haiku` / `sonnet` / `opus` 关键字匹配。
+优先级：**模型名里写死的 > 请求参数 > `off`**。超过档位上限的值降为上限，例如 `quick-balanced` 收到 `max` 按 `high` 发送。
+
+1. **模型名写死**：括号后缀 `quick-smart(max)`，或连字符后缀 `-off` / `-none` / `-low` / `-minimal` / `-medium` / `-high` / `-thinking`（= `high`）/ `-max` / `-xhigh`（= `max`）。写死后客户端发来的思考强度一律忽略。
+2. **请求参数**（模型名没写死时生效）：
+   - OpenAI 风格：`reasoning_effort`（`none`/`off`、`minimal`/`low`、`medium`、`high`、`max`/`xhigh`）或 `reasoning: { "effort": "high" }`。
+   - Anthropic / 兼容风格：`thinking: { "type": "enabled", "budget_tokens": 16384 }`（按预算映射：≤4096 `low`，≤16384 `medium`，≤32768 `high`，更大 `max`）。
+
+### 其他可用的模型名
+
+- 旧 ID 仍可请求（不再出现在 `/v1/models`）：`quick-haiku-5.5` → `quick-fast`，`quick-sonnet-5.5` → `quick-balanced`，`quick-opus-5.5` → `quick-smart`；`quick-sonnet-5.5-thinking`、`quick-opus-5.5-thinking` 写死 `high`，`quick-opus-5.5-max` 写死 `max`。
+- `fast` / `balanced` / `smart`，以及 `quick/`、`amazon-quick/`、`[quick]-`、`[aws]-` 前缀。
+- 含 `haiku` / `sonnet` / `opus` 的名字（如 Anthropic 客户端发的 `claude-opus-4-5`）分别映射到 fast / balanced / smart。
+- 其他名字返回 400 `model_not_found`。
 
 ---
 
@@ -394,7 +397,7 @@ curl -N http://127.0.0.1:18082/v1/chat/completions \
   -H "Authorization: Bearer sk-replace-with-your-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "quick-opus-5.5-thinking",
+    "model": "quick-smart(high)",
     "stream": true,
     "stream_options": {"include_usage": true},
     "messages": [
@@ -414,7 +417,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="quick-sonnet-5.5",
+    model="quick-balanced",
     reasoning_effort="medium",
     messages=[{"role": "user", "content": "Hello!"}],
 )

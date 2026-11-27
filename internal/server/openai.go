@@ -540,19 +540,8 @@ func (s *Server) handleModelGet(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusNotFound, "model_not_found", "invalid_request_error", fmt.Sprintf("Model %q not found.", id))
 		return
 	}
-	now := time.Now().Unix()
-	if spec, found := models.LookupCatalog(resolved.CanonicalID); found {
-		writeJSON(w, http.StatusOK, modelCatalogEntry(spec, now))
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":             resolved.CanonicalID,
-		"object":         "model",
-		"created":        now,
-		"owned_by":       "amazon-quick",
-		"context_length": 1000000,
-		"context_window": 1000000,
-	})
+	spec, _ := models.LookupCatalog(resolved.CanonicalID)
+	writeJSON(w, http.StatusOK, modelCatalogEntry(spec, time.Now().Unix()))
 }
 
 type retryDirective struct {

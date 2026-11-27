@@ -2,12 +2,11 @@ package models
 
 import "strings"
 
-// ModelSpec defines a canonical model exposed on /v1/models and its Quick routing target.
+// ModelSpec is one Quick tier exposed on /v1/models.
 type ModelSpec struct {
 	ID                string `json:"id"`
 	AgentMode         string `json:"-"`
-	ThinkingEffort    string `json:"-"`
-	UpstreamModelID   string `json:"-"`
+	MaxEffort         string `json:"-"` // highest thinking_effort the tier takes; higher values are lowered to it
 	OwnedBy           string `json:"owned_by"`
 	ContextWindow     int    `json:"context_window"`
 	MaxOutputTokens   int    `json:"max_output_tokens"`
@@ -16,86 +15,55 @@ type ModelSpec struct {
 	SupportsReasoning bool   `json:"supports_reasoning"`
 }
 
-// Catalog lists the canonical models verified on Amazon Quick.
+// effortRank orders Quick's thinking_effort values.
+var effortRank = map[string]int{"off": 0, "low": 1, "medium": 2, "high": 3, "max": 4}
+
+// Catalog lists the Quick tiers. IDs name the tier, not the Claude model
+// behind it, so they stay correct when Quick swaps the underlying model.
 var Catalog = []ModelSpec{
-	{
-		ID:                "quick-haiku-5.5",
-		AgentMode:         "fast",
-		ThinkingEffort:    "off",
-		UpstreamModelID:   "us.anthropic.claude-haiku-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: false,
-	},
-	{
-		ID:                "quick-sonnet-5.5",
-		AgentMode:         "balanced",
-		ThinkingEffort:    "off",
-		UpstreamModelID:   "us.anthropic.claude-sonnet-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: true,
-	},
-	{
-		ID:                "quick-sonnet-5.5-thinking",
-		AgentMode:         "balanced",
-		ThinkingEffort:    "high",
-		UpstreamModelID:   "us.anthropic.claude-sonnet-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: true,
-	},
-	{
-		ID:                "quick-opus-5.5",
-		AgentMode:         "smart",
-		ThinkingEffort:    "off",
-		UpstreamModelID:   "us.anthropic.claude-opus-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: true,
-	},
-	{
-		ID:                "quick-opus-5.5-thinking",
-		AgentMode:         "smart",
-		ThinkingEffort:    "high",
-		UpstreamModelID:   "us.anthropic.claude-opus-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: true,
-	},
-	{
-		ID:                "quick-opus-5.5-max",
-		AgentMode:         "smart",
-		ThinkingEffort:    "max",
-		UpstreamModelID:   "us.anthropic.claude-opus-5-5",
-		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
-		MaxOutputTokens:   64000,
-		SupportsImages:    true,
-		SupportsToolCall:  true,
-		SupportsReasoning: true,
-	},
+	tier("quick-fast", "fast", "high"),
+	tier("quick-balanced", "balanced", "high"),
+	tier("quick-smart", "smart", "max"),
 }
 
-// LookupCatalog returns the ModelSpec matching a canonical ID.
-func LookupCatalog(canonicalID string) (ModelSpec, bool) {
+func tier(id, mode, maxEffort string) ModelSpec {
+	return ModelSpec{
+		ID:                id,
+		AgentMode:         mode,
+		MaxEffort:         maxEffort,
+		OwnedBy:           "amazon-quick",
+		ContextWindow:     1000000,
+		MaxOutputTokens:   64000,
+		SupportsImages:    true,
+		SupportsToolCall:  true,
+		SupportsReasoning: true,
+	}
+}
+
+// alias maps an accepted model name onto a tier and, when set, a pinned effort.
+type alias struct {
+	tier   string
+	effort string // "" = not pinned: request parameter, else "off"
+}
+
+// aliases are the exact names accepted besides the tier IDs, including the
+// pre-tier IDs so existing client configs keep working.
+var aliases = map[string]alias{
+	"fast":                      {"quick-fast", ""},
+	"balanced":                  {"quick-balanced", ""},
+	"smart":                     {"quick-smart", ""},
+	"quick-haiku-5.5":           {"quick-fast", ""},
+	"quick-sonnet-5.5":          {"quick-balanced", ""},
+	"quick-sonnet-5.5-thinking": {"quick-balanced", "high"},
+	"quick-opus-5.5":            {"quick-smart", ""},
+	"quick-opus-5.5-thinking":   {"quick-smart", "high"},
+	"quick-opus-5.5-max":        {"quick-smart", "max"},
+}
+
+// LookupCatalog returns the ModelSpec matching a tier ID.
+func LookupCatalog(id string) (ModelSpec, bool) {
 	for _, m := range Catalog {
-		if strings.EqualFold(m.ID, canonicalID) {
+		if strings.EqualFold(m.ID, id) {
 			return m, true
 		}
 	}
@@ -105,7 +73,7 @@ func LookupCatalog(canonicalID string) (ModelSpec, bool) {
 // ResolvedTarget is the effective Quick agent_mode and thinking_effort for a request.
 type ResolvedTarget struct {
 	RequestedModel string
-	CanonicalID    string
+	CanonicalID    string // tier ID
 	AgentMode      string
 	ThinkingEffort string
 }
@@ -146,113 +114,104 @@ func BudgetToEffort(budget int) string {
 	}
 }
 
-// Resolve maps an incoming OpenAI model name and optional reasoning_effort onto Quick parameters.
+var hyphenSuffixes = []struct{ s, eff string }{
+	{"-thinking", "high"},
+	{"-xhigh", "max"},
+	{"-max", "max"},
+	{"-high", "high"},
+	{"-medium", "medium"},
+	{"-med", "medium"},
+	{"-low", "low"},
+	{"-minimal", "low"},
+	{"-none", "off"},
+	{"-off", "off"},
+}
+
+// Resolve maps a model name and the request's reasoning effort onto a Quick tier.
+// Effort precedence: pinned by the model name (suffix or alias) > request > "off";
+// an effort above the tier's MaxEffort is lowered to it.
 func Resolve(modelName, reasoningEffort string) (ResolvedTarget, bool) {
 	raw := strings.TrimSpace(modelName)
 	if raw == "" {
-		raw = "quick-sonnet-5.5"
+		raw = "quick-balanced"
 	}
 	norm := strings.ToLower(raw)
-
-	// Strip common provider prefixes (e.g. "quick/", "[quick]-", "amazon-quick/")
 	for _, pfx := range []string{"amazon-quick/", "quick/", "[quick]-", "[aws]-"} {
 		norm = strings.TrimPrefix(norm, pfx)
 	}
 
-	// Exact match against catalog first.
-	for _, m := range Catalog {
-		if norm == strings.ToLower(m.ID) {
-			t := ResolvedTarget{
-				RequestedModel: raw,
-				CanonicalID:    m.ID,
-				AgentMode:      m.AgentMode,
-				ThinkingEffort: m.ThinkingEffort,
-			}
-			if eff, ok := NormalizeReasoningEffort(reasoningEffort); ok {
-				t.ThinkingEffort = eff
-			}
-			return t, true
+	// Exact names first so aliases ending in "-thinking"/"-max" keep their pin;
+	// then strip the effort suffix before the Claude family substring match.
+	spec, pinned, ok := lookupExact(norm)
+	if !ok {
+		base, eff, hasSuffix := splitEffortSuffix(norm)
+		spec, pinned, ok = lookupExact(base)
+		if !ok {
+			spec, ok = lookupFamily(base)
+		}
+		if hasSuffix {
+			pinned = eff
 		}
 	}
-
-	// Extract optional thinking suffix (-thinking, -low, -medium, -high, -max, -off, or parenthesized "(high)").
-	effort := "off"
-	hasSuffixEffort := false
-	if strings.HasSuffix(norm, ")") {
-		if open := strings.LastIndexByte(norm, '('); open > 0 {
-			inner := norm[open+1 : len(norm)-1]
-			if eff, ok := NormalizeReasoningEffort(inner); ok {
-				norm = strings.TrimSpace(norm[:open])
-				effort = eff
-				hasSuffixEffort = true
-			}
-		}
-	}
-	if !hasSuffixEffort {
-		for _, suf := range []struct {
-			s   string
-			eff string
-		}{
-			{"-thinking", "high"},
-			{"-xhigh", "max"},
-			{"-max", "max"},
-			{"-high", "high"},
-			{"-medium", "medium"},
-			{"-med", "medium"},
-			{"-low", "low"},
-			{"-minimal", "low"},
-			{"-none", "off"},
-			{"-off", "off"},
-		} {
-			if strings.HasSuffix(norm, suf.s) {
-				norm = strings.TrimSuffix(norm, suf.s)
-				effort = suf.eff
-				hasSuffixEffort = true
-				break
-			}
-		}
-	}
-
-	var mode, canonical string
-	switch {
-	case norm == "fast" || norm == "quick-fast" || strings.Contains(norm, "haiku"):
-		mode = "fast"
-		canonical = "quick-haiku-5.5"
-	case norm == "balanced" || norm == "quick-balanced" || strings.Contains(norm, "sonnet"):
-		mode = "balanced"
-		if hasSuffixEffort && effort != "off" {
-			canonical = "quick-sonnet-5.5-thinking"
-		} else {
-			canonical = "quick-sonnet-5.5"
-		}
-	case norm == "smart" || norm == "quick-smart" || strings.Contains(norm, "opus"):
-		mode = "smart"
-		switch effort {
-		case "max":
-			canonical = "quick-opus-5.5-max"
-		case "off":
-			canonical = "quick-opus-5.5"
-		default:
-			canonical = "quick-opus-5.5-thinking"
-		}
-	case norm == "advanced" || norm == "quick-advanced":
-		mode = "advanced"
-		canonical = "quick-advanced"
-		if !hasSuffixEffort {
-			effort = "high"
-		}
-	default:
+	if !ok {
 		return ResolvedTarget{}, false
 	}
 
-	if eff, ok := NormalizeReasoningEffort(reasoningEffort); ok {
-		effort = eff
+	effort := pinned
+	if effort == "" {
+		effort = "off"
+		if eff, ok := NormalizeReasoningEffort(reasoningEffort); ok {
+			effort = eff
+		}
 	}
-
+	if effortRank[effort] > effortRank[spec.MaxEffort] {
+		effort = spec.MaxEffort
+	}
 	return ResolvedTarget{
 		RequestedModel: raw,
-		CanonicalID:    canonical,
-		AgentMode:      mode,
+		CanonicalID:    spec.ID,
+		AgentMode:      spec.AgentMode,
 		ThinkingEffort: effort,
 	}, true
+}
+
+// lookupExact resolves a tier ID or alias.
+func lookupExact(norm string) (ModelSpec, string, bool) {
+	id, pinned := norm, ""
+	if a, ok := aliases[norm]; ok {
+		id, pinned = a.tier, a.effort
+	}
+	spec, ok := LookupCatalog(id)
+	return spec, pinned, ok
+}
+
+// lookupFamily maps any name naming a Claude family (e.g. Anthropic clients'
+// "claude-opus-4-5") onto the tier serving it.
+func lookupFamily(norm string) (ModelSpec, bool) {
+	switch {
+	case strings.Contains(norm, "haiku"):
+		return LookupCatalog("quick-fast")
+	case strings.Contains(norm, "sonnet"):
+		return LookupCatalog("quick-balanced")
+	case strings.Contains(norm, "opus"):
+		return LookupCatalog("quick-smart")
+	}
+	return ModelSpec{}, false
+}
+
+// splitEffortSuffix strips a "(effort)" or "-effort" suffix.
+func splitEffortSuffix(norm string) (string, string, bool) {
+	if strings.HasSuffix(norm, ")") {
+		if open := strings.LastIndexByte(norm, '('); open > 0 {
+			if eff, ok := NormalizeReasoningEffort(norm[open+1 : len(norm)-1]); ok {
+				return strings.TrimSpace(norm[:open]), eff, true
+			}
+		}
+	}
+	for _, suf := range hyphenSuffixes {
+		if strings.HasSuffix(norm, suf.s) {
+			return strings.TrimSuffix(norm, suf.s), suf.eff, true
+		}
+	}
+	return norm, "", false
 }

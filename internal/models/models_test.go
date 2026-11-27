@@ -7,21 +7,31 @@ func TestResolveModels(t *testing.T) {
 		model     string
 		effort    string
 		wantOK    bool
-		wantMode  string
+		wantID    string
 		wantThink string
 	}{
-		{"quick-haiku-5.5", "", true, "fast", "off"},
-		{"quick-sonnet-5.5", "", true, "balanced", "off"},
-		{"quick-sonnet-5.5-thinking", "", true, "balanced", "high"},
-		{"quick-opus-5.5", "", true, "smart", "off"},
-		{"quick-opus-5.5-thinking", "", true, "smart", "high"},
-		{"quick-opus-5.5-max", "", true, "smart", "max"},
-		{"[quick]-claude-opus-5-5", "medium", true, "smart", "medium"},
-		{"claude-sonnet-5-5-high", "", true, "balanced", "high"},
-		{"quick-opus-5.5-thinking", "none", true, "smart", "off"},
-		{"quick-opus-5.5(high)", "", true, "smart", "high"},
-		{"[quick]-claude-opus-5.5(max)", "", true, "smart", "max"},
+		{"quick-fast", "", true, "quick-fast", "off"},
+		{"quick-fast", "high", true, "quick-fast", "high"},
+		{"quick-balanced", "medium", true, "quick-balanced", "medium"},
+		{"quick-smart", "xhigh", true, "quick-smart", "max"},
+		{"", "", true, "quick-balanced", "off"},
+		// Pinned effort beats the request parameter.
+		{"quick-smart(max)", "high", true, "quick-smart", "max"},
+		{"quick-smart-low", "high", true, "quick-smart", "low"},
+		{"quick-opus-5.5-max", "high", true, "quick-smart", "max"},
+		{"quick-opus-5.5-thinking", "none", true, "quick-smart", "high"},
+		// Pre-tier IDs without a pinned effort take the request's.
+		{"quick-haiku-5.5", "low", true, "quick-fast", "low"},
+		{"quick-opus-5.5", "", true, "quick-smart", "off"},
+		{"[quick]-claude-opus-5-5", "medium", true, "quick-smart", "medium"},
+		{"claude-sonnet-5-5-high", "", true, "quick-balanced", "high"},
+		{"[quick]-claude-opus-5.5(max)", "", true, "quick-smart", "max"},
+		// Efforts above the tier's ceiling are lowered to it.
+		{"quick-balanced", "max", true, "quick-balanced", "high"},
+		{"claude-sonnet-4-5", "max", true, "quick-balanced", "high"},
+		{"quick-fast(max)", "", true, "quick-fast", "high"},
 		{"unknown-gpt-99", "", false, "", ""},
+		{"quick-advanced", "", false, "", ""},
 	}
 	for _, tc := range cases {
 		got, ok := Resolve(tc.model, tc.effort)
@@ -32,9 +42,9 @@ func TestResolveModels(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if got.AgentMode != tc.wantMode || got.ThinkingEffort != tc.wantThink {
+		if got.CanonicalID != tc.wantID || got.ThinkingEffort != tc.wantThink {
 			t.Errorf("Resolve(%q, %q) = (%s, %s), want (%s, %s)",
-				tc.model, tc.effort, got.AgentMode, got.ThinkingEffort, tc.wantMode, tc.wantThink)
+				tc.model, tc.effort, got.CanonicalID, got.ThinkingEffort, tc.wantID, tc.wantThink)
 		}
 	}
 }
@@ -55,8 +65,8 @@ func TestBudgetToEffortAndCatalogLookup(t *testing.T) {
 	if got := BudgetToEffort(64000); got != "max" {
 		t.Fatalf("BudgetToEffort(64000)=%q, want max", got)
 	}
-	spec, ok := LookupCatalog("quick-opus-5.5-thinking")
-	if !ok || spec.ContextWindow != 1000000 || spec.MaxOutputTokens != 64000 || !spec.SupportsReasoning {
+	spec, ok := LookupCatalog("quick-smart")
+	if !ok || spec.AgentMode != "smart" || spec.ContextWindow != 1000000 || !spec.SupportsReasoning {
 		t.Fatalf("unexpected catalog spec: %+v ok=%v", spec, ok)
 	}
 }
