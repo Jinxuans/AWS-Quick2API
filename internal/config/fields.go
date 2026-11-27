@@ -21,7 +21,7 @@ var envOverrides = []envOverride{
 	{"api_keys", "QUICK2API_API_KEYS", func(c *Config, v string) bool { c.APIKeys = splitCSV(v); return true }},
 	{"admin_api_keys", "QUICK2API_ADMIN_API_KEYS", func(c *Config, v string) bool { c.AdminAPIKeys = splitCSV(v); return true }},
 	{"admin_password", "QUICK2API_ADMIN_PASSWORD", func(c *Config, v string) bool { c.AdminPassword = v; return true }},
-	{"accounts_file", "QUICK2API_ACCOUNTS_FILE", func(c *Config, v string) bool { c.AccountsFile = v; return true }},
+	{"accounts_dir", "QUICK2API_ACCOUNTS_DIR", func(c *Config, v string) bool { c.AccountsDir = v; return true }},
 	{"proxy_url", "QUICK2API_PROXY_URL", func(c *Config, v string) bool { c.ProxyURL = v; return true }},
 	{"debug", "QUICK2API_DEBUG", func(c *Config, v string) bool {
 		if strings.EqualFold(v, "true") || v == "1" {

@@ -44,16 +44,16 @@
 - **高可靠多账号池与调度**
   - **按剩余配额分配新对话**：后台每隔 `quota_refresh_sec`（默认 10 分钟）查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；每轮最多查 2 个账号，错开请求。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中、已禁用或达到 `quota_stop_percent` 的账号不参与。
   - 自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。
-  - **多进程安全写入**：服务端与 `quick2api login` / `import-desktop` / Web 导入对 `accounts.json` 的每次读改写都持有旁路文件 `accounts.json.lock` 上的排他锁（最多等待 10 秒，超时报错）；服务端保存时先重读文件再合并，只覆盖自己持有的账号、删除自己删掉的账号，命令行刚添加而尚未热重载的账号不会被 Token 刷新覆盖丢失。
+  - **每个账号一个文件**：账号存放在 `accounts_dir`（默认 `accounts/`）下，每个账号一个 JSON 文件，文件名为 `邮箱__账号ID.json`（没有邮箱时为 `账号ID.json`，邮箱转小写，文件名不允许的字符替换为 `_` 并附加哈希）。任何修改（刷新 Token、切换代理、启用 / 禁用、记录内置技能状态、学到邮箱后改名）只原子重写该账号自己的文件（`0600`），服务端与 `quick2api login` / `import-desktop` / Web 导入同时写入不同账号时互不影响；单个文件损坏或格式不对时跳过并记录日志，不影响其他账号，热重载时保留该文件原来的账号。
   - **差异化冷却策略**：区分瞬时限流 `rate_limited`（1m–15m 指数退避）与配额受限 `usage_blocked`（自动查询 `profile/usage` 接口，精准识别会话配额、月度配额耗尽或试用订阅过期并设置对应冷却时长）。可用 `quota_stop_percent` 在用量达到指定百分比时提前冷却账号。
   - **429 + `Retry-After`**：没有账号可用（全部冷却、配额耗尽或限流），或请求因上游限流 / 配额受限而失败时返回 `429`，`Retry-After` 为最早一个账号冷却结束的秒数（向上取整，最少 1、最多 3600）；流式响应头已发出（已有输出或心跳）时改为在错误事件消息末尾附加 `(retry after Ns)`。连接数超限排队超时的 `429` 不带该头。
   - **单账号独立出口代理**：支持全局代理及单账号级 `proxy_url` 覆盖（`http` / `https` / `socks5` / `socks5h` / `direct` 强制直连），各账号的 OIDC 刷新、WebSocket 聊天、配额查询与出口探测均严格走各自代理通道。
-  - **零停机热重载**：支持 `kill -HUP <pid>` 或 `POST /admin/reload`，平滑应用新增/禁用/删除及代理变更，同时保留运行中更鲜活的 Token 与配额状态。
-  - **一键关闭内置技能**：账号卡片的「内置技能」一栏可检查该账号在 Quick 中开启了几个内置技能，并「全部关闭」或「还原」。网关的会话用不到这些技能，而每个开启的技能都会把目录条目加进每一轮的提示词：实测全部关闭后每轮输入少约 1.26 万 token（约 7 万 → 5.7 万），新会话需要写入的缓存少约 35%，客户端工具、图片、历史导入均不受影响。Quick 对每个技能有两处开关（技能本身与 `skill:<id>` 集成项，两者偶尔不同步），网关两处都关，并跳过网关自身注册的 `quick2api` 技能。关掉的项记录在 `accounts.json` 的 `cloud_skills_restore`，「还原」只重新打开这些项，原本就关着的不动。开关保存在 Quick 账号里，同一账号在 Quick 网页 / 桌面端也会看到技能被关闭，只建议用于网关专用账号；网页「连接器」页的开关是另一套权限策略，网关不改动。
-    默认开启 `cloud_skills_auto_disable`，不用逐个点击：网关在后台依次处理每个账号，启动时、新增账号（Web OAuth 登录、JSON 导入、热重载或 SIGHUP 带来的账号，以及重新启用的账号）时各一次，之后每天复查一次，Quick 新增的默认开启技能也会被关掉；已经全关的账号只读取状态、不做任何切换。在控制台点过「还原」的账号记为手动（`accounts.json` 的 `cloud_skills_manual`，卡片上显示「手动」），自动关闭不再处理它，再点一次「全部关闭」即恢复自动处理。失败只记日志，等下次复查重试。池里有自己日常在 Quick 网页 / 桌面端使用的账号时，设为 `false` 关闭，改为在卡片上逐个操作。
+  - **零停机热重载**：支持 `kill -HUP <pid>` 或 `POST /admin/reload`，重新读取账号目录，平滑应用新增/禁用/删除及代理变更，同时保留运行中更鲜活的 Token 与配额状态。
+  - **一键关闭内置技能**：账号卡片的「内置技能」一栏可检查该账号在 Quick 中开启了几个内置技能，并「全部关闭」或「还原」。网关的会话用不到这些技能，而每个开启的技能都会把目录条目加进每一轮的提示词：实测全部关闭后每轮输入少约 1.26 万 token（约 7 万 → 5.7 万），新会话需要写入的缓存少约 35%，客户端工具、图片、历史导入均不受影响。Quick 对每个技能有两处开关（技能本身与 `skill:<id>` 集成项，两者偶尔不同步），网关两处都关，并跳过网关自身注册的 `quick2api` 技能。关掉的项记录在账号文件的 `cloud_skills_restore`，「还原」只重新打开这些项，原本就关着的不动。开关保存在 Quick 账号里，同一账号在 Quick 网页 / 桌面端也会看到技能被关闭，只建议用于网关专用账号；网页「连接器」页的开关是另一套权限策略，网关不改动。
+    默认开启 `cloud_skills_auto_disable`，不用逐个点击：网关在后台依次处理每个账号，启动时、新增账号（Web OAuth 登录、JSON 导入、热重载或 SIGHUP 带来的账号，以及重新启用的账号）时各一次，之后每天复查一次，Quick 新增的默认开启技能也会被关掉；已经全关的账号只读取状态、不做任何切换。在控制台点过「还原」的账号记为手动（账号文件的 `cloud_skills_manual`，卡片上显示「手动」），自动关闭不再处理它，再点一次「全部关闭」即恢复自动处理。失败只记日志，等下次复查重试。池里有自己日常在 Quick 网页 / 桌面端使用的账号时，设为 `false` 关闭，改为在卡片上逐个操作。
 - **多种账号接入方式**
   - **Web 控制台远程 OAuth 回调登录**：适配无浏览器 VPS 场景，生成 AWS `sso-oidc` PKCE 授权链接并在本地浏览器登录后，复制跳转的 `127.0.0.1` 回调 URL 粘贴提交即可完成入库与热重载。
-  - **Web 控制台 JSON 导入**：支持粘贴单账号对象、账号数组或完整 `accounts.json` 一键导入。
+  - **Web 控制台 JSON 导入**：可多选文件（如其他工具导出的单账号文件，或旧版 `accounts.json`），也可粘贴单账号对象或账号数组，一次导入。
   - **命令行工具**：内置 `quick2api login`（支持本地自动回调与 `-headless` 终端粘贴模式）与 Windows 专用的 `quick2api import-desktop`（直接读取已登录的 Amazon Quick 桌面端 Windows 凭据管理器并自动重组分片凭证）。
 - **内置极简 Web 管理控制台（`/admin/`）**
   - 单文件静态内嵌，零外部 CDN 资源，支持浅色/深色主题切换。
@@ -122,13 +122,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o qui
 ```bash
 # 1. 复制示例配置文件
 cp config.example.yaml config.yaml
-cp accounts.example.json accounts.json
 
-# 若希望先启动服务再通过 Web 控制台 OAuth 登录添加账号，可将 accounts.json 初始化为空池：
-# echo '{"accounts":[]}' > accounts.json
+# 账号目录 accounts/ 首次启动时自动创建（0700）。可以先启动服务再通过 Web 控制台 OAuth 登录或导入添加账号，
+# 也可以照 accounts.example.json 写好单账号文件放进去：
+# mkdir -p accounts && cp accounts.example.json accounts/my-account.json
 
 # 2. 收紧敏感文件权限（Linux/macOS 强烈建议）
-chmod 600 config.yaml accounts.json
+chmod 600 config.yaml
 
 # 3. 设置管理控制台密码（用户名固定为 root）并启动
 export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
@@ -150,7 +150,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 ### `config.yaml` 配置项
 
-配置文件为 YAML，可用 `#` 写注释；带逐项说明的完整示例见 [`config.example.yaml`](config.example.yaml)。未写的字段取默认值，未知字段（如拼错的键名）会让启动直接报错。`accounts.json` 由程序读写，仍为 JSON。
+配置文件为 YAML，可用 `#` 写注释；带逐项说明的完整示例见 [`config.example.yaml`](config.example.yaml)。未写的字段取默认值，未知字段（如拼错的键名）会让启动直接报错。账号文件由程序读写，仍为 JSON。
 
 不带 `-config` 启动时读取工作目录下的 `config.yaml`；该文件不存在则只用默认值与环境变量（启动日志会提示）。显式指定的 `-config` 路径不存在会直接报错。
 
@@ -161,7 +161,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件，只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
 | `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`。留空则 `/admin/*` 只接受控制台登录会话。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
-| `accounts_file` | `string` | `"accounts.json"` | 账号池凭证文件路径。 |
+| `accounts_dir` | `string` | `"accounts"` | 账号目录，每个账号一个 JSON 文件，见下文「账号文件」。不存在时启动自动创建。 |
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
 | `default_surface` | `string` | `"QUICK_WORK_DESKTOP_WINDOWS"` | 上报给上游的客户端标识。 |
 | `user_locale` | `string` | `"en-US"` | 上报给上游的用户语言（BCP 47 标签，如 `zh-CN`）。没有用户亲自输入的消息可参照时（例如最近一条只有工具结果或系统通知），模型按它选择回复语言。 |
@@ -241,35 +241,35 @@ logs/sessions/2026/11/23/
 | `QUICK2API_API_KEYS` | `api_keys` | 逗号分隔的推理 API Key 列表 |
 | `QUICK2API_ADMIN_API_KEYS` | `admin_api_keys` | 逗号分隔的管理 API Key 列表 |
 | `QUICK2API_ADMIN_PASSWORD` | `admin_password` | Web 控制台 `root` 登录密码（推荐使用 `EnvironmentFile` 注入） |
-| `QUICK2API_ACCOUNTS_FILE` | `accounts_file` | `accounts.json` 路径 |
+| `QUICK2API_ACCOUNTS_DIR` | `accounts_dir` | 账号目录路径 |
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_CLOUD_SKILLS_AUTO_DISABLE` | `cloud_skills_auto_disable` | `true` / `1` 开启，`false` / `0` 关闭 |
 | `QUICK2API_REQUEST_LOG` | `request_log` | 设为 `false`/`0` 关闭、`true`/`1` 开启请求日志 |
 | `QUICK2API_REQUEST_LOG_CONTENT` | `request_log_content` | `off` / `errors` / `all` |
 
-### `accounts.json` 结构
+### 账号文件
 
-支持 `{"accounts": [...]}` 对象包装、账号数组 `[...]` 或单账号对象，允许显式空数组 `{"accounts": []}`：
+账号目录中的每个 `*.json` 文件是一个账号对象（以 `.` 开头的文件和其他扩展名忽略）。程序写入时命名为 `邮箱__账号ID.json`，手工放入的文件可以叫任何名字，下次该账号被修改时改为规范文件名。目录按文件名排序，控制台账号列表即此顺序；新对话按配额权重随机选账号，与顺序无关。
 
 ```json
 {
-  "accounts": [
-    {
-      "id": "account-1",
-      "disabled": false,
-      "proxy_url": "socks5h://user:pass@127.0.0.1:1080",
-      "tenant_url": "https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
-      "region": "us-east-1",
-      "client_id": "REPLACE_WITH_SSO_OIDC_CLIENT_ID",
-      "client_secret": "REPLACE_WITH_SSO_OIDC_CLIENT_SECRET",
-      "access_token": "REPLACE_WITH_ACCESS_TOKEN",
-      "access_token_expiry": 1760000000,
-      "refresh_token": "REPLACE_WITH_REFRESH_TOKEN"
-    }
-  ]
+  "id": "account-1",
+  "disabled": false,
+  "proxy_url": "socks5h://user:pass@127.0.0.1:1080",
+  "tenant_url": "https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+  "region": "us-east-1",
+  "client_id": "REPLACE_WITH_SSO_OIDC_CLIENT_ID",
+  "client_secret": "REPLACE_WITH_SSO_OIDC_CLIENT_SECRET",
+  "access_token": "REPLACE_WITH_ACCESS_TOKEN",
+  "access_token_expiry": 1760000000,
+  "refresh_token": "REPLACE_WITH_REFRESH_TOKEN"
 }
 ```
+
+- 必须有 `id` 和 `tenant_url`；不认识的字段（其他工具导出的 `account_name`、`actor_arn` 等）忽略，程序重写文件时不再保留。
+- 以下文件会被跳过并在运行日志中给出原因，不影响其他账号：JSON 无效、缺少 `id`、`proxy_url` 无效、一个文件里有多个账号（数组或 `{"accounts":[...]}`，请在控制台导入拆分）、`id` 与排在前面的文件重复。热重载时，原来由该文件提供的账号保持不变。
+- 旧版单文件 `accounts.json` 不再读取，`accounts_file` 配置项也已移除（写在 `config.yaml` 里会让启动报未知字段）。迁移方法：启动新版本后在控制台「导入 JSON」中选择旧 `accounts.json` 文件导入，每个账号会拆成一个文件，ID、代理、内置技能状态均保留。
 
 - **`proxy_url` 语义**：
   - `""`（留空或省略）：继承全局 `config.yaml` 中的 `proxy_url`。
@@ -289,10 +289,10 @@ logs/sessions/2026/11/23/
 1. 登录 Web 控制台（`/admin/`），进入 **账号池** 页面，点击右上角 **`+ OAuth 登录`**。
 2. **步骤 1（自动获取 `tenant_url`）**：点击 **`获取官方发现链接`** 并打开 `quick.aws.com` 登录页完成账号登录；登录后浏览器会跳到无法访问的 `http://127.0.0.1:18080/...?...`，复制地址栏**完整 URL** 粘贴回「步骤 1」输入框，控制台会自动提取该账号专属的 `tenant_url`、`issuer_url` 与区域（若已知原账号地址也可直接填写）。
 3. **步骤 2（生成 OIDC 授权链接）**：可选填写自定义账号 ID 和单账号出口代理（OIDC 注册与换取 Token 均经该代理出站，默认作用域为官方 `quicksight:read_write`），点击 **`步骤 2：生成 OIDC 授权链接`** 并在浏览器打开完成授权。
-4. **步骤 3（粘贴回调 URL 完成入库）**：复制浏览器跳转后的完整 `http://127.0.0.1:18080/oauth/callback?code=...&state=...` 地址粘贴提交，后端换取 Token 后自动原子写入 `accounts.json`、触发热重载，并立即拉取初始配额。
+4. **步骤 3（粘贴回调 URL 完成入库）**：复制浏览器跳转后的完整 `http://127.0.0.1:18080/oauth/callback?code=...&state=...` 地址粘贴提交，后端换取 Token 后自动原子写入该账号的文件、触发热重载，并立即拉取初始配额。
 
 > **排查提示**：若打开 AWS 授权页提示 `Your session has expired`，请勿点浏览器后退或复用超时链接，直接点「重新生成」并在新标签页（或无痕窗口）一次性完成登录。
-> 在同一弹窗内也可切换到 **「导入 JSON」** 标签页，直接粘贴单账号对象、数组或 `accounts.json` 内容导入，并支持导入时统一覆盖出口代理。
+> 在同一弹窗内也可切换到 **「导入 JSON」** 标签页，选择一个或多个账号文件，或粘贴单账号对象 / 数组导入，并支持导入时统一覆盖出口代理。导入的账号与已有账号 ID 相同、或在同一 `tenant_url` 下邮箱 / `external_id` 相同时更新原账号（保留原 ID），否则新增；没有 `id` 的账号自动分配 `account-xxxxxxxx`。
 
 ### 方式二：命令行 OAuth PKCE 登录（`quick2api login`）
 
@@ -301,7 +301,7 @@ logs/sessions/2026/11/23/
 ```bash
 # 本机有浏览器：自动启动 127.0.0.1:18080 回调监听并打开浏览器
 ./quick2api login \
-  -accounts accounts.json \
+  -accounts-dir accounts \
   -tenant-url https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev \
   -id my-account-1 \
   -proxy socks5h://127.0.0.1:1080
@@ -309,35 +309,35 @@ logs/sessions/2026/11/23/
 # 远程 SSH / 无图形界面服务器：打印授权链接并在终端粘贴回调 URL
 ./quick2api login \
   -headless \
-  -accounts accounts.json \
+  -accounts-dir accounts \
   -tenant-url https://your-cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev
 ```
 
-常用参数：`-config`、`-accounts`、`-id`、`-tenant-url`、`-proxy`、`-region`（默认按 `tenant_url` 自动推断，缺省 `us-east-1`）、`-port`（默认 `18080`）、`-headless`、`-issuer-url`、`-scopes`。
+常用参数：`-config`、`-accounts-dir`、`-id`、`-tenant-url`、`-proxy`、`-region`（默认按 `tenant_url` 自动推断，缺省 `us-east-1`）、`-port`（默认 `18080`）、`-headless`、`-issuer-url`、`-scopes`。
 
 每个 Amazon Quick 账号绑定独立的 AWS Identity Center `issuer_url`（`ssoins-...`）。无论是 `quick2api login` 还是 Web 控制台的 `/admin/oauth/start`，都会按以下优先级自动解析 `issuer_url`（避免落回其他实例导致跳转到 AWS Builder ID 或提示会话过期）：
 1. 显式传入的 `-issuer-url` / `issuer_url`；
 2. 官方 `quick.aws.com` 发现回调链接中携带的 `issuer_url` / `idc_instance_id`；
-3. 现有账号池 / `accounts.json` 中与同一 `tenant_url` 匹配的唯一记录（无桌面端环境的远程 VPS 也可复用）；
+3. 现有账号目录中与同一 `tenant_url` 匹配的唯一记录（无桌面端环境的远程 VPS 也可复用）；
 4. 本机 Amazon Quick 桌面端配置（`~/.quickwork/profiles.json`）中为同一 `tenant_url` 记录的 `social` 账号；
 5. 以上均未命中时回退默认值并输出警告提示。若命令行未传 `-tenant-url` 且本机桌面端仅存在唯一 `social` 账号，可直接按回车复用该桌面配置，或粘贴新的 `quick.aws.com` 发现回调添加其他账号。
 
-> **官方端点校验**：命令行与 Web 控制台的 OAuth 登录（含发现回调解析、桌面端配置复用）以及「导入 JSON」只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的 `accounts.json` 不做此校验。
+> **官方端点校验**：命令行与 Web 控制台的 OAuth 登录（含发现回调解析、桌面端配置复用）以及「导入 JSON」只接受官方端点，否则直接拒绝并指出具体主机（如 `tenant_url host "evil.com" is not an Amazon Quick endpoint`）：`tenant_url` 须为不带端口、路径、查询参数与用户信息的 `https://` 地址，主机属于 `*.plato.ai.aws.dev`、`*.quicksuite.aws.dev`、`*.quick.aws.dev`、`*.quick.aws.com` 或 `quick.aws.com`；`issuer_url` 主机须为 `identitycenter.amazonaws.com`、`*.awsapps.com` 或 `oidc.<region>.amazonaws.com`；`region` 须为 AWS 区域名（如 `us-east-1`）。启动或热重载时直接读取的账号文件不做此校验。
 
 ### 方式三：Windows 桌面端一键导入（`quick2api import-desktop`）
 
-若你的 Windows 电脑已登录官方 Amazon Quick 桌面客户端，可直接从 Windows 凭据管理器读取并重组分片凭证，安全写入 `accounts.json`（不向终端输出任何明文 Token 或邮箱信息）：
+若你的 Windows 电脑已登录官方 Amazon Quick 桌面客户端，可直接从 Windows 凭据管理器读取并重组分片凭证，安全写入账号目录（不向终端输出任何明文 Token 或邮箱信息）：
 
 ```powershell
-# 导入到本地 accounts.json（可选同时绑定单账号代理）
-.\quick2api.exe import-desktop -accounts accounts.json -proxy socks5h://127.0.0.1:1080
+# 导入到本地账号目录（可选同时绑定单账号代理）
+.\quick2api.exe import-desktop -accounts-dir accounts -proxy socks5h://127.0.0.1:1080
 ```
 
-导出后可将 `accounts.json` 上传至服务器，或直接复制其中的账号对象在 Web 控制台「导入 JSON」中粘贴导入。
+导出后可把账号文件复制到服务器的账号目录再热重载，或在 Web 控制台「导入 JSON」中选择这些文件导入。
 
 ### 零停机热重载
 
-手动修改 `accounts.json` 后，无需重启进程，可通过任意一种方式立即热重载：
+手动增删或修改账号目录中的文件后，无需重启进程，可通过任意一种方式立即热重载：
 
 ```bash
 # 方式 A：向进程发送 SIGHUP（Unix/Linux）
@@ -355,7 +355,7 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 排查登录或上游问题时，可生成一份可直接贴到 issue 的 JSON 诊断报告：
 
 ```bash
-./quick2api doctor -config config.yaml          # 只读本地配置与 accounts.json
+./quick2api doctor -config config.yaml          # 只读本地配置与账号目录
 ./quick2api doctor -config config.yaml -online  # 另对每个启用账号发一次只读的 profile/usage 请求
 ```
 
@@ -376,7 +376,7 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 - **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
   - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
   - **新会话生效**：`user_locale`、`user_timezone`、`default_surface`，已在池中的云端会话不受影响。
-  - **重启后生效**：`listen_addrs`、`accounts_file`、`api_key_file`、`request_log`、`request_log_dir`、`session_state_file`；保存后标记「待重启」，进程继续用原值。
+  - **重启后生效**：`listen_addrs`、`accounts_dir`、`api_key_file`、`request_log`、`request_log_dir`、`session_state_file`；保存后标记「待重启」，进程继续用原值。
   - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
   - 推理 Key 与管理 Key 只显示打码形式，可「生成新 Key」（完整 Key 只显示一次）和「吊销」（立即失效，最后一个推理 Key 不能吊销）；修改管理员密码需输入当前密码，改后其他控制台会话退出。Key 与密码只能通过登录会话修改，管理 API Key 不行。
   - 读取时带回文件哈希；期间文件被手工改过则拒绝保存（`409`），界面重新载入后再改。手工改过文件后可点「从文件重新加载」应用（Windows 没有 SIGHUP）。
@@ -446,9 +446,9 @@ sudo mkdir -p /opt/quick2api
 sudo cp quick2api-linux-amd64 /opt/quick2api/quick2api
 sudo chmod 0755 /opt/quick2api/quick2api
 
-# 放置 config.yaml 与 accounts.json（可先用 '{"accounts":[]}' 初始化）
+# 放置 config.yaml 并建立账号目录（之后通过控制台登录或导入添加账号）
 sudo cp config.example.yaml /opt/quick2api/config.yaml
-echo '{"accounts":[]}' | sudo tee /opt/quick2api/accounts.json >/dev/null
+sudo install -d -m 0700 /opt/quick2api/accounts
 
 # 使用独立环境文件存放管理密码，避免明文写入 systemd unit 或 config.yaml
 cat <<'EOF' | sudo tee /opt/quick2api/quick2api.env >/dev/null
@@ -456,8 +456,8 @@ QUICK2API_ADMIN_PASSWORD=请替换为高强度随机密码
 EOF
 
 # 严格收紧凭证文件权限
-sudo chown root:root /opt/quick2api/{config.yaml,accounts.json,quick2api.env}
-sudo chmod 0600 /opt/quick2api/{config.yaml,accounts.json,quick2api.env}
+sudo chown -R root:root /opt/quick2api/{config.yaml,accounts,quick2api.env}
+sudo chmod 0600 /opt/quick2api/{config.yaml,quick2api.env}
 ```
 
 ### 2. 配置 `systemd` 服务
@@ -636,7 +636,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `GET /admin/status` | 获取账号池实时状态与配额快照（附加 `?usage=1` 立即向远端拉取最新配额） |
 | `GET /admin/metrics` / `POST /admin/metrics/reset` | 查询或重置内存中的 24h 趋势、模型与账号用量统计 |
 | `GET /admin/logs` / `POST /admin/logs/clear` | 查询（支持 `since`/`level`/`tag`/`q`/`limit`）或清空脱敏运行日志 |
-| `POST /admin/reload` | 零停机热重载 `accounts.json` |
+| `POST /admin/reload` | 零停机热重载账号目录；返回中的 `skipped` 列出无法读取的文件及原因 |
 | `GET /admin/config` | 读取 `config.yaml` 各项的当前值、生效方式、环境变量锁定与文件哈希；API Key 只返回打码形式，不返回管理员密码 |
 | `PUT /admin/config` | 修改配置项（`{"hash","values":{"key":value}}`）：校验、只改写对应行、生效；返回 `applied`（已生效）与 `restart`（重启后生效）；文件在读取后被改过返回 `409` |
 | `POST /admin/config/reload` | 按磁盘上的 `config.yaml` 重新应用配置（手工编辑后使用），返回同上 |
@@ -645,7 +645,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/oauth/discover` | 生成官方 `quick.aws.com`（`qwSurface`）发现页链接，用于自动提取账号专属 `tenant_url` |
 | `POST /admin/oauth/start` | 发起远程 OAuth PKCE 登录（支持传入 `discovery_callback_url` 或 `tenant_url`，默认作用域 `quicksight:read_write`） |
 | `POST /admin/oauth/callback` | 提交浏览器跳转后的完整回调 URL（`{"state","redirect_url","tenant_url"}`）完成入库与热重载 |
-| `POST /admin/accounts/import` | 批量或单条 JSON 导入账号（`{"payload": ..., "proxy_url": "..."}`） |
+| `POST /admin/accounts/import` | 导入账号（`{"payload": ..., "files":[{"name","payload"}], "proxy_url": "..."}`）：`payload` 为粘贴的 JSON，`files` 为选择的文件，每项可以是单账号对象、数组或 `{"accounts":[...]}`；出错时指出具体文件 |
 | `POST /admin/accounts/proxy` | 修改单账号出口代理（`{"id","proxy_url"}`）并立即断开旧连接 |
 | `POST /admin/accounts/probe-proxy` | 经指定账号出口探测公网 IP 与延迟（`{"id"}`） |
 | `POST /admin/accounts/toggle` | 启用或禁用指定账号（`{"id","disabled"}`） |
@@ -658,7 +658,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 
 ## 注意事项与许可证
 
-- **凭证安全**：`config.yaml`、`accounts.json`、`quick2api.env` 均包含敏感密钥或账号令牌，请务必保持 `0600` 权限，切勿提交到公开代码仓库。
+- **凭证安全**：`config.yaml`、账号目录（`accounts/`）、`quick2api.env` 均包含敏感密钥或账号令牌，请务必保持 `0600`（目录 `0700`）权限，切勿提交到公开代码仓库。
 - **上游系统提示词说明**：Amazon Quick 服务端会在每次会话中由云端自动注入其内置系统指令与环境定义，因此上游返回的 `prompt_tokens` 基准会高于用户实际发送的消息长度，这是 Amazon Quick 服务端的固有行为，通常会被上游提示词缓存命中（可在控制台或响应 `cached_tokens` 中观察到较高缓存命中率）。
 - **免责声明**：本项目仅供个人学习、协议研究与自用接口适配，请遵守相关服务条款与当地法律法规。
 

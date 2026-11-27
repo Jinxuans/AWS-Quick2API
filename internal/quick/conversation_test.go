@@ -350,13 +350,8 @@ func emitInnerFrame(ws *websocket.Conn, event map[string]any) error {
 
 func newTestManager(t *testing.T, gatewayURL string) *Manager {
 	t.Helper()
-	dir := t.TempDir()
-	accounts := filepath.Join(dir, "accounts.json")
-	body := `{"accounts":[{"id":"a1","tenant_url":"` + gatewayURL + `","access_token":"at","access_token_expiry":2000000000}]}`
-	if err := os.WriteFile(accounts, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	dir := writeAccountFiles(t, `{"accounts":[{"id":"a1","tenant_url":"`+gatewayURL+`","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,6 +361,25 @@ func newTestManager(t *testing.T, gatewayURL string) *Manager {
 	}
 	t.Cleanup(manager.Close)
 	return manager
+}
+
+// writeAccountFiles stores each account of an {"accounts":[...]} literal as
+// its own file in a new accounts directory and returns the directory.
+func writeAccountFiles(t *testing.T, envelope string) string {
+	t.Helper()
+	var doc struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal([]byte(envelope), &doc); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for i, raw := range doc.Accounts {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%02d.json", i+1)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 func collectEvents(t *testing.T, events <-chan StreamEvent) []StreamEvent {

@@ -1780,6 +1780,8 @@
     resetOAuthFlow();
     $("import-error").classList.add("hidden");
     $("import-json-input").value = "";
+    $("import-json-files").value = "";
+    $("import-json-files-list").classList.add("hidden");
     $("import-proxy-input").value = "";
     $("oauth-disc-callback").value = "";
     $("oauth-disc-url").value = "";
@@ -1949,7 +1951,9 @@
       try {
         const res = await apiFetch("/admin/reload", { method: "POST" });
         const r = res.reload || {};
-        toast(`热重载完成：共 ${r.total || 0} 个（可用 ${r.enabled || 0}）`);
+        const skipped = (r.skipped || []).length;
+        toast(`热重载完成：共 ${r.total || 0} 个（可用 ${r.enabled || 0}）` +
+          (skipped ? `；${skipped} 个文件无法读取，详见运行日志` : ""), skipped > 0);
         await fetchCore(false);
         await fetchLogs(false);
       } catch (err) {
@@ -2195,18 +2199,44 @@
         btn.textContent = "提交回调并完成登录";
       }
     });
+    $("import-json-files").addEventListener("change", () => {
+      const files = Array.from($("import-json-files").files || []);
+      const list = $("import-json-files-list");
+      list.textContent = files.length ? `已选择 ${files.length} 个文件：${files.map((f) => f.name).join("、")}` : "";
+      list.classList.toggle("hidden", files.length === 0);
+    });
     $("import-json-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const rawText = $("import-json-input").value.trim();
-      if (!rawText) return;
-      $("import-error").classList.add("hidden");
-      let parsed;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch (parseErr) {
-        $("import-error").textContent = "JSON 格式无效：" + parseErr.message;
+      const showError = (msg) => {
+        $("import-error").textContent = msg;
         $("import-error").classList.remove("hidden");
+      };
+      $("import-error").classList.add("hidden");
+      const rawText = $("import-json-input").value.trim();
+      const picked = Array.from($("import-json-files").files || []);
+      if (!rawText && picked.length === 0) {
+        showError("请选择账号文件或粘贴账号 JSON");
         return;
+      }
+      const body = { proxy_url: $("import-proxy-input").value.trim() };
+      if (rawText) {
+        try {
+          body.payload = JSON.parse(rawText);
+        } catch (parseErr) {
+          showError("粘贴的 JSON 格式无效：" + parseErr.message);
+          return;
+        }
+      }
+      if (picked.length) {
+        body.files = [];
+        for (const f of picked) {
+          try {
+            body.files.push({ name: f.name, payload: JSON.parse(await f.text()) });
+          } catch (parseErr) {
+            showError(`${f.name} 不是有效的 JSON：${parseErr.message}`);
+            return;
+          }
+        }
       }
       const btn = $("import-submit");
       btn.disabled = true;
@@ -2214,10 +2244,7 @@
       try {
         const res = await apiFetch("/admin/accounts/import", {
           method: "POST",
-          body: {
-            payload: parsed,
-            proxy_url: $("import-proxy-input").value.trim(),
-          },
+          body,
         });
         const addedN = (res.added || []).length;
         const updN = (res.updated || []).length;
@@ -2226,10 +2253,7 @@
         await fetchCore(false);
         await fetchLogs(false);
       } catch (err) {
-        if (!err.unauthorized) {
-          $("import-error").textContent = err.message;
-          $("import-error").classList.remove("hidden");
-        }
+        if (!err.unauthorized) showError(err.message);
       } finally {
         btn.disabled = false;
         btn.textContent = "导入并热重载";

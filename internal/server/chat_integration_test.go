@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -161,13 +159,8 @@ func emitGatewayFrame(ws *websocket.Conn, event map[string]any) error {
 
 func newGatewayServer(t *testing.T, tenantURL string) *Server {
 	t.Helper()
-	dir := t.TempDir()
-	accounts := filepath.Join(dir, "accounts.json")
-	body := `{"accounts":[{"id":"a1","tenant_url":"` + tenantURL + `","access_token":"at","access_token_expiry":2000000000}]}`
-	if err := os.WriteFile(accounts, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	dir := newAccountsDir(t, `{"accounts":[{"id":"a1","tenant_url":"`+tenantURL+`","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +173,7 @@ func newGatewayServer(t *testing.T, tenantURL string) *Server {
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.AdminAPIKeys = []string{"sk-test-admin"}
 	cfg.SSEKeepAliveSec = -1
-	cfg.AccountsFile = accounts
+	cfg.AccountsDir = dir
 	return New(cfg, store, manager)
 }
 

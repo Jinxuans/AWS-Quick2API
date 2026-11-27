@@ -3,8 +3,6 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,11 +23,8 @@ func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
 	for _, id := range ids {
 		entries = append(entries, `{"id":"`+id+`","tenant_url":"`+tenantURL+`","access_token":"token-`+id+`","access_token_expiry":2000000000}`)
 	}
-	accounts := filepath.Join(t.TempDir(), "accounts.json")
-	if err := os.WriteFile(accounts, []byte(`{"accounts":[`+strings.Join(entries, ",")+`]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	dir := newAccountsDir(t, `{"accounts":[`+strings.Join(entries, ",")+`]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +37,7 @@ func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.AdminAPIKeys = []string{"sk-test-admin"}
 	cfg.SSEKeepAliveSec = -1
-	cfg.AccountsFile = accounts
+	cfg.AccountsDir = dir
 	return New(cfg, store, manager)
 }
 

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -57,10 +55,8 @@ func TestParseQuota(t *testing.T) {
 }
 
 func TestProbeProxyAndSanitizeError(t *testing.T) {
-	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	_ = os.WriteFile(accPath, []byte(`{"accounts":[{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}]}`), 0o600)
-	store, err := auth.NewStore(accPath, 5*time.Minute, "")
+	dir := writeAccountFiles(t, `{"accounts":[{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,10 +440,8 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 }
 
 func TestUploadAndDeliverAttachmentFlow(t *testing.T) {
-	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	_ = os.WriteFile(accPath, []byte(`{"accounts":[{"id":"a1","tenant_url":"https://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000}]}`), 0o600)
-	store, err := auth.NewStore(accPath, 5*time.Minute, "")
+	dir := writeAccountFiles(t, `{"accounts":[{"id":"a1","tenant_url":"https://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}

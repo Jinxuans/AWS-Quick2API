@@ -23,7 +23,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"quick2api/internal/filelock"
 	"quick2api/internal/netproxy"
 )
 
@@ -151,7 +150,7 @@ type AccountStatus struct {
 	CloudSkillsManual     bool `json:"cloud_skills_manual,omitempty"`
 }
 
-// ReloadResult summarizes changes detected during an atomic accounts.json hot reload.
+// ReloadResult summarizes what a hot reload of the accounts directory changed.
 type ReloadResult struct {
 	Total        int      `json:"total"`
 	Enabled      int      `json:"enabled"`
@@ -160,6 +159,9 @@ type ReloadResult struct {
 	Disabled     []string `json:"disabled,omitempty"`
 	ProxyChanged []string `json:"proxy_changed,omitempty"`
 	Updated      []string `json:"updated,omitempty"`
+	// Skipped lists the files that could not be used ("name: reason"). An
+	// unreadable file keeps the account it held before.
+	Skipped []string `json:"skipped,omitempty"`
 }
 
 type accountRuntime struct {
@@ -181,7 +183,8 @@ type accountRuntime struct {
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
 type Store struct {
-	path string
+	// dir holds one file per account (accountsdir.go).
+	dir string
 	// refreshLead (a time.Duration) and globalProxy (a string) change at
 	// runtime: SetRefreshLead, SetGlobalProxy.
 	refreshLead atomic.Int64
@@ -197,22 +200,19 @@ type Store struct {
 	runtime  map[string]*accountRuntime
 	// random draws account selections; tests make it deterministic.
 	random func() float64
-	// deleted holds IDs removed by DeleteAccount whose removal is not yet on
-	// disk, so the merging save drops them instead of keeping the file entry.
-	deleted map[string]struct{}
+	// files maps each account ID to the file it was last read from or
+	// written to; a rename (a newly learned email) removes the old one.
+	files map[string]string
 	// quotaStopPercent (0 = off) cools an account down at this session or
 	// monthly usage percentage, before Quick itself starts refusing turns.
 	quotaStopPercent atomic.Int32
 }
 
-type accountsFileEnvelope struct {
-	Accounts []*Account `json:"accounts"`
-}
-
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
 
-// NewStore loads accounts from path and prepares per-proxy OIDC HTTP transports.
-func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Store, error) {
+// NewStore loads the accounts in dir, creating it if missing, and prepares
+// per-proxy OIDC HTTP transports.
+func NewStore(dir string, refreshLead time.Duration, globalProxy string) (*Store, error) {
 	if err := netproxy.Validate(globalProxy); err != nil {
 		return nil, fmt.Errorf("global %w", err)
 	}
@@ -223,12 +223,12 @@ func NewStore(path string, refreshLead time.Duration, globalProxy string) (*Stor
 		ForceAttemptHTTP2:   true,
 	}
 	s := &Store{
-		path:        path,
+		dir:         dir,
 		baseTr:      baseTr,
 		httpClients: make(map[string]*http.Client),
 		runtime:     make(map[string]*accountRuntime),
 		random:      rand.Float64,
-		deleted:     make(map[string]struct{}),
+		files:       make(map[string]string),
 	}
 	s.refreshLead.Store(int64(refreshLead))
 	s.globalProxy.Store(strings.TrimSpace(globalProxy))
@@ -258,8 +258,10 @@ func (s *Store) httpClientForProxy(effectiveProxy string) (*http.Client, error) 
 	return c, nil
 }
 
-// ParseAccountsJSONBytes parses, normalizes, and strictly validates accounts JSON
-// (supports single object, array, or {"accounts":[...]} envelope; allows explicit empty list).
+// ParseAccountsJSONBytes parses and checks pasted or uploaded accounts JSON:
+// a single object, an array, or the {"accounts":[...]} envelope; an explicit
+// empty list is allowed. An account may leave its ID empty; importing it
+// assigns one.
 func ParseAccountsJSONBytes(data []byte) ([]*Account, error) {
 	trimmed := bytes.TrimSpace(data)
 	var list []*Account
@@ -301,54 +303,37 @@ func ParseAccountsJSONBytes(data []byte) ([]*Account, error) {
 
 	seenIDs := make(map[string]bool, len(list))
 	clean := make([]*Account, 0, len(list))
-	for i, a := range list {
+	for _, a := range list {
 		if a == nil {
 			continue
 		}
-		a.ID = strings.TrimSpace(a.ID)
-		if a.ID == "" {
-			a.ID = fmt.Sprintf("account-%d", i+1)
+		if err := normalizeAccount(a); err != nil {
+			return nil, fmt.Errorf("account %s: %w", a.Label(), err)
 		}
-		if seenIDs[a.ID] {
-			return nil, fmt.Errorf("duplicate account id %q in accounts file", a.ID)
+		if a.ID != "" && seenIDs[a.ID] {
+			return nil, fmt.Errorf("duplicate account id %q", a.ID)
 		}
 		seenIDs[a.ID] = true
-
-		a.TenantURL = strings.TrimRight(strings.TrimSpace(a.TenantURL), "/")
-		if a.TenantURL == "" {
-			return nil, fmt.Errorf("account %s missing tenant_url", a.ID)
-		}
-		if a.Region == "" {
-			a.Region = inferRegion(a.TenantURL, a.ClientID)
-		}
-		a.ProxyURL = strings.TrimSpace(a.ProxyURL)
-		if err := netproxy.Validate(a.ProxyURL); err != nil {
-			return nil, fmt.Errorf("account %s: %w", a.ID, err)
-		}
 		clean = append(clean, a)
 	}
 	return clean, nil
 }
 
-// parseAccountsFile reads, normalizes, and strictly validates an accounts JSON file.
-func parseAccountsFile(path string) ([]*Account, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read accounts file %s: %w", path, err)
-	}
-	return ParseAccountsJSONBytes(data)
-}
-
-// Load reads accounts from JSON on initial startup.
+// Load reads the accounts directory on startup. Files that cannot be used
+// are logged and skipped.
 func (s *Store) Load() error {
-	clean, err := parseAccountsFile(s.path)
+	found, err := readAccountsDir(s.dir)
 	if err != nil {
 		return err
 	}
+	for _, f := range found.skipped {
+		log.Printf("[auth] WARNING: skipped account file %s", f)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.accounts = clean
-	for _, a := range clean {
+	s.accounts = found.accounts
+	s.files = found.files
+	for _, a := range found.accounts {
 		if _, ok := s.runtime[a.ID]; !ok {
 			s.runtime[a.ID] = &accountRuntime{}
 		}
@@ -356,10 +341,12 @@ func (s *Store) Load() error {
 	return nil
 }
 
-// Reload atomically reloads accounts.json without dropping unchanged accounts' runtime state
-// or regressing freshly refreshed in-memory tokens. Invalid files are rejected without mutating live state.
+// Reload re-reads the accounts directory without dropping unchanged accounts'
+// runtime state or regressing freshly refreshed in-memory tokens. A file that
+// cannot be read keeps the account it held: a half-finished hand edit is not
+// a deletion.
 func (s *Store) Reload() (ReloadResult, error) {
-	incoming, err := parseAccountsFile(s.path)
+	found, err := readAccountsDir(s.dir)
 	if err != nil {
 		return ReloadResult{}, err
 	}
@@ -367,16 +354,33 @@ func (s *Store) Reload() (ReloadResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var res ReloadResult
+	unreadable := make(map[string]bool, len(found.skipped))
+	for _, f := range found.skipped {
+		unreadable[f.name] = true
+		res.Skipped = append(res.Skipped, f.String())
+		log.Printf("[auth] WARNING: skipped account file %s", f)
+	}
+	incoming := found.accounts
+	for _, old := range s.accounts {
+		if name := s.files[old.ID]; unreadable[name] {
+			if _, readable := found.files[old.ID]; !readable {
+				incoming = append(incoming, old)
+				found.files[old.ID] = name
+			}
+		}
+	}
+	// Keep the pool in file name order, as a fresh start would load it.
+	sort.SliceStable(incoming, func(i, j int) bool { return found.files[incoming[i].ID] < found.files[incoming[j].ID] })
+
 	oldByID := make(map[string]*Account, len(s.accounts))
 	for _, a := range s.accounts {
 		oldByID[a.ID] = a
 	}
 
 	newByID := make(map[string]*Account, len(incoming))
-	var res ReloadResult
 	for _, a := range incoming {
 		newByID[a.ID] = a
-		delete(s.deleted, a.ID)
 		old, existed := oldByID[a.ID]
 		if !existed {
 			res.Added = append(res.Added, a.ID)
@@ -430,6 +434,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 	}
 
 	s.accounts = incoming
+	s.files = found.files
 	res.Total = len(incoming)
 	return res, nil
 }
@@ -457,7 +462,7 @@ func (s *Store) SetAccountProxy(id, proxyURL string) (changed bool, status Accou
 	oldEff := netproxy.Resolve(oldRaw, s.globalProxyURL())
 	newEff := netproxy.Resolve(proxyURL, s.globalProxyURL())
 	target.ProxyURL = proxyURL
-	if saveErr := s.saveLocked(); saveErr != nil {
+	if saveErr := s.persistLocked(target); saveErr != nil {
 		target.ProxyURL = oldRaw
 		s.mu.Unlock()
 		return false, AccountStatus{}, fmt.Errorf("persist account proxy: %w", saveErr)
@@ -467,7 +472,7 @@ func (s *Store) SetAccountProxy(id, proxyURL string) (changed bool, status Accou
 	return oldEff != newEff, st, nil
 }
 
-// SetAccountDisabled toggles an account's disabled flag and atomically persists accounts.json.
+// SetAccountDisabled toggles an account's disabled flag and persists it.
 func (s *Store) SetAccountDisabled(id string, disabled bool) (changed bool, status AccountStatus, err error) {
 	s.mu.Lock()
 	var target *Account
@@ -484,7 +489,7 @@ func (s *Store) SetAccountDisabled(id string, disabled bool) (changed bool, stat
 	oldVal := target.Disabled
 	target.Disabled = disabled
 	if oldVal != disabled {
-		if saveErr := s.saveLocked(); saveErr != nil {
+		if saveErr := s.persistLocked(target); saveErr != nil {
 			target.Disabled = oldVal
 			s.mu.Unlock()
 			return false, AccountStatus{}, fmt.Errorf("persist account state: %w", saveErr)
@@ -495,32 +500,24 @@ func (s *Store) SetAccountDisabled(id string, disabled bool) (changed bool, stat
 	return oldVal != disabled, st, nil
 }
 
-// DeleteAccount removes an account from the pool and atomically persists accounts.json.
+// DeleteAccount removes an account from the pool and deletes its file.
 func (s *Store) DeleteAccount(id string) (bool, error) {
 	s.mu.Lock()
-	idx := -1
-	for i, a := range s.accounts {
-		if a.ID == id {
-			idx = i
-			break
-		}
-	}
+	defer s.mu.Unlock()
+	idx := slices.IndexFunc(s.accounts, func(a *Account) bool { return a.ID == id })
 	if idx < 0 {
-		s.mu.Unlock()
 		return false, fmt.Errorf("account %q not found", id)
 	}
-	oldSlice := make([]*Account, len(s.accounts))
-	copy(oldSlice, s.accounts)
-	s.accounts = append(s.accounts[:idx], s.accounts[idx+1:]...)
-	s.deleted[id] = struct{}{}
-	if saveErr := s.saveLocked(); saveErr != nil {
-		s.accounts = oldSlice
-		delete(s.deleted, id)
-		s.mu.Unlock()
-		return false, fmt.Errorf("persist account deletion: %w", saveErr)
+	name := s.files[id]
+	if name == "" {
+		name = AccountFileName(s.accounts[idx])
 	}
+	if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("persist account deletion: %w", err)
+	}
+	s.accounts = slices.Delete(s.accounts, idx, idx+1)
+	delete(s.files, id)
 	delete(s.runtime, id)
-	s.mu.Unlock()
 	return true, nil
 }
 
@@ -961,7 +958,7 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 			curRT.lastError = ""
 		}
 		out = *liveAcct
-		persistErr = s.saveLocked()
+		persistErr = s.persistLocked(liveAcct)
 	}
 	s.mu.Unlock()
 
@@ -1055,8 +1052,8 @@ func (s *Store) ResetCooldown(id string) int {
 }
 
 // UpdateProfile updates an account's non-secret identity metadata (email, display_name,
-// aws_account_id, external_id) learned from Quick's WS connected frame and atomically
-// persists accounts.json only when a field actually changed.
+// aws_account_id, external_id) learned from Quick's WS connected frame and persists
+// it only when a field actually changed; a new email renames the account's file.
 func (s *Store) UpdateProfile(id, email, displayName, awsAccountID, externalID string) bool {
 	email = strings.TrimSpace(email)
 	displayName = strings.TrimSpace(displayName)
@@ -1097,7 +1094,7 @@ func (s *Store) UpdateProfile(id, email, displayName, awsAccountID, externalID s
 	if !changed {
 		return false
 	}
-	if err := s.saveLocked(); err != nil {
+	if err := s.persistLocked(target); err != nil {
 		log.Printf("[auth] warning: failed to persist discovered profile for %s: %v", id, err)
 	}
 	return true
@@ -1119,8 +1116,8 @@ func (s *Store) SetCloudSkills(id string, info *CloudSkills) (AccountStatus, err
 
 // SetCloudSkillsState persists what the gateway may switch back on for an
 // account (an empty list clears it) and whether automatic switching-off
-// leaves the account alone. Both are rolled back in memory if accounts.json
-// cannot be written, so memory never claims more than the file.
+// leaves the account alone. Both are rolled back in memory if the account's
+// file cannot be written, so memory never claims more than the file.
 func (s *Store) SetCloudSkillsState(id string, restore *CloudSkillsRestore, manual bool) (AccountStatus, error) {
 	if restore.Empty() {
 		restore = nil
@@ -1133,7 +1130,7 @@ func (s *Store) SetCloudSkillsState(id string, restore *CloudSkillsRestore, manu
 	}
 	oldRestore, oldManual := target.CloudSkillsRestore, target.CloudSkillsManual
 	target.CloudSkillsRestore, target.CloudSkillsManual = restore, manual
-	if err := s.saveLocked(); err != nil {
+	if err := s.persistLocked(target); err != nil {
 		target.CloudSkillsRestore, target.CloudSkillsManual = oldRestore, oldManual
 		return AccountStatus{}, fmt.Errorf("persist account state: %w", err)
 	}
@@ -1390,210 +1387,12 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 	return out, nil
 }
 
-// accountsLockTimeout bounds the wait for another process (CLI login/import or
-// a second server) to finish its read-modify-write of the accounts file.
-const accountsLockTimeout = 10 * time.Second
-
-// lockAccountsFile serializes read-modify-write cycles of path across
-// processes; the file itself is replaced by rename, so the lock is a sidecar.
-func lockAccountsFile(path string) (*filelock.Lock, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	lock, err := filelock.Acquire(path, accountsLockTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("lock accounts file: %w", err)
-	}
-	return lock, nil
-}
-
-// readAccountsFileIfExists parses path, or returns no accounts when it is absent.
-func readAccountsFileIfExists(path string) ([]*Account, error) {
-	if _, err := os.Stat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return parseAccountsFile(path)
-}
-
-// saveLocked persists the pool (caller must hold s.mu write lock). Another
-// process may have added accounts since this Store last loaded, so the file
-// is merged rather than overwritten: every ID held in memory is written from
-// memory, IDs deleted here are dropped, and every other file entry is kept.
-func (s *Store) saveLocked() error {
-	lock, err := lockAccountsFile(s.path)
+// persistLocked writes a's file (caller holds s.mu for writing).
+func (s *Store) persistLocked(a *Account) error {
+	name, err := writeAccountFile(s.dir, a, s.files[a.ID])
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
-
-	merged := s.accounts
-	if onDisk, err := readAccountsFileIfExists(s.path); err != nil {
-		log.Printf("[auth] WARNING: cannot re-read %s before saving; writing only in-memory accounts: %v", s.path, err)
-	} else {
-		merged = mergeAccounts(s.accounts, onDisk, s.deleted)
-	}
-	if err := writeAccountsAtomic(s.path, merged); err != nil {
-		return err
-	}
-	clear(s.deleted)
+	s.files[a.ID] = name
 	return nil
-}
-
-// mergeAccounts keeps the file's order, replacing held IDs with the in-memory
-// account, then appends held accounts the file lacks.
-func mergeAccounts(held, onDisk []*Account, deleted map[string]struct{}) []*Account {
-	pending := make(map[string]*Account, len(held))
-	for _, a := range held {
-		pending[a.ID] = a
-	}
-	out := make([]*Account, 0, len(held)+len(onDisk))
-	for _, d := range onDisk {
-		if a, ok := pending[d.ID]; ok {
-			out = append(out, a)
-			delete(pending, d.ID)
-			continue
-		}
-		if _, gone := deleted[d.ID]; gone {
-			continue
-		}
-		out = append(out, d)
-	}
-	for _, a := range held {
-		if _, ok := pending[a.ID]; ok {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
-func writeAccountsAtomic(path string, accounts []*Account) error {
-	env := accountsFileEnvelope{Accounts: accounts}
-	data, err := json.MarshalIndent(env, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".accounts-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// UpsertAccountsFile merges one or more accounts into path (creating it if absent) and persists atomically with 0600 permissions.
-func UpsertAccountsFile(path string, incoming []Account) (added []string, updated []string, err error) {
-	if len(incoming) == 0 {
-		return nil, nil, errors.New("no accounts to upsert")
-	}
-	lock, err := lockAccountsFile(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer lock.Release()
-	existing, err := readAccountsFileIfExists(path)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	for _, cand := range incoming {
-		a := cand
-		a.ID = strings.TrimSpace(a.ID)
-		a.TenantURL = strings.TrimRight(strings.TrimSpace(a.TenantURL), "/")
-		a.ProxyURL = strings.TrimSpace(a.ProxyURL)
-		if a.TenantURL == "" {
-			return nil, nil, errors.New("account missing tenant_url")
-		}
-		if err := netproxy.Validate(a.ProxyURL); err != nil {
-			return nil, nil, err
-		}
-		if a.Region == "" {
-			a.Region = inferRegion(a.TenantURL, a.ClientID)
-		}
-		if a.ID == "" {
-			a.ID = fmt.Sprintf("account-%d", len(existing)+1)
-		}
-
-		matched := -1
-		for i, ex := range existing {
-			if ex.ID == a.ID ||
-				(a.ExternalID != "" && ex.ExternalID == a.ExternalID && ex.TenantURL == a.TenantURL) ||
-				(a.Email != "" && strings.EqualFold(ex.Email, a.Email) && ex.TenantURL == a.TenantURL) {
-				matched = i
-				break
-			}
-		}
-		if matched >= 0 {
-			// Preserve existing proxy_url and identity fields if incoming left them empty.
-			if a.ProxyURL == "" && existing[matched].ProxyURL != "" {
-				a.ProxyURL = existing[matched].ProxyURL
-			}
-			if a.Email == "" && existing[matched].Email != "" {
-				a.Email = existing[matched].Email
-			}
-			if a.DisplayName == "" && existing[matched].DisplayName != "" {
-				a.DisplayName = existing[matched].DisplayName
-			}
-			if a.AWSAccountID == "" && existing[matched].AWSAccountID != "" {
-				a.AWSAccountID = existing[matched].AWSAccountID
-			}
-			if a.ExternalID == "" && existing[matched].ExternalID != "" {
-				a.ExternalID = existing[matched].ExternalID
-			}
-			// A fresh login carries no skill state; keep what the gateway recorded.
-			if a.CloudSkillsRestore.Empty() {
-				a.CloudSkillsRestore = existing[matched].CloudSkillsRestore
-			}
-			a.CloudSkillsManual = a.CloudSkillsManual || existing[matched].CloudSkillsManual
-			// Preserve existing ID when matched by ExternalID/Email+TenantURL.
-			if existing[matched].ID != "" {
-				a.ID = existing[matched].ID
-			}
-			cp := a
-			existing[matched] = &cp
-			updated = append(updated, a.ID)
-		} else {
-			cp := a
-			existing = append(existing, &cp)
-			added = append(added, a.ID)
-		}
-	}
-
-	if err := writeAccountsAtomic(path, existing); err != nil {
-		return nil, nil, err
-	}
-	return added, updated, nil
 }

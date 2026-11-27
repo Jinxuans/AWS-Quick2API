@@ -34,19 +34,16 @@ listen_addrs:
 func newConfigServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	dir := t.TempDir()
-	accounts := filepath.Join(dir, "accounts.json")
-	if err := os.WriteFile(accounts, []byte(`{"accounts":[{"id":"t1","tenant_url":"https://example.invalid","access_token":"at","access_token_expiry":2000000000}]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	accounts := newAccountsDir(t, `{"accounts":[{"id":"t1","tenant_url":"https://example.invalid","access_token":"at","access_token_expiry":2000000000}]}`)
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte(testConfigYAML+"accounts_file: "+filepath.ToSlash(accounts)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(testConfigYAML+"accounts_dir: "+filepath.ToSlash(accounts)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := auth.NewStore(cfg.AccountsFile, 5*time.Minute, "")
+	store, err := auth.NewStore(cfg.AccountsDir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}

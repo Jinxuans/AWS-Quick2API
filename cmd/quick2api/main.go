@@ -112,12 +112,12 @@ func main() {
 	} else {
 		log.Printf("[quick2api] /admin auth: console session only (admin_api_keys not set)")
 	}
-	store, err := auth.NewStore(cfg.AccountsFile, cfg.RefreshLead(), cfg.ProxyURL)
+	store, err := auth.NewStore(cfg.AccountsDir, cfg.RefreshLead(), cfg.ProxyURL)
 	if err != nil {
 		log.Fatalf("[quick2api] init account store: %v", err)
 	}
 	store.SetQuotaStopPercent(cfg.QuotaStopPercent)
-	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsFile)
+	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsDir)
 
 	manager, err := quick.NewManager(store, cfg.DefaultSurface, cfg.ShouldDeleteSession(), cfg.ProxyURL, cfg.Debug)
 	if err != nil {

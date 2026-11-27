@@ -48,8 +48,8 @@ request_log_content: off   # must stay the string "off", not a bool
 		t.Fatalf("request_log_content = %q", cfg.RequestLogContent)
 	}
 	// Unset keys keep their defaults.
-	if cfg.SessionTTLSec != 300 || cfg.AccountsFile != "accounts.json" {
-		t.Fatalf("defaults lost: ttl=%d accounts=%q", cfg.SessionTTLSec, cfg.AccountsFile)
+	if cfg.SessionTTLSec != 300 || cfg.AccountsDir != "accounts" {
+		t.Fatalf("defaults lost: ttl=%d accounts=%q", cfg.SessionTTLSec, cfg.AccountsDir)
 	}
 }
 

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,13 +22,8 @@ import (
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	b := []byte(`{"accounts":[{"id":"t1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c","client_secret":"s","access_token":"at","access_token_expiry":2000000000,"refresh_token":"rt"}]}`)
-	if err := os.WriteFile(accPath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accPath, 5*time.Minute, "")
+	dir := newAccountsDir(t, `{"accounts":[{"id":"t1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c","client_secret":"s","access_token":"at","access_token_expiry":2000000000,"refresh_token":"rt"}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +34,36 @@ func newTestServer(t *testing.T) *Server {
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test-secret"}
 	cfg.AdminAPIKeys = []string{"sk-test-admin"}
-	cfg.AccountsFile = accPath
+	cfg.AccountsDir = dir
 	return New(cfg, store, mgr)
+}
+
+// writeAccountFiles stores each account of an {"accounts":[...]} literal as
+// its own file (01.json, 02.json, ...) in dir, created if missing.
+func writeAccountFiles(t *testing.T, dir, envelope string) {
+	t.Helper()
+	var doc struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal([]byte(envelope), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range doc.Accounts {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%02d.json", i+1)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// newAccountsDir is writeAccountFiles into a new directory.
+func newAccountsDir(t *testing.T, envelope string) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, envelope)
+	return dir
 }
 
 func TestServerAuthModelsAndHealth(t *testing.T) {
@@ -317,22 +341,20 @@ func TestAdminReloadProxyProbeAndResetCooldown(t *testing.T) {
 	}
 
 	// 2. Hot reload: add t2 on disk, POST /admin/reload picks it up cleanly.
-	if err := os.WriteFile(srv.conf().AccountsFile, []byte(`{"accounts":[
+	writeAccountFiles(t, srv.conf().AccountsDir, `{"accounts":[
 		{"id":"t1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000},
 		{"id":"t2","tenant_url":"https://cell2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at2","access_token_expiry":2000000000}
-	]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	]}`)
 	w = authReq(http.MethodPost, "/admin/reload", "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"t2"`) || srv.store.AccountCount() != 2 {
 		t.Fatalf("expected reload to add t2, got %d count=%d body=%s", w.Code, srv.store.AccountCount(), w.Body.String())
 	}
 
-	// Invalid accounts.json on disk -> 400 and live pool untouched.
-	_ = os.WriteFile(srv.conf().AccountsFile, []byte(`{invalid`), 0o600)
+	// t2's file breaks: the reload reports it and keeps t2.
+	_ = os.WriteFile(filepath.Join(srv.conf().AccountsDir, "02.json"), []byte(`{invalid`), 0o600)
 	w = authReq(http.MethodPost, "/admin/reload", "")
-	if w.Code != http.StatusBadRequest || srv.store.AccountCount() != 2 {
-		t.Fatalf("expected 400 on malformed reload with live pool intact, got %d count=%d", w.Code, srv.store.AccountCount())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"skipped":["02.json: `) || srv.store.AccountCount() != 2 {
+		t.Fatalf("expected the broken file reported with the pool intact, got %d count=%d %s", w.Code, srv.store.AccountCount(), w.Body.String())
 	}
 
 	// 3. Reset cooldown clears active cooldown.
@@ -750,6 +772,28 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 		t.Fatalf("expected imported account with proxy override, got ok=%v acct=%+v", ok, impAcct)
 	}
 
+	// Files import together: an old accounts.json envelope (one account
+	// without an ID) and another tool's single-account file.
+	wFiles := postJSON("/admin/accounts/import", `{"files":[
+		{"name":"accounts.json","payload":{"accounts":[
+			{"id":"old-1","email":"old1@example.com","tenant_url":"https://cell-imp.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at_o1","access_token_expiry":2000000000},
+			{"email":"old2@example.com","tenant_url":"https://cell-imp.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","refresh_token":"rt_o2"}]}},
+		{"name":"kirox@example.com.json","payload":{"id":"arn:aws:quicksight:us-east-1:1:user/default/kirox@example.com","email":"kirox@example.com","account_name":"x","tenant_url":"https://cell-imp.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at_k","access_token_expiry":2000000000}}
+	]}`)
+	if wFiles.Code != http.StatusOK || !strings.Contains(wFiles.Body.String(), `"added":["old-1","account-`) {
+		t.Fatalf("file import failed: %d %s", wFiles.Code, wFiles.Body.String())
+	}
+	if _, ok := srv.store.GetAccount("arn:aws:quicksight:us-east-1:1:user/default/kirox@example.com"); !ok {
+		t.Fatal("the single-account file was not imported")
+	}
+	if _, err := os.Stat(filepath.Join(srv.conf().AccountsDir, "old1@example.com__old-1.json")); err != nil {
+		t.Fatalf("imported account not stored as email__id.json: %v", err)
+	}
+	wBadFile := postJSON("/admin/accounts/import", `{"files":[{"name":"broken.json","payload":{"id":"b"}}]}`)
+	if wBadFile.Code != http.StatusBadRequest || !strings.Contains(wBadFile.Body.String(), "broken.json") {
+		t.Fatalf("a bad file must be named in the error, got %d %s", wBadFile.Code, wBadFile.Body.String())
+	}
+
 	// 7. Toggle disable/enable and delete via admin API.
 	if wTog := postJSON("/admin/accounts/toggle", `{"id":"imp-1","disabled":true}`); wTog.Code != http.StatusOK {
 		t.Fatalf("toggle disable failed: %d %s", wTog.Code, wTog.Body.String())
@@ -806,7 +850,6 @@ func TestServeRetryableTransientAuthOverflowAndImageDedup(t *testing.T) {
 }
 
 func TestAdminOAuthStartIssuerAndRegionResolution(t *testing.T) {
-	dir := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -833,16 +876,12 @@ func TestAdminOAuthStartIssuerAndRegionResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	accPath := filepath.Join(dir, "accounts.json")
-	acctsBody := `{"accounts":[
+	accDir := newAccountsDir(t, `{"accounts":[
 		{"id":"p1","tenant_url":"https://cell-pool.dp.appintegrations.us-west-2.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-pool-primary","region":"us-west-2","access_token":"at1","access_token_expiry":2000000000},
 		{"id":"c1","tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-conflict-1","region":"ap-northeast-1","access_token":"at2","access_token_expiry":2000000000},
 		{"id":"c2","tenant_url":"https://cell-conflict.dp.appintegrations.ap-northeast-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-conflict-2","region":"ap-northeast-1","access_token":"at3","access_token_expiry":2000000000}
-	]}`
-	if err := os.WriteFile(accPath, []byte(acctsBody), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := auth.NewStore(accDir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +891,7 @@ func TestAdminOAuthStartIssuerAndRegionResolution(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.AdminAPIKeys = []string{"admin-secret"}
-	cfg.AccountsFile = accPath
+	cfg.AccountsDir = accDir
 	srv := New(cfg, store, mgr)
 
 	var lastRegisteredIssuer string

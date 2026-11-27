@@ -29,7 +29,7 @@ const (
 )
 
 var restartFields = map[string]bool{
-	"listen_addrs": true, "accounts_file": true, "api_key_file": true, "admin_password": true,
+	"listen_addrs": true, "accounts_dir": true, "api_key_file": true, "admin_password": true,
 	"request_log": true, "request_log_dir": true, "session_state_file": true,
 }
 

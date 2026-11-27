@@ -4,8 +4,6 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,11 +16,9 @@ func newPickStore(t *testing.T, ids ...string) *Store {
 	for _, id := range ids {
 		entries = append(entries, `{"id":"`+id+`","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}`)
 	}
-	path := filepath.Join(t.TempDir(), "accounts.json")
-	if err := os.WriteFile(path, []byte(`{"accounts":[`+strings.Join(entries, ",")+`]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(path, 5*time.Minute, "")
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, `{"accounts":[`+strings.Join(entries, ",")+`]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}

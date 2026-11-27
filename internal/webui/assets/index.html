@@ -586,9 +586,12 @@
 
       <!-- Mode B: Manual JSON Import -->
       <form id="import-json-form" class="modal-body hidden" autocomplete="off">
-        <p class="field-hint">支持粘贴单账号 JSON 对象、账号数组或 <code class="mono">quick2api import-desktop</code> 导出的 <code class="mono">accounts.json</code> 内容，导入后自动落盘（0600）并热重载。</p>
-        <label class="field-label" for="import-json-input">账号 JSON</label>
-        <textarea id="import-json-input" class="input textarea mono" rows="7" placeholder='{"id":"social-xxx","tenant_url":"https://...","client_id":"...","client_secret":"...","access_token":"...","refresh_token":"..."}' required></textarea>
+        <p class="field-hint">可以选择文件，也可以粘贴 JSON，两者可同时使用。每个文件或粘贴内容可以是单个账号对象、账号数组或旧版 <code class="mono">accounts.json</code>（<code class="mono">{"accounts":[...]}</code>）。导入后每个账号写成账号目录下的一个文件（0600），并自动热重载；与已有账号的 ID、或同一租户下的邮箱 / external_id 相同时更新原账号。</p>
+        <label class="field-label" for="import-json-files">账号文件（可多选）</label>
+        <input id="import-json-files" type="file" class="input" accept=".json,application/json" multiple />
+        <p id="import-json-files-list" class="field-hint hidden"></p>
+        <label class="field-label" for="import-json-input">或粘贴账号 JSON</label>
+        <textarea id="import-json-input" class="input textarea mono" rows="6" placeholder='{"id":"social-xxx","tenant_url":"https://...","client_id":"...","client_secret":"...","access_token":"...","refresh_token":"..."}'></textarea>
         <div>
           <label class="field-label" for="import-proxy-input">统一覆盖出口代理（可选，留空保留 JSON 内原配置）</label>
           <input id="import-proxy-input" type="text" class="input mono" placeholder="socks5://user:pass@host:port 或 direct" />

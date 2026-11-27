@@ -34,7 +34,6 @@ func TestStoreConcurrentRefreshAndPersist(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
 	initial := map[string]any{
 		"accounts": []map[string]any{{
 			"id":                  "acc-1",
@@ -47,11 +46,9 @@ func TestStoreConcurrentRefreshAndPersist(t *testing.T) {
 		}},
 	}
 	b, _ := json.Marshal(initial)
-	if err := os.WriteFile(accPath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeAccountFiles(t, dir, string(b))
 
-	store, err := NewStore(accPath, 10*time.Minute, "")
+	store, err := NewStore(dir, 10*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +83,7 @@ func TestStoreConcurrentRefreshAndPersist(t *testing.T) {
 	}
 
 	// Verify rotated refresh token was atomically persisted to disk.
-	store2, err := NewStore(accPath, 10*time.Minute, "")
+	store2, err := NewStore(dir, 10*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,11 +99,12 @@ func TestStoreConcurrentRefreshAndPersist(t *testing.T) {
 func TestStorePerAccountProxyIsolationAndValidation(t *testing.T) {
 	dir := t.TempDir()
 
-	// 1. Invalid proxy_url on disk must fail NewStore (no silent fallback to direct).
-	badPath := filepath.Join(dir, "bad.json")
-	_ = os.WriteFile(badPath, []byte(`{"accounts":[{"id":"bad","proxy_url":"ftp://127.0.0.1:21","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}]}`), 0o600)
-	if _, err := NewStore(badPath, 5*time.Minute, ""); err == nil {
-		t.Fatal("expected NewStore to reject unsupported proxy scheme on disk")
+	// 1. An invalid proxy_url on disk keeps the account out of the pool: it
+	// must never fall back to a direct connection.
+	badDir := filepath.Join(dir, "bad")
+	writeAccountFiles(t, badDir, `{"accounts":[{"id":"bad","proxy_url":"ftp://127.0.0.1:21","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}]}`)
+	if bad, err := NewStore(badDir, 5*time.Minute, ""); err != nil || len(bad.Statuses()) != 0 {
+		t.Fatalf("an account with an unsupported proxy scheme must be skipped: err=%v", err)
 	}
 
 	// 2. Per-account HTTP proxy isolation during OIDC refresh (account A -> proxyA, account B -> direct).
@@ -126,7 +124,7 @@ func TestStorePerAccountProxyIsolationAndValidation(t *testing.T) {
 	}))
 	defer proxyASrv.Close()
 
-	accPath := filepath.Join(dir, "accounts.json")
+	accDir := filepath.Join(dir, "accounts")
 	payload := map[string]any{
 		"accounts": []map[string]any{
 			{
@@ -152,12 +150,10 @@ func TestStorePerAccountProxyIsolationAndValidation(t *testing.T) {
 		},
 	}
 	b, _ := json.Marshal(payload)
-	if err := os.WriteFile(accPath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeAccountFiles(t, accDir, string(b))
 
 	// Global proxy points to proxyA, yet acc-direct explicitly sets "direct" and must bypass it.
-	store, err := NewStore(accPath, 5*time.Minute, proxyASrv.URL)
+	store, err := NewStore(accDir, 5*time.Minute, proxyASrv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,12 +186,11 @@ func TestStorePerAccountProxyIsolationAndValidation(t *testing.T) {
 
 func TestStoreDifferentiatedCooldownsAndQuota(t *testing.T) {
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	_ = os.WriteFile(accPath, []byte(`{"accounts":[
+	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at1","access_token_expiry":2000000000},
 		{"id":"a2","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at2","access_token_expiry":2000000000}
-	]}`), 0o600)
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,11 +256,11 @@ func TestStoreDifferentiatedCooldownsAndQuota(t *testing.T) {
 }
 
 func TestStoreQuotaStopPercent(t *testing.T) {
-	accPath := filepath.Join(t.TempDir(), "accounts.json")
-	_ = os.WriteFile(accPath, []byte(`{"accounts":[
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at1","access_token_expiry":2000000000}
-	]}`), 0o600)
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,38 +285,37 @@ func TestStoreQuotaStopPercent(t *testing.T) {
 
 func TestStoreHotReloadPreservesStateAndUpsert(t *testing.T) {
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	initial := `{"accounts":[
+	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"keep","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c1","access_token":"fresh-mem","access_token_expiry":2000009999,"refresh_token":"rt-fresh"},
 		{"id":"drop","tenant_url":"https://c2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c2","access_token":"at2","access_token_expiry":2000000000}
-	]}`
-	if err := os.WriteFile(accPath, []byte(initial), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	store.MarkRateLimited("keep", "brief throttle")
 
-	// Invalid disk write must not mutate live pool.
-	_ = os.WriteFile(accPath, []byte(`{"accounts":[{"id":"bad","proxy_url":"ftp://bad","tenant_url":"https://x"}]}`), 0o600)
-	if _, err := store.Reload(); err == nil {
-		t.Fatal("expected Reload to reject invalid proxy_url")
+	// An unusable new file is reported and leaves the pool as it was.
+	badFile := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badFile, []byte(`{"id":"bad","proxy_url":"ftp://bad","tenant_url":"https://x"}`), 0o600)
+	res, err := store.Reload()
+	if err != nil || len(res.Skipped) != 1 || !strings.HasPrefix(res.Skipped[0], "bad.json: ") {
+		t.Fatalf("expected bad.json reported as skipped, got %+v err=%v", res, err)
 	}
-	if store.AccountCount() != 2 {
-		t.Fatalf("failed reload mutated live store: count=%d", store.AccountCount())
+	if store.AccountCount() != 2 || len(res.Added)+len(res.Removed) != 0 {
+		t.Fatalf("a skipped file changed the pool: count=%d res=%+v", store.AccountCount(), res)
 	}
+	_ = os.Remove(badFile)
 
 	// Valid reload: keep gets proxy changed (with older disk token -> must keep newer in-memory token),
 	// drop is removed, added is new.
-	updated := `{"accounts":[
-		{"id":"keep","proxy_url":"socks5h://127.0.0.1:1080","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c1","access_token":"stale-disk","access_token_expiry":2000001000,"refresh_token":"rt-old"},
-		{"id":"added","tenant_url":"https://c3.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c3","access_token":"at3","access_token_expiry":2000000000}
-	]}`
-	_ = os.WriteFile(accPath, []byte(updated), 0o600)
+	_ = os.Remove(filepath.Join(dir, "02.json"))
+	writeAccountFiles(t, dir, `{"accounts":[
+		{"id":"keep","proxy_url":"socks5h://127.0.0.1:1080","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c1","access_token":"stale-disk","access_token_expiry":2000001000,"refresh_token":"rt-old"}
+	]}`)
+	_ = os.WriteFile(filepath.Join(dir, "added.json"), []byte(`{"id":"added","tenant_url":"https://c3.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"c3","access_token":"at3","access_token_expiry":2000000000}`), 0o600)
 
-	res, err := store.Reload()
+	res, err = store.Reload()
 	if err != nil {
 		t.Fatalf("Reload failed: %v", err)
 	}
@@ -333,21 +327,21 @@ func TestStoreHotReloadPreservesStateAndUpsert(t *testing.T) {
 		t.Fatalf("expected newer in-memory tokens preserved, got %+v", kept)
 	}
 
-	// UpsertAccountsFile preserves existing proxy_url when incoming leaves proxy_url empty.
-	addIDs, updIDs, err := UpsertAccountsFile(accPath, []Account{
+	// UpsertAccounts preserves existing proxy_url when incoming leaves proxy_url empty.
+	addIDs, updIDs, err := UpsertAccounts(dir, []Account{
 		{ID: "keep", TenantURL: "https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev", AccessToken: "newest"},
 		{ID: "third", TenantURL: "https://c4.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev", AccessToken: "at4"},
 	})
 	if err != nil || len(addIDs) != 1 || addIDs[0] != "third" || len(updIDs) != 1 || updIDs[0] != "keep" {
-		t.Fatalf("unexpected UpsertAccountsFile result: add=%v upd=%v err=%v", addIDs, updIDs, err)
+		t.Fatalf("unexpected UpsertAccounts result: add=%v upd=%v err=%v", addIDs, updIDs, err)
 	}
-	reloaded, err := NewStore(accPath, 5*time.Minute, "")
+	reloaded, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	k2, _ := reloaded.GetAccount("keep")
 	if k2.ProxyURL != "socks5h://127.0.0.1:1080" || k2.AccessToken != "newest" {
-		t.Fatalf("expected UpsertAccountsFile to preserve proxy_url and update token, got %+v", k2)
+		t.Fatalf("expected UpsertAccounts to preserve proxy_url and update token, got %+v", k2)
 	}
 }
 
@@ -364,15 +358,11 @@ func TestParseAccountsEmptyAndToggleDelete(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	raw := `{"accounts":[
+	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"a1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t1","access_token_expiry":2000000000},
 		{"id":"a2","tenant_url":"https://c2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t2","access_token_expiry":2000000000}
-	]}`
-	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +388,7 @@ func TestParseAccountsEmptyAndToggleDelete(t *testing.T) {
 		t.Fatalf("expected a1 re-enabled, changed=%v st=%+v err=%v", changed, st, err)
 	}
 
-	// Delete a1, then delete last remaining account a2 -> file stays valid empty envelope.
+	// Deleting each account removes its file; the directory reads back empty.
 	if ok, err := store.DeleteAccount("a1"); err != nil || !ok {
 		t.Fatalf("delete a1 failed: ok=%v err=%v", ok, err)
 	}
@@ -408,23 +398,22 @@ func TestParseAccountsEmptyAndToggleDelete(t *testing.T) {
 	if ok, err := store.DeleteAccount("a2"); err != nil || !ok {
 		t.Fatalf("delete last account a2 failed: ok=%v err=%v", ok, err)
 	}
-	reloaded, err := NewStore(accPath, 5*time.Minute, "")
+	reloaded, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
-		t.Fatalf("reloading empty accounts.json failed: %v", err)
+		t.Fatalf("reloading the emptied directory failed: %v", err)
 	}
 	if len(reloaded.Statuses()) != 0 {
 		t.Fatalf("expected 0 accounts after reload, got %d", len(reloaded.Statuses()))
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("deleted accounts left files behind: %v", entries)
 	}
 }
 
 func TestStoreUpdateProfileAndPreservation(t *testing.T) {
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	raw := `{"accounts":[{"id":"social-1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"cid-1","access_token":"at","access_token_expiry":2000000000}]}`
-	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	writeAccountFiles(t, dir, `{"accounts":[{"id":"social-1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","client_id":"cid-1","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,16 +430,20 @@ func TestStoreUpdateProfileAndPreservation(t *testing.T) {
 	if len(sts) != 1 || sts[0].Email != "alice@example.com" || sts[0].DisplayName != "Alice Chen" {
 		t.Fatalf("unexpected status after UpdateProfile: %+v", sts)
 	}
-	reloaded, err := NewStore(accPath, 5*time.Minute, "")
+	reloaded, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if acct, ok := reloaded.GetAccount("social-1"); !ok || acct.Email != "alice@example.com" || acct.DisplayName != "Alice Chen" || acct.ExternalID != "ext-1" {
 		t.Fatalf("profile did not persist across reload: ok=%v acct=%+v", ok, acct)
 	}
+	// The learned email renames the file.
+	if names := dirNames(t, dir); strings.Join(names, ",") != "alice@example.com__social-1.json" {
+		t.Fatalf("files after the email was learned = %v", names)
+	}
 
 	// Upsert matching by email+tenant_url updates existing account ID and preserves display_name.
-	added, updated, err := UpsertAccountsFile(accPath, []Account{{
+	added, updated, err := UpsertAccounts(dir, []Account{{
 		ID:          "social-new-temp",
 		Email:       "ALICE@example.com",
 		TenantURL:   "https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
@@ -459,29 +452,29 @@ func TestStoreUpdateProfileAndPreservation(t *testing.T) {
 	if err != nil || len(added) != 0 || len(updated) != 1 || updated[0] != "social-1" {
 		t.Fatalf("expected email match update on social-1, got added=%v updated=%v err=%v", added, updated, err)
 	}
-	reloaded2, _ := NewStore(accPath, 5*time.Minute, "")
+	reloaded2, _ := NewStore(dir, 5*time.Minute, "")
 	if acct, ok := reloaded2.GetAccount("social-1"); !ok || acct.DisplayName != "Alice Chen" || acct.AccessToken != "at-new" {
 		t.Fatalf("expected preserved display_name and updated token, got ok=%v acct=%+v", ok, acct)
 	}
 }
 
-func TestStoreSaveMergesConcurrentFileWrites(t *testing.T) {
+// The server writes only the files of the accounts it changes: an account a
+// CLI login adds meanwhile is neither overwritten nor loaded, and a deleted
+// account's file stays deleted.
+func TestStoreWritesOnlyItsOwnAccountFiles(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "aoa_refreshed", "expiresIn": 3600})
 	}))
 	defer srv.Close()
 
-	accPath := filepath.Join(t.TempDir(), "accounts.json")
+	dir := t.TempDir()
 	tenant := "https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"
-	raw := `{"accounts":[
-		{"id":"a1","tenant_url":"` + tenant + `","client_id":"cid","client_secret":"csec","refresh_token":"aor","access_token":"t1","access_token_expiry":2000000000},
+	writeAccountFiles(t, dir, `{"accounts":[
+		{"id":"a1","tenant_url":"`+tenant+`","client_id":"cid","client_secret":"csec","refresh_token":"aor","access_token":"t1","access_token_expiry":2000000000},
 		{"id":"a2","tenant_url":"https://c2.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t2","access_token_expiry":2000000000}
-	]}`
-	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +482,7 @@ func TestStoreSaveMergesConcurrentFileWrites(t *testing.T) {
 
 	fileIDs := func() map[string]Account {
 		t.Helper()
-		list, err := parseAccountsFile(accPath)
+		list, err := LoadAccountsDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -506,42 +499,31 @@ func TestStoreSaveMergesConcurrentFileWrites(t *testing.T) {
 		}
 	}
 
-	// A CLI login appends a3 after the server loaded; the server's next token
-	// refresh must not drop it.
-	if _, _, err := UpsertAccountsFile(accPath, []Account{{ID: "a3", TenantURL: "https://c3.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"}}); err != nil {
+	if _, _, err := UpsertAccounts(dir, []Account{{ID: "a3", TenantURL: "https://c3.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev", AccessToken: "t3"}}); err != nil {
 		t.Fatal(err)
 	}
 	refresh()
 	got := fileIDs()
-	if len(got) != 3 || got["a1"].AccessToken != "aoa_refreshed" {
-		t.Fatalf("refresh save lost the CLI account or the new token: %+v", got)
+	if len(got) != 3 || got["a1"].AccessToken != "aoa_refreshed" || got["a3"].AccessToken != "t3" {
+		t.Fatalf("refresh lost the CLI account or the new token: %+v", got)
 	}
 	if _, held := store.GetAccount("a3"); held {
-		t.Fatal("save must not load file-only accounts into the pool")
+		t.Fatal("a save must not load other files into the pool")
 	}
 
-	// A server-side delete must remove the file entry even though the merge
-	// keeps entries the server does not hold, and stay removed afterwards.
 	if ok, err := store.DeleteAccount("a2"); err != nil || !ok {
 		t.Fatalf("delete a2: ok=%v err=%v", ok, err)
 	}
-	if _, ok := fileIDs()["a2"]; ok {
-		t.Fatal("deleted account a2 still in the file")
-	}
 	refresh()
-	got = fileIDs()
-	if _, ok := got["a2"]; ok || len(got) != 2 {
-		t.Fatalf("after the next save want a1+a3, got %+v", got)
+	if got = fileIDs(); len(got) != 2 || got["a2"].ID != "" {
+		t.Fatalf("after delete and refresh want a1+a3, got %+v", got)
 	}
 }
 
 func TestCloudSkillsStateSurvivesRestartReloginAndClears(t *testing.T) {
-	accPath := filepath.Join(t.TempDir(), "accounts.json")
-	raw := `{"accounts":[{"id":"a1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t1","access_token_expiry":2000000000}]}`
-	if err := os.WriteFile(accPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := NewStore(accPath, 5*time.Minute, "")
+	dir := t.TempDir()
+	writeAccountFiles(t, dir, `{"accounts":[{"id":"a1","tenant_url":"https://c1.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"t1","access_token_expiry":2000000000}]}`)
+	store, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +533,7 @@ func TestCloudSkillsStateSurvivesRestartReloginAndClears(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reloaded, err := NewStore(accPath, 5*time.Minute, "")
+	reloaded, err := NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +546,7 @@ func TestCloudSkillsStateSurvivesRestartReloginAndClears(t *testing.T) {
 	}
 
 	// Logging the account in again carries no skill state and must keep it.
-	if _, _, err := UpsertAccountsFile(accPath, []Account{{ID: "a1", TenantURL: acct.TenantURL, AccessToken: "t2", AccessTokenExpiry: 2000000000}}); err != nil {
+	if _, _, err := UpsertAccounts(dir, []Account{{ID: "a1", TenantURL: acct.TenantURL, AccessToken: "t2", AccessTokenExpiry: 2000000000}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reloaded.Reload(); err != nil {
@@ -577,8 +559,8 @@ func TestCloudSkillsStateSurvivesRestartReloginAndClears(t *testing.T) {
 	if _, err := reloaded.SetCloudSkillsState("a1", &CloudSkillsRestore{}, false); err != nil {
 		t.Fatal(err)
 	}
-	data, _ := os.ReadFile(accPath)
-	if strings.Contains(string(data), "cloud_skills_restore") || strings.Contains(string(data), "cloud_skills_manual") {
-		t.Fatalf("an emptied restore list stays in accounts.json:\n%s", data)
+	data, _ := os.ReadFile(filepath.Join(dir, "a1.json"))
+	if !strings.Contains(string(data), `"id": "a1"`) || strings.Contains(string(data), "cloud_skills_restore") || strings.Contains(string(data), "cloud_skills_manual") {
+		t.Fatalf("an emptied restore list stays in the account file:\n%s", data)
 	}
 }

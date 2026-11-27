@@ -11,7 +11,7 @@ import (
 
 func TestDoctorReportOmitsSecretsAndIdentity(t *testing.T) {
 	dir := t.TempDir()
-	accounts := filepath.Join(dir, "accounts.json")
+	accounts := filepath.Join(dir, "accounts")
 	secrets := []string{
 		"aoa_ACCESS-secret-value-1234567890",
 		"aor_REFRESH-secret-value-1234567890",
@@ -30,11 +30,9 @@ func TestDoctorReportOmitsSecretsAndIdentity(t *testing.T) {
 "client_id":"cid","client_secret":"client-secret-value-abcdef",
 "access_token":"aoa_ACCESS-secret-value-1234567890","access_token_expiry":2000000000,
 "refresh_token":"aor_REFRESH-secret-value-1234567890"}]}`
-	if err := os.WriteFile(accounts, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeAccountFiles(t, accounts, body)
 	cfgPath := filepath.Join(dir, "config.yaml")
-	cfg := "accounts_file: " + filepath.ToSlash(accounts) + "\napi_keys: [sk-inference-key-123456]\nadmin_password: admin-console-pass-987654\n"
+	cfg := "accounts_dir: " + filepath.ToSlash(accounts) + "\napi_keys: [sk-inference-key-123456]\nadmin_password: admin-console-pass-987654\n"
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}

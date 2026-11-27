@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -100,9 +98,8 @@ func (f *fakeSkillTenant) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func newSkillTestManager(t *testing.T) *Manager {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "accounts.json")
-	_ = os.WriteFile(path, []byte(`{"accounts":[{"id":"a1","tenant_url":"https://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000}]}`), 0o600)
-	store, err := auth.NewStore(path, 5*time.Minute, "")
+	dir := writeAccountFiles(t, `{"accounts":[{"id":"a1","tenant_url":"https://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}

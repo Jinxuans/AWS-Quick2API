@@ -38,27 +38,27 @@ type winCredential struct {
 }
 
 // RunImportDesktop reads logged-in Amazon Quick social credentials from Windows Credential Manager
-// and upserts them atomically (0600) into accounts.json without printing secrets.
+// and stores them (0600) in the accounts directory without printing secrets.
 func RunImportDesktop(args []string) error {
 	fs := flag.NewFlagSet("import-desktop", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve accounts_file")
-	accountsPath := fs.String("accounts", "", "Target accounts.json path")
+	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve accounts_dir")
+	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (default accounts)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL to assign to imported accounts")
 	filter := fs.String("filter", "quickwork-social-*", "Windows Credential Manager target filter")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	targetAccounts := strings.TrimSpace(*accountsPath)
+	targetAccounts := strings.TrimSpace(*accountsDir)
 	if targetAccounts == "" && strings.TrimSpace(*cfgPath) != "" {
 		cfg, err := config.Load(*cfgPath)
 		if err != nil {
 			return err
 		}
-		targetAccounts = cfg.AccountsFile
+		targetAccounts = cfg.AccountsDir
 	}
 	if targetAccounts == "" {
-		targetAccounts = "accounts.json"
+		targetAccounts = "accounts"
 	}
 
 	acctProxy := strings.TrimSpace(*proxyURL)
@@ -79,7 +79,7 @@ func RunImportDesktop(args []string) error {
 		return errors.New("matched credentials did not contain valid Amazon Quick OIDC account payloads")
 	}
 
-	added, updated, err := auth.UpsertAccountsFile(targetAccounts, imported)
+	added, updated, err := auth.UpsertAccounts(targetAccounts, imported)
 	if err != nil {
 		return err
 	}

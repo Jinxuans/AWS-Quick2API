@@ -185,15 +185,16 @@ func InferRegionFromTenantURL(tenantURL string) string {
 	return ""
 }
 
-func discoverIssuerFromAccountsFile(path, tenantURL string) (string, bool) {
-	if strings.TrimSpace(path) == "" {
+// discoverIssuerFromAccounts returns the one issuer the stored accounts on
+// tenantURL agree on.
+func discoverIssuerFromAccounts(dir, tenantURL string) (string, bool) {
+	if strings.TrimSpace(dir) == "" {
 		return "", false
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	if _, err := os.Stat(dir); err != nil {
 		return "", false
 	}
-	accts, err := auth.ParseAccountsJSONBytes(raw)
+	accts, err := auth.LoadAccountsDir(dir)
 	if err != nil {
 		return "", false
 	}
@@ -218,11 +219,11 @@ func discoverIssuerFromAccountsFile(path, tenantURL string) (string, bool) {
 // RunLogin executes the interactive or headless AWS sso-oidc PKCE login flow and upserts the account.
 func RunLogin(args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve accounts_file and global proxy_url")
-	accountsPath := fs.String("accounts", "", "Target accounts.json path (overrides config.yaml)")
+	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve accounts_dir and global proxy_url")
+	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (overrides config.yaml; default accounts)")
 	accountID := fs.String("id", "", "Account ID label (auto-generated if empty)")
 	region := fs.String("region", "", "AWS sso-oidc region (default: inferred from tenant_url or us-east-1)")
-	issuerURL := fs.String("issuer-url", "", "AWS Identity Center issuer URL (default: discovered from callback, accounts.json, or Amazon Quick Desktop)")
+	issuerURL := fs.String("issuer-url", "", "AWS Identity Center issuer URL (default: discovered from callback, stored accounts, or Amazon Quick Desktop)")
 	tenantURL := fs.String("tenant-url", "", "Amazon Quick cell tenant URL (https://<cell>.dp.appintegrations.<region>.prod.plato.ai.aws.dev)")
 	scopesCSV := fs.String("scopes", DefaultOIDCScope, "Comma-separated OIDC scopes")
 	port := fs.Int("port", 18080, "Local loopback callback port on 127.0.0.1")
@@ -232,7 +233,7 @@ func RunLogin(args []string) error {
 		return err
 	}
 
-	targetAccounts := strings.TrimSpace(*accountsPath)
+	targetAccounts := strings.TrimSpace(*accountsDir)
 	globalProxy := ""
 	if strings.TrimSpace(*cfgPath) != "" {
 		cfg, err := config.Load(*cfgPath)
@@ -240,12 +241,12 @@ func RunLogin(args []string) error {
 			return err
 		}
 		if targetAccounts == "" {
-			targetAccounts = cfg.AccountsFile
+			targetAccounts = cfg.AccountsDir
 		}
 		globalProxy = cfg.ProxyURL
 	}
 	if targetAccounts == "" {
-		targetAccounts = "accounts.json"
+		targetAccounts = "accounts"
 	}
 
 	acctProxy := strings.TrimSpace(*proxyURL)
@@ -311,9 +312,9 @@ func RunLogin(args []string) error {
 		return err
 	}
 	if issuer == "" {
-		if discovered, ok := discoverIssuerFromAccountsFile(targetAccounts, tURL); ok {
+		if discovered, ok := discoverIssuerFromAccounts(targetAccounts, tURL); ok {
 			issuer = discovered
-			fmt.Printf("Using issuer from existing accounts file: %s\n", issuer)
+			fmt.Printf("Using issuer from stored accounts: %s\n", issuer)
 		} else if discovered, ok := desktopProfileForTenant(tURL); ok {
 			issuer = discovered.LoginMetadata.IssuerURL
 			fmt.Printf("Using issuer from Amazon Quick Desktop: %s\n", issuer)
@@ -393,7 +394,7 @@ func RunLogin(args []string) error {
 		RefreshToken:          tok.RefreshToken,
 	}
 
-	added, updated, err := auth.UpsertAccountsFile(targetAccounts, []auth.Account{acct})
+	added, updated, err := auth.UpsertAccounts(targetAccounts, []auth.Account{acct})
 	if err != nil {
 		return fmt.Errorf("save account: %w", err)
 	}

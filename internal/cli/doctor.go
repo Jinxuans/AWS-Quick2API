@@ -68,16 +68,21 @@ func buildDoctorReport(cfg config.Config, cfgPath string, online bool, now time.
 		"runtime":      runtimeSummary(),
 		"config":       configSummary(cfg, cfgPath),
 	}
-	accountsFile := map[string]any{"path": cfg.AccountsFile}
-	report["accounts_file"] = accountsFile
-	// NewStore only reads the file; refresh and persistence run only when asked.
-	store, err := auth.NewStore(cfg.AccountsFile, cfg.RefreshLead(), cfg.ProxyURL)
+	accountsDir := map[string]any{"path": cfg.AccountsDir}
+	report["accounts_dir"] = accountsDir
+	// NewStore only reads the files, but it creates a missing directory:
+	// doctor writes nothing, so it checks first.
+	if _, err := os.Stat(cfg.AccountsDir); err != nil {
+		accountsDir["error"] = scrubText(err.Error(), nil)
+		return report
+	}
+	store, err := auth.NewStore(cfg.AccountsDir, cfg.RefreshLead(), cfg.ProxyURL)
 	if err != nil {
-		accountsFile["error"] = scrubText(err.Error(), nil)
+		accountsDir["error"] = scrubText(err.Error(), nil)
 		return report
 	}
 	snapshot := store.AccountsSnapshot()
-	accountsFile["accounts"] = len(snapshot)
+	accountsDir["accounts"] = len(snapshot)
 
 	var manager *quick.Manager
 	if online {

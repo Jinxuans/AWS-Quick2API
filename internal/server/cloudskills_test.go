@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -100,16 +98,13 @@ func TestCloudSkillsSweepDisablesNewAndExistingAccountsButNotRestoredOnes(t *tes
 	srv := httptest.NewServer(tenant)
 	defer srv.Close()
 
-	accPath := filepath.Join(t.TempDir(), "accounts.json")
 	accounts := []string{
 		skillAccountJSON("a", srv.URL, "ta", ""),
 		skillAccountJSON("m", srv.URL, "tm", `,"cloud_skills_manual":true`),
 		skillAccountJSON("d", srv.URL, "td", `,"disabled":true`),
 	}
-	if err := os.WriteFile(accPath, []byte(`{"accounts":[`+strings.Join(accounts, ",")+`]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accPath, 5*time.Minute, "")
+	accDir := newAccountsDir(t, `{"accounts":[`+strings.Join(accounts, ",")+`]}`)
+	store, err := auth.NewStore(accDir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +114,7 @@ func TestCloudSkillsSweepDisablesNewAndExistingAccountsButNotRestoredOnes(t *tes
 	}
 	cfg := config.Default()
 	cfg.AdminAPIKeys = []string{"sk-admin"}
-	cfg.AccountsFile = accPath
+	cfg.AccountsDir = accDir
 	cfg.CloudSkillsAutoDisable = true
 	s := New(cfg, store, mgr)
 	ctx := context.Background()
@@ -135,7 +130,7 @@ func TestCloudSkillsSweepDisablesNewAndExistingAccountsButNotRestoredOnes(t *tes
 	}
 
 	// An account added the way OAuth login and import add one is swept.
-	if _, _, err := auth.UpsertAccountsFile(accPath, []auth.Account{{ID: "n", TenantURL: srv.URL, AccessToken: "tn", AccessTokenExpiry: 2000000000}}); err != nil {
+	if _, _, err := auth.UpsertAccounts(accDir, []auth.Account{{ID: "n", TenantURL: srv.URL, AccessToken: "tn", AccessTokenExpiry: 2000000000}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ReloadAccounts(); err != nil {

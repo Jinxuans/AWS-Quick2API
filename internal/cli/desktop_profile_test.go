@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -143,30 +145,50 @@ func TestInferRegionFromTenantURL(t *testing.T) {
 	}
 }
 
-func TestDiscoverIssuerFromAccountsFile(t *testing.T) {
+func TestDiscoverIssuerFromAccounts(t *testing.T) {
 	dir := t.TempDir()
-	accPath := filepath.Join(dir, "accounts.json")
-	body := `{"accounts":[
+	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"a1","tenant_url":"https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev/","issuer_url":"https://identitycenter.amazonaws.com/ssoins-pool-a/"},
 		{"id":"a2","tenant_url":"https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-pool-a"},
 		{"id":"b1","tenant_url":"https://cell-conflict.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-one"},
 		{"id":"b2","tenant_url":"https://cell-conflict.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","issuer_url":"https://identitycenter.amazonaws.com/ssoins-two"},
 		{"id":"c1","tenant_url":"https://cell-bad.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","issuer_url":"http://insecure.example/ssoins-bad"}
-	]}`
-	if err := os.WriteFile(accPath, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	]}`)
 
-	if got, ok := discoverIssuerFromAccountsFile(accPath, "https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); !ok || got != "https://identitycenter.amazonaws.com/ssoins-pool-a" {
+	if got, ok := discoverIssuerFromAccounts(dir, "https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); !ok || got != "https://identitycenter.amazonaws.com/ssoins-pool-a" {
 		t.Fatalf("expected pool issuer match, got ok=%v issuer=%q", ok, got)
 	}
-	if _, ok := discoverIssuerFromAccountsFile(accPath, "https://cell-conflict.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
-		t.Fatal("expected conflicting issuers in accounts.json to be rejected")
+	if _, ok := discoverIssuerFromAccounts(dir, "https://cell-conflict.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
+		t.Fatal("expected conflicting issuers among stored accounts to be rejected")
 	}
-	if _, ok := discoverIssuerFromAccountsFile(accPath, "https://cell-bad.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
-		t.Fatal("expected non-HTTPS issuer in accounts.json to be ignored")
+	if _, ok := discoverIssuerFromAccounts(dir, "https://cell-bad.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
+		t.Fatal("expected non-HTTPS issuer to be ignored")
 	}
-	if _, ok := discoverIssuerFromAccountsFile(filepath.Join(dir, "missing.json"), "https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
-		t.Fatal("expected missing accounts file to return false")
+	missing := filepath.Join(dir, "missing")
+	if _, ok := discoverIssuerFromAccounts(missing, "https://cell-a.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"); ok {
+		t.Fatal("expected a missing accounts directory to return false")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal("looking up an issuer must not create the accounts directory")
+	}
+}
+
+// writeAccountFiles stores each account of an {"accounts":[...]} literal as
+// its own file (01.json, 02.json, ...) in dir, created if missing.
+func writeAccountFiles(t *testing.T, dir, envelope string) {
+	t.Helper()
+	var doc struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal([]byte(envelope), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range doc.Accounts {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%02d.json", i+1)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

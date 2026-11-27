@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -513,7 +514,7 @@ func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request
 		RefreshToken:          tok.RefreshToken,
 	}
 
-	added, updated, err := auth.UpsertAccountsFile(s.conf().AccountsFile, []auth.Account{acct})
+	added, updated, err := auth.UpsertAccounts(s.conf().AccountsDir, []auth.Account{acct})
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "save_account_failed", "api_error", fmt.Sprintf("Failed to persist account: %v", err))
 		return
@@ -563,16 +564,23 @@ func (s *Server) handleAdminOAuthCallback(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleAdminAccountImport stores pasted JSON and uploaded files, each a
+// single account, an array or the {"accounts":[...]} envelope, so a whole
+// old accounts.json or another tool's per-account files import at once.
 func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
 		return
 	}
 	var req struct {
-		Payload  json.RawMessage `json:"payload"`
-		ProxyURL string          `json:"proxy_url"`
+		Payload json.RawMessage `json:"payload"`
+		Files   []struct {
+			Name    string          `json:"name"`
+			Payload json.RawMessage `json:"payload"`
+		} `json:"files"`
+		ProxyURL string `json:"proxy_url"`
 	}
-	if err := decodeStrictJSON(r, 1<<20, &req); err != nil {
+	if err := decodeStrictJSON(r, 8<<20, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 		return
 	}
@@ -581,32 +589,50 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_proxy", "invalid_request_error", err.Error())
 		return
 	}
-	parsedPtrs, err := auth.ParseAccountsJSONBytes(req.Payload)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_accounts_json", "invalid_request_error", err.Error())
+	type source struct {
+		label   string
+		payload json.RawMessage
+	}
+	var sources []source
+	if len(bytes.TrimSpace(req.Payload)) > 0 && string(bytes.TrimSpace(req.Payload)) != "null" {
+		sources = append(sources, source{"pasted JSON", req.Payload})
+	}
+	for _, f := range req.Files {
+		sources = append(sources, source{f.Name, f.Payload})
+	}
+	if len(sources) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "empty_accounts", "invalid_request_error", "Paste account JSON or choose files to import.")
 		return
 	}
-	if len(parsedPtrs) == 0 {
-		writeOpenAIError(w, http.StatusBadRequest, "empty_accounts", "invalid_request_error", "JSON payload contains no accounts.")
+	var incoming []auth.Account
+	for _, src := range sources {
+		parsed, err := auth.ParseAccountsJSONBytes(src.payload)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_accounts_json", "invalid_request_error", fmt.Sprintf("%s: %v", src.label, err))
+			return
+		}
+		for _, p := range parsed {
+			a := *p
+			name := src.label + ": account " + a.Label()
+			if a.AccessToken == "" && a.RefreshToken == "" {
+				writeOpenAIError(w, http.StatusBadRequest, "missing_tokens", "invalid_request_error", name+" is missing access_token and refresh_token.")
+				return
+			}
+			if err := guardAccountEndpoints(&a); err != nil {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_account_endpoint", "invalid_request_error", fmt.Sprintf("%s: %v.", name, err))
+				return
+			}
+			if overrideProxy != "" {
+				a.ProxyURL = overrideProxy
+			}
+			incoming = append(incoming, a)
+		}
+	}
+	if len(incoming) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "empty_accounts", "invalid_request_error", "The JSON contains no accounts.")
 		return
 	}
-	incoming := make([]auth.Account, 0, len(parsedPtrs))
-	for _, p := range parsedPtrs {
-		a := *p
-		if a.AccessToken == "" && a.RefreshToken == "" {
-			writeOpenAIError(w, http.StatusBadRequest, "missing_tokens", "invalid_request_error", fmt.Sprintf("Account %s missing access_token and refresh_token.", a.ID))
-			return
-		}
-		if err := guardAccountEndpoints(&a); err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_account_endpoint", "invalid_request_error", fmt.Sprintf("Account %s: %v.", a.ID, err))
-			return
-		}
-		if overrideProxy != "" {
-			a.ProxyURL = overrideProxy
-		}
-		incoming = append(incoming, a)
-	}
-	added, updated, err := auth.UpsertAccountsFile(s.conf().AccountsFile, incoming)
+	added, updated, err := auth.UpsertAccounts(s.conf().AccountsDir, incoming)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "import_failed", "invalid_request_error", err.Error())
 		return
@@ -615,18 +641,20 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 		writeOpenAIError(w, http.StatusInternalServerError, "reload_failed", "api_error", fmt.Sprintf("Saved accounts but reload failed: %v", err))
 		return
 	}
-	// Best-effort identity backfill for newly imported accounts missing email (bounded to first 5).
+	// Best-effort identity backfill for stored accounts missing email (bounded to first 5).
 	probed := 0
-	for _, a := range incoming {
-		if a.Disabled || a.Email != "" || probed >= 5 {
+	for _, id := range append(append([]string(nil), added...), updated...) {
+		if probed >= 5 {
+			break
+		}
+		liveAcct, ok := s.store.GetAccount(id)
+		if !ok || liveAcct.Disabled || liveAcct.Email != "" {
 			continue
 		}
 		probed++
-		if liveAcct, ok := s.store.GetAccount(a.ID); ok && liveAcct.Email == "" {
-			idCtx, idCancel := context.WithTimeout(r.Context(), 4*time.Second)
-			_ = s.manager.FetchIdentity(idCtx, liveAcct)
-			idCancel()
-		}
+		idCtx, idCancel := context.WithTimeout(r.Context(), 4*time.Second)
+		_ = s.manager.FetchIdentity(idCtx, liveAcct)
+		idCancel()
 	}
 	log.Printf("[admin] imported %d account(s) via web ui added=%v updated=%v", len(incoming), added, updated)
 	writeJSON(w, http.StatusOK, map[string]any{

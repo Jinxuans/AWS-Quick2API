@@ -2,8 +2,9 @@
 config.yaml
 config.yml
 config.json
+/accounts/
+# Pre-directory account pool, kept only to import it once.
 accounts.json
-accounts.json.lock
 api_key.txt
 *.local.json
 .env

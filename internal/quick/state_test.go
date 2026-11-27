@@ -145,14 +145,10 @@ func TestKilledProcessResumesIdleAndDeletesBusySessions(t *testing.T) {
 // instead of resumed; those of an account that is gone are forgotten, as no
 // socket can reach them.
 func TestRestoreDropsExpiredAndDisabledSessions(t *testing.T) {
-	accounts := filepath.Join(t.TempDir(), "accounts.json")
-	body := `{"accounts":[` +
-		`{"id":"a1","tenant_url":"http://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000},` +
-		`{"id":"a2","tenant_url":"http://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000,"disabled":true}]}`
-	if err := os.WriteFile(accounts, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := auth.NewStore(accounts, 5*time.Minute, "")
+	dir := writeAccountFiles(t, `{"accounts":[`+
+		`{"id":"a1","tenant_url":"http://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000},`+
+		`{"id":"a2","tenant_url":"http://127.0.0.1:1","access_token":"at","access_token_expiry":2000000000,"disabled":true}]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}

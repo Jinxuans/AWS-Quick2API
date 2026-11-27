@@ -22,11 +22,12 @@ admin_api_keys: []
 # 两处都为空时，启动会生成随机强密码并只打印到 stderr。
 admin_password: ""
 
-# 账号池凭证文件（由程序维护，保持 JSON）。
-accounts_file: accounts.json
+# 账号目录：每个账号一个 JSON 文件，文件名为「邮箱__账号ID.json」（没有邮箱时为「账号ID.json」），由程序维护。
+# 可以直接把单账号 JSON 文件放进来，再热重载；无法读取的文件会被跳过并记录日志，不影响其他账号。
+accounts_dir: accounts
 
 # 全局默认出口代理：http:// https:// socks5:// socks5h://，必须带端口；留空直连。
-# 账号可在 accounts.json 中单独覆盖。
+# 账号可在自己的账号文件中单独覆盖（proxy_url）。
 proxy_url: ""
 
 # 上报给上游的客户端标识。

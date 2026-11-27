@@ -34,12 +34,13 @@ type Config struct {
 	// generated on first start.
 	APIKeys []string `yaml:"api_keys"`
 	// AdminAPIKeys authorize scripted /admin/* calls; api_keys never do.
-	AdminAPIKeys   []string `yaml:"admin_api_keys"`
-	APIKeyFile     string   `yaml:"api_key_file"`
-	AdminPassword  string   `yaml:"admin_password"`
-	AccountsFile   string   `yaml:"accounts_file"`
-	ProxyURL       string   `yaml:"proxy_url"`
-	DefaultSurface string   `yaml:"default_surface"`
+	AdminAPIKeys  []string `yaml:"admin_api_keys"`
+	APIKeyFile    string   `yaml:"api_key_file"`
+	AdminPassword string   `yaml:"admin_password"`
+	// AccountsDir holds one JSON file per account.
+	AccountsDir    string `yaml:"accounts_dir"`
+	ProxyURL       string `yaml:"proxy_url"`
+	DefaultSurface string `yaml:"default_surface"`
 	// UserLocale is the user_locale reported to Quick, a BCP 47 tag such as
 	// "zh-CN": the reply language when no user-written message decides it.
 	UserLocale string `yaml:"user_locale"`
@@ -95,7 +96,7 @@ func boolPtr(b bool) *bool { return &b }
 func Default() Config {
 	return Config{
 		ListenAddrs:              []string{"127.0.0.1:18082"},
-		AccountsFile:             "accounts.json",
+		AccountsDir:              "accounts",
 		APIKeyFile:               "api_key.txt",
 		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
 		UserLocale:               "en-US",
@@ -159,6 +160,9 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.DefaultSurface == "" {
 		cfg.DefaultSurface = "QUICK_WORK_DESKTOP_WINDOWS"
+	}
+	if cfg.AccountsDir = strings.TrimSpace(cfg.AccountsDir); cfg.AccountsDir == "" {
+		cfg.AccountsDir = "accounts"
 	}
 	cfg.UserLocale = strings.TrimSpace(cfg.UserLocale)
 	if cfg.UserLocale == "" {
