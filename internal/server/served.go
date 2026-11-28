@@ -9,28 +9,31 @@ import (
 )
 
 // servedModels remembers the model Quick last reported serving for each
-// region and agent mode. Every protocol's response names the model that
+// account and agent mode. Every protocol's response names the model that
 // served it, but a stream must name it before the turn's usage arrives; a
-// mode maps to the same model turn after turn, so the last report stands in.
+// mode maps to the same model turn after turn on one account, so the last
+// report stands in. Quick may serve a mode with a different model on one
+// account than on another (e.g. smart on Sonnet instead of Opus), so one
+// account's report must not name another account's stream.
 type servedModels struct {
 	mu   sync.Mutex
 	last map[string]string
 }
 
-func servedKey(region, agentMode string) string { return region + "|" + agentMode }
+func servedKey(accountID, agentMode string) string { return accountID + "|" + agentMode }
 
 // lookup is the model to name when a response starts: the last one Quick
-// reported for the region and mode, else the client's model name.
-func (m *servedModels) lookup(region, agentMode, fallback string) string {
+// reported for the account and mode, else the client's model name.
+func (m *servedModels) lookup(accountID, agentMode, fallback string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if served := m.last[servedKey(region, agentMode)]; served != "" {
+	if served := m.last[servedKey(accountID, agentMode)]; served != "" {
 		return served
 	}
 	return fallback
 }
 
-func (m *servedModels) record(region, agentMode string, usage *quick.TurnUsage) {
+func (m *servedModels) record(accountID, agentMode string, usage *quick.TurnUsage) {
 	served := servedModel(usage)
 	if served == "" {
 		return
@@ -40,7 +43,7 @@ func (m *servedModels) record(region, agentMode string, usage *quick.TurnUsage) 
 	if m.last == nil {
 		m.last = make(map[string]string)
 	}
-	m.last[servedKey(region, agentMode)] = served
+	m.last[servedKey(accountID, agentMode)] = served
 }
 
 // servedModelID is the model Quick says served the turn, as Quick names it

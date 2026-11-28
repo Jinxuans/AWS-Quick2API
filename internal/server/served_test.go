@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/gorilla/websocket"
+
+	"quick2api/internal/quick"
 )
 
 // testServedModel is a model as Quick reports it; testClientModel is the name
@@ -29,6 +31,36 @@ func TestClientModelName(t *testing.T) {
 		if got := clientModelName(id); got != want {
 			t.Errorf("clientModelName(%q) = %q, want %q", id, got, want)
 		}
+	}
+}
+
+// Quick may serve the same mode with different models on different accounts
+// (smart on Opus on one, Sonnet on another), so the model a stream names
+// before its usage arrives comes from the same account's last report only.
+func TestServedModelsAreKeptPerAccount(t *testing.T) {
+	var m servedModels
+	m.record("a1", "smart", &quick.TurnUsage{ServedModelID: "us.anthropic.claude-sonnet-5"})
+	m.record("a2", "smart", &quick.TurnUsage{ServedModelID: "us.anthropic.claude-opus-5-5"})
+
+	for _, tc := range []struct{ account, mode, want string }{
+		{"a1", "smart", "claude-sonnet-5"},
+		{"a2", "smart", "claude-opus-5-5"},
+		{"a3", "smart", "claude-opus-5-5-requested"}, // no report yet: the client's name
+		{"a1", "fast", "claude-opus-5-5-requested"},  // another mode does not inherit it
+	} {
+		if got := m.lookup(tc.account, tc.mode, "claude-opus-5-5-requested"); got != tc.want {
+			t.Errorf("lookup(%q, %q) = %q, want %q", tc.account, tc.mode, got, tc.want)
+		}
+	}
+
+	// A later report replaces the account's own entry and leaves others alone.
+	m.record("a1", "smart", &quick.TurnUsage{ServedModelID: "us.anthropic.claude-opus-5-5"})
+	m.record("a2", "smart", nil)
+	if got := m.lookup("a1", "smart", "x"); got != "claude-opus-5-5" {
+		t.Errorf("a1 after a new report = %q, want claude-opus-5-5", got)
+	}
+	if got := m.lookup("a2", "smart", "x"); got != "claude-opus-5-5" {
+		t.Errorf("a2 after an empty report = %q, want its earlier claude-opus-5-5", got)
 	}
 }
 
