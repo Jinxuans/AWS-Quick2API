@@ -4,11 +4,22 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/quick"
 )
 
 // noPrediction is the reply omp's composer-prediction prompt allows when there
 // is no confident guess; omp then shows no prediction.
 const noPrediction = "NO_PREDICTION"
+
+// localReplyUsage is the usage a reply answered here reports. No model ran,
+// but it must not be zero: a gateway in front of this one (new-api and
+// similar) that receives no or zero usage counts the whole request with its
+// own tokenizer instead, billing a long conversation's full history for a
+// reply that cost nothing. One input token and the reply's few output tokens
+// keep that from happening.
+func localReplyUsage() *quick.TurnUsage {
+	return &quick.TurnUsage{InputTokens: 1, OutputTokens: 3, TotalTokens: 4}
+}
 
 // composerPrediction reports omp's composer-prediction side-channel turn: the
 // conversation so far plus a user message asking the model to guess the

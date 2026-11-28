@@ -324,9 +324,11 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		// (see composerPrediction).
 		sink := opts.newSink(out, id, created, opts.modelEcho)
 		sink.Text(noPrediction)
+		usage := localReplyUsage()
+		sink.Usage(usage)
 		sink.Finish("stop")
 		rl.end(r.Context(), turnOutcome{status: "side_channel", httpStatus: http.StatusOK, finish: "stop",
-			errMsg: "composer prediction answered locally, not sent to Quick"})
+			usage: usage, errMsg: "composer prediction answered locally, not sent to Quick"})
 		return
 	}
 

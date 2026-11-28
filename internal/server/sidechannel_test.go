@@ -67,6 +67,105 @@ func TestComposerPredictionLeavesSessionUntouched(t *testing.T) {
 	}
 }
 
+// A prediction answered here reports a small non-zero usage in every protocol
+// and stream mode. With none, a gateway in front (new-api) tokenizes the whole
+// conversation itself and bills its full history for a reply that cost nothing.
+func TestComposerPredictionReportsSmallUsage(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	const msgs = `[{"role":"user","content":"question"},{"role":"assistant","content":"Answer."},{"role":"user","content":"` + predictionTurn + `"}]`
+
+	for _, tc := range []struct {
+		name, path, body string
+		// usage finds the reported usage in the response body.
+		usage func(t *testing.T, body string) map[string]any
+	}{
+		{"chat json", "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":` + msgs + `}`, jsonField("usage")},
+		{"chat stream", "/v1/chat/completions", `{"model":"quick-opus-5.5","stream":true,"stream_options":{"include_usage":true},"messages":` + msgs + `}`, lastFrameField("usage")},
+		{"messages json", "/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"messages":` + msgs + `}`, jsonField("usage")},
+		{"messages stream", "/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"stream":true,"messages":` + msgs + `}`, lastFrameField("usage")},
+		{"responses json", "/v1/responses", `{"model":"quick-opus-5.5","input":` + msgs + `}`, jsonField("usage")},
+		{"responses stream", "/v1/responses", `{"model":"quick-opus-5.5","stream":true,"input":` + msgs + `}`, lastFrameField("response", "usage")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := postJSONTo(t, srv, tc.path, tc.body)
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), noPrediction) {
+				t.Fatalf("prediction failed: %d %s", response.Code, response.Body.String())
+			}
+			usage := tc.usage(t, response.Body.String())
+			var in, out float64
+			for _, k := range []string{"prompt_tokens", "input_tokens"} {
+				if v, ok := usage[k].(float64); ok {
+					in = v
+				}
+			}
+			for _, k := range []string{"completion_tokens", "output_tokens"} {
+				if v, ok := usage[k].(float64); ok {
+					out = v
+				}
+			}
+			if in < 1 || out < 1 || in+out > 10 {
+				t.Fatalf("usage must be small and non-zero, got %v", usage)
+			}
+		})
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if stub.dials != 0 {
+		t.Fatalf("predictions must not reach Quick: %d dials", stub.dials)
+	}
+}
+
+// jsonField reads path from a JSON response body.
+func jsonField(path ...string) func(*testing.T, string) map[string]any {
+	return func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		var v any
+		if err := json.Unmarshal([]byte(body), &v); err != nil {
+			t.Fatalf("bad JSON %q: %v", body, err)
+		}
+		return dig(t, v, path)
+	}
+}
+
+// lastFrameField reads path from the last stream frame that has it.
+func lastFrameField(path ...string) func(*testing.T, string) map[string]any {
+	return func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		var found map[string]any
+		for _, frame := range namedFrames(body) {
+			if m := digOK(frame.data, path); m != nil {
+				found = m
+			}
+		}
+		if found == nil {
+			t.Fatalf("no frame has %v in %s", path, body)
+		}
+		return found
+	}
+}
+
+func dig(t *testing.T, v any, path []string) map[string]any {
+	t.Helper()
+	m := digOK(v, path)
+	if m == nil {
+		t.Fatalf("no %v in %v", path, v)
+	}
+	return m
+}
+
+func digOK(v any, path []string) map[string]any {
+	for _, k := range path {
+		m, _ := v.(map[string]any)
+		if m == nil {
+			return nil
+		}
+		v = m[k]
+	}
+	m, _ := v.(map[string]any)
+	return m
+}
+
 // Ordinary user text that merely mentions the markers is not a prediction.
 func TestComposerPredictionNeedsTheSideChannelPreamble(t *testing.T) {
 	stub := newGatewayStub(t)
