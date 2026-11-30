@@ -52,12 +52,16 @@ func (c *conversation) checkPreload(event inbound) error {
 		}
 		c.preloadPending = false
 		c.mgr.preloadSeen.Store(true)
-		if ok, _ := event.payload["success"].(bool); !ok && c.preloadEnforced {
-			return skillPreloadMissing("Quick could not load the client tools for this session")
+		if ok, _ := event.payload["success"].(bool); !ok {
+			c.toolsUnconfirmed = true
+			if c.preloadEnforced {
+				return skillPreloadMissing("Quick could not load the client tools for this session")
+			}
 		}
 	case "text_delta", "thinking_delta", "tool_start", "tool_call", "text_complete", "message_complete":
 		c.preloadPending = false
 		c.mgr.preloadSeen.Store(false)
+		c.toolsUnconfirmed = true
 		if c.preloadEnforced {
 			return skillPreloadMissing("Quick started the reply before loading the client tools for this session")
 		}

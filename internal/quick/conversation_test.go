@@ -1061,6 +1061,7 @@ func TestConversationReregistersChangedTools(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
 	}
 	registeredTools := func(index int) []any {
@@ -1297,6 +1298,7 @@ func directiveGateway(t *testing.T) (*mockGateway, *Manager, []chat.Tool, []chat
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	finish := func(ws *websocket.Conn) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Done."}})
 	}
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {

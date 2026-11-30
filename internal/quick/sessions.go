@@ -647,6 +647,14 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		send(StreamEvent{Kind: "complete", Reply: &assistant})
 		return
 	}
+	if c.toolsUnconfirmed && !hasToolUse(assistant) {
+		// Quick may have started this session without the client tools; a
+		// reused session would answer every later turn the same way.
+		c.close("tools_unconfirmed")
+		send(StreamEvent{Kind: "complete", Reply: &assistant})
+		return
+	}
+	c.toolsUnconfirmed = false
 	if forkKey != "" {
 		c.mgr.addFork(c, forkKey, c.lastUserID, c.thread)
 	}
