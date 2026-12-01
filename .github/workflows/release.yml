@@ -113,6 +113,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
         run: |
           bin=quick2api
           if [[ "$GOOS" == "windows" ]]; then
@@ -120,7 +121,19 @@ jobs:
           fi
           name="quick2api_${RELEASE_TAG}_${GOOS}_${GOARCH}"
           mkdir -p "dist" "stage/$name"
-          go build -trimpath -ldflags="-s -w" -o "stage/$name/$bin" ./cmd/quick2api
+          go build -trimpath \
+            -ldflags="-s -w -X quick2api/internal/buildinfo.Version=$RELEASE_TAG -X quick2api/internal/buildinfo.Commit=$REVISION" \
+            -o "stage/$name/$bin" ./cmd/quick2api
+          # The runner is linux/amd64, so that build can be run. A mistyped
+          # -X path would silently leave "dev" in every release.
+          if [[ "$GOOS/$GOARCH" == "linux/amd64" ]]; then
+            reported="$("stage/$name/$bin" -version)"
+            printf '%s\n' "$reported"
+            if [[ "$reported" != "quick2api $RELEASE_TAG (commit ${REVISION:0:12},"* ]]; then
+              printf 'The binary does not report %s at commit %s\n' "$RELEASE_TAG" "${REVISION:0:12}"
+              exit 1
+            fi
+          fi
           cp README.md LICENSE NOTICE config.example.yaml accounts.example.json "stage/$name/"
           if [[ "$GOOS" == "windows" ]]; then
             (cd stage && python3 -m zipfile -c "../dist/$name.zip" "$name")

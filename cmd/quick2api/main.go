@@ -17,6 +17,7 @@ import (
 
 	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
+	"quick2api/internal/buildinfo"
 	"quick2api/internal/cli"
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
@@ -61,14 +62,20 @@ func main() {
 	}
 
 	configPath := flag.String("config", defaultConfigPath, "Path to YAML config file")
+	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n\nServer flags:\n"))
+		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n\nServer flags:\n"))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(buildinfo.Get())
+		return
+	}
 	logBuf := telemetry.NewLogBuffer(1000)
 	log.SetOutput(io.MultiWriter(os.Stderr, logBuf))
+	log.Printf("[quick2api] %s", buildinfo.Get())
 
 	path := *configPath
 	if !flagSet("config") {

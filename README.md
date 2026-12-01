@@ -117,6 +117,21 @@ go build -trimpath -ldflags="-s -w" -o quick2api ./cmd/quick2api
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o quick2api-linux-amd64 ./cmd/quick2api
 ```
 
+查看当前程序的版本：
+
+```bash
+./quick2api -version
+# quick2api v1.2.3 (commit 0123456789ab, go1.22.12 linux/amd64)
+```
+
+Release 里的程序会带上标签和提交；自己编译的显示 `dev` 和当前提交（工作区有未提交改动时带 `+dirty`）。要给自己编译的程序写上版本，用链接参数注入：
+
+```bash
+go build -trimpath -ldflags="-s -w -X quick2api/internal/buildinfo.Version=v1.2.3 -X quick2api/internal/buildinfo.Commit=$(git rev-parse HEAD)" -o quick2api ./cmd/quick2api
+```
+
+同样的版本也会出现在启动日志的第一行和 `quick2api doctor` 的 `runtime.version` 里。
+
 ### 下载预编译版本
 
 仓库的 [Releases](https://github.com/Jinxuans/AWS-Quick2API/releases) 页面提供预编译的单文件程序，不需要安装 Go：

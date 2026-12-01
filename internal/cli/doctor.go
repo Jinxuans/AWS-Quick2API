@@ -10,12 +10,11 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"runtime"
-	"runtime/debug"
 	"strings"
 	"time"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/buildinfo"
 	"quick2api/internal/config"
 	"quick2api/internal/netproxy"
 	"quick2api/internal/quick"
@@ -106,17 +105,11 @@ func buildDoctorReport(cfg config.Config, cfgPath string, online bool, now time.
 }
 
 func runtimeSummary() map[string]any {
-	out := map[string]any{"go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		out["version"] = info.Main.Version
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.revision":
-				out["revision"] = setting.Value
-			case "vcs.modified":
-				out["modified"] = setting.Value == "true"
-			}
-		}
+	info := buildinfo.Get()
+	out := map[string]any{"go": info.Go, "os": info.OS, "arch": info.Arch, "version": info.Version}
+	if info.Commit != "" {
+		out["revision"] = info.Commit
+		out["modified"] = info.Modified
 	}
 	return out
 }
