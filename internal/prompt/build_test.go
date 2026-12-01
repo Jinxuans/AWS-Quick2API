@@ -231,3 +231,18 @@ func TestStopFilterAcrossChunks(t *testing.T) {
 		t.Fatalf("unexpected stop filtering: hit=%v text=%q", hit, out.String())
 	}
 }
+
+func TestStopFilterReportsMatchedSequence(t *testing.T) {
+	filter := NewStopFilter([]string{"</block>", "END"})
+	if filter.Matched() != "" {
+		t.Fatalf("no sequence matched yet, got %q", filter.Matched())
+	}
+	for _, chunk := range []string{"yes ", "</bl", "ock> trailing END"} {
+		if _, stopped := filter.Feed(chunk); stopped {
+			break
+		}
+	}
+	if filter.Matched() != "</block>" {
+		t.Fatalf("matched = %q, want the earliest sequence </block>", filter.Matched())
+	}
+}

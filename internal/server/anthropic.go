@@ -593,6 +593,7 @@ type messagesStreamSink struct {
 	thinkingOpen bool
 	index        int
 	usage        *quick.TurnUsage
+	stopSequence string
 }
 
 func newMessagesStreamSink(out *sseWriter, id, model string, thinking bool) *messagesStreamSink {
@@ -699,6 +700,8 @@ func (m *messagesStreamSink) closeText() {
 
 func (m *messagesStreamSink) Usage(usage *quick.TurnUsage) { m.usage = usage }
 
+func (m *messagesStreamSink) StopSequence(sequence string) { m.stopSequence = sequence }
+
 func (m *messagesStreamSink) KeepAlive() { m.out.comment("keep-alive") }
 
 func (m *messagesStreamSink) Finish(reason string) {
@@ -707,7 +710,7 @@ func (m *messagesStreamSink) Finish(reason string) {
 	m.closeText()
 	m.out.event("message_delta", map[string]any{
 		"type":  "message_delta",
-		"delta": map[string]any{"stop_reason": anthropicStopReason(reason), "stop_sequence": nil},
+		"delta": map[string]any{"stop_reason": anthropicStopReason(reason), "stop_sequence": stopSequenceField(m.stopSequence)},
 		"usage": anthropicUsage(m.usage),
 	})
 	m.out.event("message_stop", map[string]any{"type": "message_stop"})
@@ -732,6 +735,8 @@ type messagesJSONSink struct {
 	thinking bool
 	parts    replyParts
 	usage    *quick.TurnUsage
+	// stopSequence is the stop sequence that ended the reply, "" if none.
+	stopSequence string
 }
 
 func newMessagesJSONSink(w http.ResponseWriter, id, model string, thinking bool) *messagesJSONSink {
@@ -747,6 +752,8 @@ func (m *messagesJSONSink) Usage(usage *quick.TurnUsage) {
 		m.model = served
 	}
 }
+
+func (m *messagesJSONSink) StopSequence(sequence string) { m.stopSequence = sequence }
 
 func (m *messagesJSONSink) Thinking(delta string) {
 	if m.thinking {
@@ -784,7 +791,7 @@ func (m *messagesJSONSink) Finish(reason string) {
 		"id": m.id, "type": "message", "role": "assistant", "model": m.model,
 		"content":       content,
 		"stop_reason":   anthropicStopReason(reason),
-		"stop_sequence": nil,
+		"stop_sequence": stopSequenceField(m.stopSequence),
 		"usage":         anthropicUsage(m.usage),
 	})
 }
@@ -816,6 +823,15 @@ func (p *replyParts) text(kind, delta string) {
 
 func (p *replyParts) tool(call quick.ToolUse) {
 	*p = append(*p, &replyPart{kind: "tool", call: call})
+}
+
+// stopSequenceField is the stop_sequence value of a reply: the matched
+// sequence, or null when the reply did not end on one.
+func stopSequenceField(sequence string) any {
+	if sequence == "" {
+		return nil
+	}
+	return sequence
 }
 
 func anthropicStopReason(reason string) string {

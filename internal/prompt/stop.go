@@ -10,6 +10,7 @@ type StopFilter struct {
 	maxLen  int
 	buf     string
 	stopped bool
+	matched string
 }
 
 // NewStopFilter compiles the caller's stop sequences.
@@ -38,15 +39,17 @@ func (f *StopFilter) Feed(delta string) (string, bool) {
 	}
 	f.buf += delta
 	earliest := -1
+	matched := ""
 	for _, stop := range f.stops {
 		if index := strings.Index(f.buf, stop); index >= 0 && (earliest < 0 || index < earliest) {
-			earliest = index
+			earliest, matched = index, stop
 		}
 	}
 	if earliest >= 0 {
 		out := f.buf[:earliest]
 		f.buf = ""
 		f.stopped = true
+		f.matched = matched
 		return out, true
 	}
 	hold := 0
@@ -63,6 +66,9 @@ func (f *StopFilter) Feed(delta string) (string, bool) {
 	}
 	return "", false
 }
+
+// Matched is the stop sequence that ended the text, "" before a hit.
+func (f *StopFilter) Matched() string { return f.matched }
 
 // Flush drains text still held back for a possible partial match.
 func (f *StopFilter) Flush() string {

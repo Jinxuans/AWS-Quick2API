@@ -34,6 +34,19 @@ type turnSink interface {
 	Fail(status int, code, message string)
 }
 
+// stopSequenceSink is implemented by sinks whose protocol reports which stop
+// sequence ended the reply (Anthropic's stop_sequence field). It is called
+// before Finish("stop_sequence").
+type stopSequenceSink interface {
+	StopSequence(sequence string)
+}
+
+// estimateOutputTokens approximates the tokens of text Quick never reported
+// usage for (about four bytes per token).
+func estimateOutputTokens(bytes int) int {
+	return (bytes + 3) / 4
+}
+
 // pumpTurn consumes one upstream turn and drives a protocol sink. Retry
 // directives are returned to the caller so the request can be retried or
 // rotated without any protocol-specific code. The directive carries when the
@@ -59,6 +72,7 @@ func (s *Server) pumpTurn(
 	textOut := false // reply text (not reasoning or tool calls) reached the sink
 	hitStop := false
 	reason := "stop"
+	generated := 0 // bytes of reply text and reasoning received
 	var firstOut time.Time
 	output := func() {
 		emitted = true
@@ -88,11 +102,13 @@ func (s *Server) pumpTurn(
 			rl.observe(event)
 			switch event.Kind {
 			case "thinking_delta":
+				generated += len(event.Text)
 				if event.Text != "" {
 					output()
 					sink.Thinking(event.Text)
 				}
 			case "text_delta":
+				generated += len(event.Text)
 				safe, hit := filter.Feed(event.Text)
 				if safe != "" {
 					output()
@@ -208,6 +224,16 @@ finalize:
 	}
 	if hitStop {
 		reason = "stop_sequence"
+		// The turn was cancelled before Quick reported its usage: without an
+		// estimate the reply would count as zero tokens in the response, the
+		// request log and the key's token limit.
+		if lastUsage == nil {
+			lastUsage = &quick.TurnUsage{OutputTokens: estimateOutputTokens(generated)}
+			sink.Usage(lastUsage)
+		}
+		if named, ok := sink.(stopSequenceSink); ok {
+			named.StopSequence(filter.Matched())
+		}
 	}
 	if !emitted && !hitStop {
 		// The turn stops sending once its context ends, sometimes before it
@@ -263,6 +289,14 @@ type retryAfterSink struct {
 	turnSink
 	s   *Server
 	out *sseWriter
+}
+
+// StopSequence forwards the matched stop sequence to a protocol sink that
+// reports it; embedding hides the sink's own method.
+func (r retryAfterSink) StopSequence(sequence string) {
+	if named, ok := r.turnSink.(stopSequenceSink); ok {
+		named.StopSequence(sequence)
+	}
 }
 
 func (r retryAfterSink) Fail(status int, code, message string) {
