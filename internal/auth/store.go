@@ -676,6 +676,20 @@ func (s *Store) Statuses() []AccountStatus {
 	return out
 }
 
+// HasAvailable reports whether PickAccount could pick an account right now:
+// one that is enabled, signed in, out of cooldown and under its quota stop.
+func (s *Store) HasAvailable() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now()
+	for _, a := range s.accounts {
+		if a.usable() && s.availableLocked(a, now) {
+			return true
+		}
+	}
+	return false
+}
+
 // PickAccount selects an available account and ensures its access token is fresh.
 func (s *Store) PickAccount(ctx context.Context) (Account, error) {
 	return s.PickAccountExcluding(ctx, nil, nil)
