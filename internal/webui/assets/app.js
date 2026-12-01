@@ -1507,12 +1507,64 @@
     admin_session_required: "正文仅管理员登录后可见（API Key 无法查看）",
     request_content_not_found: "该请求未记录正文（errors 模式只记录失败请求，或已过保留期）",
   };
-  const BLOCK_LABEL = { text: "文本", thinking: "思考", tool_use: "工具调用", tool_result: "工具结果" };
+  const BLOCK_LABEL = { text: "文本", thinking: "思考", tool_use: "工具调用", tool_result: "工具结果", image: "图片/文件" };
+  const MEDIA_NOTES = {
+    too_large: "超过 32 MB，未保存",
+    write_failed: "写入失败，未保存",
+    not_available: "只在历史里出现过，没有拿到原始内容",
+  };
+  // The types the server shows in place; it sends everything else as a
+  // download, so a stored page or vector image is never opened as itself.
+  const INLINE_IMAGE = /^image\/(png|jpe?g|gif|webp)$/i;
   const OPEN_LIMIT = 1200;
+
+  // One recorded image or file: a picture is shown, any other file is a
+  // download, a URL attachment is a link to its source.
+  function mediaItem(m) {
+    const isFile = m.kind === "file";
+    const label = [
+      `<span class="cb-type">${isFile ? "文件" : "图片"}</span>`,
+      m.name ? `<span class="mono strong-text">${esc(m.name)}</span>` : "",
+      `<span class="cb-meta">${esc([m.mime, m.size ? fmtBytes(m.size) : ""].filter(Boolean).join(" · "))}</span>`,
+    ].filter(Boolean).join(" ");
+    if (m.stored && m.digest) {
+      const src = "/admin/requests/media?digest=" + encodeURIComponent(m.digest);
+      if (!isFile && INLINE_IMAGE.test(m.mime || "")) {
+        return `
+          <figure class="cb-media">
+            <a href="${src}" target="_blank" rel="noopener"><img class="cb-img" src="${src}" alt="${esc(m.name || "图片")}" loading="lazy"></a>
+            <figcaption class="cb-caption">${label}</figcaption>
+          </figure>`;
+      }
+      const download = src + (m.name ? "&name=" + encodeURIComponent(m.name) : "");
+      return `<div class="cb-media cb-media-file">${label} <a href="${download}" download>下载</a></div>`;
+    }
+    if (m.url && /^https?:\/\//i.test(m.url)) {
+      return `<div class="cb-media cb-media-file">${label} <a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" title="${esc(m.url)}">来源链接</a></div>`;
+    }
+    return `<div class="cb-media cb-media-file">${label} <span class="cb-meta">（${esc(MEDIA_NOTES[m.note] || "未保存")}）</span></div>`;
+  }
+
+  // A picture whose file expired or cannot be shown becomes a note.
+  function bindMediaFallback(container) {
+    container.querySelectorAll("img.cb-img").forEach((img) => {
+      const gone = () => {
+        const note = document.createElement("span");
+        note.className = "cb-meta";
+        note.textContent = "（图片已过期或无法显示）";
+        img.closest("a").replaceWith(note);
+      };
+      img.addEventListener("error", gone, { once: true });
+      if (img.complete && img.naturalWidth === 0 && img.getAttribute("src")) gone();
+    });
+  }
 
   // Every content string goes through esc(): request text is untrusted and
   // the console runs with the admin session.
   function contentBlock(b, partial) {
+    const media = (b.media || []).map(mediaItem).join("");
+    // An attachment has no text of its own: show it, not the "[image]" placeholder.
+    if (b.type === "image" && media) return `<div class="cb cb-image">${media}</div>`;
     const text = String(b.text || "");
     const head = [`<span class="cb-type">${esc(BLOCK_LABEL[b.type] || b.type)}</span>`];
     if (b.type === "tool_use" && b.name) head.push(`<span class="mono strong-text">${esc(b.name)}</span>`);
@@ -1527,6 +1579,7 @@
       <details class="cb cb-${esc(b.type)}"${open ? " open" : ""}>
         <summary class="cb-head">${head.join(" ")}${preview}</summary>
         <pre class="cb-text">${esc(text) || '<span class="cb-meta">（空）</span>'}</pre>
+        ${media ? `<div class="cb-media-list">${media}</div>` : ""}
       </details>`;
   }
 
@@ -1730,6 +1783,7 @@
           <tbody id="req-turns">${turnRows}</tbody>
         </table>
       </div>`;
+    bindMediaFallback(body);
   }
 
   async function openRequestDetail(id) {

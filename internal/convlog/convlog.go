@@ -618,6 +618,12 @@ func (w *writer) removeExpired() {
 			_ = os.Remove(dir) // fails, harmlessly, unless empty
 		}
 	}
+	// Attachments live as long as the content that shows them.
+	mediaCutoff := contentCutoff
+	if mediaCutoff.IsZero() {
+		mediaCutoff = cutoff
+	}
+	w.removeExpiredMedia(mediaCutoff)
 	if cutoff.IsZero() {
 		return
 	}

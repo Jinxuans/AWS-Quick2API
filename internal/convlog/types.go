@@ -34,15 +34,33 @@ type ContentMessage struct {
 }
 
 // ContentBlock is one block's text, verbatim: the text itself, tool arguments
-// as JSON, or a tool result's text. Bytes is its UTF-8 length.
+// as JSON, or a tool result's text. Bytes is its UTF-8 length. Media lists the
+// images and files an image block or a tool result carried.
 type ContentBlock struct {
-	Type      string `json:"type"`
-	Text      string `json:"text"`
-	ID        string `json:"id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	ToolUseID string `json:"tool_use_id,omitempty"`
-	IsError   bool   `json:"is_error,omitempty"`
-	Bytes     int    `json:"bytes"`
+	Type      string         `json:"type"`
+	Text      string         `json:"text"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	ToolUseID string         `json:"tool_use_id,omitempty"`
+	IsError   bool           `json:"is_error,omitempty"`
+	Bytes     int            `json:"bytes"`
+	Media     []ContentMedia `json:"media,omitempty"`
+}
+
+// ContentMedia is one image or file of a request. Stored says its bytes are in
+// the media store under Digest (the sha256 of the bytes). A URL attachment
+// keeps its URL instead of bytes. Note says why nothing is stored:
+// "too_large", "write_failed", or "not_available" for an attachment the
+// request only referred to by digest, whose bytes no earlier request stored.
+type ContentMedia struct {
+	Kind   string `json:"kind"` // "image" or "file"
+	Name   string `json:"name,omitempty"`
+	Mime   string `json:"mime,omitempty"`
+	Size   int    `json:"size,omitempty"`
+	Digest string `json:"digest,omitempty"`
+	Stored bool   `json:"stored"`
+	URL    string `json:"url,omitempty"`
+	Note   string `json:"note,omitempty"`
 }
 
 // ContentSystem is a system prompt, written once per session file and sha.

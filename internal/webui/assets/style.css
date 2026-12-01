@@ -1734,6 +1734,56 @@ html, body {
   color: var(--ink-secondary);
 }
 
+/* Recorded images and files of a request */
+.cb-image {
+  padding: 6px 8px;
+}
+
+.cb-media-list {
+  display: grid;
+  gap: 8px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--border);
+}
+
+.cb-media {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  justify-items: start;
+  min-width: 0;
+}
+
+.cb-media-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.cb-img {
+  display: block;
+  max-width: min(100%, 420px);
+  max-height: 280px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: repeating-conic-gradient(var(--log-bg) 0% 25%, var(--surface) 0% 50%) 0 0 / 14px 14px;
+  object-fit: contain;
+}
+
+.cb-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
 .content-hint {
   margin: 0;
 }

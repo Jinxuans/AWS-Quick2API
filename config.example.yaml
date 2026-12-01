@@ -127,7 +127,7 @@ request_log_dir: logs
 log_retention_days: 14
 
 # 额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。
-# 正文原样落盘、不脱敏，开启前请评估。需 request_log 为 true。
+# 正文和请求带的图片、文件原样落盘、不脱敏（单个附件超过 32 MB 不保存），开启前请评估。需 request_log 为 true。
 request_log_content: off
 
 # 正文文件保留天数，到期只删正文；< 0 与 log_retention_days 相同。

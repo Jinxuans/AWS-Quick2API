@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -67,6 +68,13 @@ type requestLog struct {
 	pendingSystem *convlog.ContentSystem
 	pending       []convlog.ContentMessage
 	thinkingText  strings.Builder
+
+	// images holds the request's attachments by their digest; held, those
+	// whose bytes a content line refers to, by the digest that names the stored
+	// file. Bytes reach the media store together with the content they belong
+	// to, so a request whose content is dropped stores none.
+	images map[string]chat.Image
+	held   map[string]chat.Image
 }
 
 // streamedBlock is one block of a streamed reply: a text run, or a tool call
@@ -127,6 +135,13 @@ func (s *Server) beginRequestLog(r *http.Request, id string, opts completionOpti
 		l.content = mode
 		if request.System != "" {
 			l.recordSystem(convlog.ContentSystem{SHA: start.SystemSHA, Text: request.System, Bytes: len(request.System)})
+		}
+		l.images = make(map[string]chat.Image, len(request.Images))
+		for _, image := range request.Images {
+			l.images[chat.ImageDigest(image)] = image
+		}
+		if mode == config.ContentAll {
+			l.retainHistoryMedia(messages)
 		}
 	}
 	for _, message := range logged {
@@ -371,8 +386,9 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 		if l.pendingSystem != nil {
 			l.turn.System(*l.pendingSystem)
 		}
-		for _, message := range l.pending {
-			l.turn.Content(message)
+		for i := range l.pending {
+			l.storeMedia(&l.pending[i])
+			l.turn.Content(l.pending[i])
 		}
 	}
 	l.pendingSystem, l.pending = nil, nil
@@ -449,6 +465,7 @@ func (l *requestLog) recordSystem(system convlog.ContentSystem) {
 // recordContent writes a message's text, or holds it for an "errors" request.
 func (l *requestLog) recordContent(message convlog.ContentMessage) {
 	if l.content == config.ContentAll {
+		l.storeMedia(&message)
 		l.turn.Content(message)
 		return
 	}
@@ -477,11 +494,132 @@ func (l *requestLog) contentBlock(block chat.Block) convlog.ContentBlock {
 		item.ToolUseID = block.ToolUseID
 		item.IsError = block.IsError
 		item.Text = resultText(block.Content)
+		for _, part := range block.Content {
+			if part.Type == "image" {
+				item.Media = append(item.Media, l.mediaOf(part))
+			}
+		}
+	case "image":
+		item.Text = "[image]"
+		item.Media = []convlog.ContentMedia{l.mediaOf(block)}
 	default:
 		item.Text = "[" + block.Type + "]"
 	}
 	item.Bytes = len(item.Text)
 	return item
+}
+
+// mediaOf describes an image or file block of the request for its content
+// line. The bytes are held for storeMedia, which writes them with the line.
+func (l *requestLog) mediaOf(block chat.Block) convlog.ContentMedia {
+	image, ok := l.images[block.Digest]
+	if block.Image != nil {
+		image, ok = *block.Image, true
+	}
+	media := convlog.ContentMedia{Kind: "image", Digest: mediaDigest(block.Digest)}
+	if !ok {
+		// An attachment of an earlier turn: later requests resend only its
+		// digest. storeMedia finds out whether an earlier request kept it.
+		return media
+	}
+	if image.File {
+		media.Kind = "file"
+	}
+	media.Name = clipName(image.Name)
+	media.Mime = image.MimeType
+	switch {
+	case len(image.Data) > 0:
+		if media.Digest == "" {
+			media.Digest = convlog.MediaDigest(image.Data)
+		}
+		if media.Mime == "" {
+			media.Mime = http.DetectContentType(image.Data[:min(len(image.Data), 512)])
+		}
+		media.Size = len(image.Data)
+		if l.held == nil {
+			l.held = make(map[string]chat.Image)
+		}
+		l.held[media.Digest] = image
+	case image.URL != "":
+		media.Digest = ""
+		media.URL = image.URL
+	}
+	return media
+}
+
+// storeMedia writes the bytes of the message's attachments to the media store
+// and says on each whether they are there. An attachment whose bytes this
+// request does not carry is stored when an earlier request kept it.
+func (l *requestLog) storeMedia(message *convlog.ContentMessage) {
+	for i := range message.Blocks {
+		media := message.Blocks[i].Media
+		for j := range media {
+			m := &media[j]
+			if m.Digest == "" {
+				continue
+			}
+			if image, held := l.held[m.Digest]; held {
+				if err := l.turn.StoreMedia(m.Digest, m.Mime, m.Name, image.Data); err != nil {
+					m.Note = mediaNote(err)
+				} else {
+					m.Stored = true
+				}
+				continue
+			}
+			if l.turn.RetainMedia(m.Digest) {
+				m.Stored = true
+			} else {
+				m.Note = "not_available"
+			}
+		}
+	}
+}
+
+// retainHistoryMedia keeps the attachments of the history a request resends
+// from expiring while the conversation goes on.
+func (l *requestLog) retainHistoryMedia(messages []chat.Message) {
+	retain := func(digest string) {
+		if id := mediaDigest(digest); id != "" {
+			l.turn.RetainMedia(id)
+		}
+	}
+	for _, message := range messages {
+		for _, block := range message.Blocks {
+			if block.Type == "image" {
+				retain(block.Digest)
+			}
+			for _, part := range block.Content {
+				if part.Type == "image" {
+					retain(part.Digest)
+				}
+			}
+		}
+	}
+}
+
+// mediaDigest is the store's name for an attachment, from the block digest
+// "sha256:<hex>"; "" for an attachment known only by URL.
+func mediaDigest(blockDigest string) string {
+	if id, ok := strings.CutPrefix(blockDigest, "sha256:"); ok && convlog.ValidMediaDigest(id) {
+		return id
+	}
+	return ""
+}
+
+func mediaNote(err error) string {
+	if errors.Is(err, convlog.ErrMediaTooLarge) {
+		return "too_large"
+	}
+	log.Printf("[request-log] storing an attachment failed: %v", err)
+	return "write_failed"
+}
+
+// clipName keeps a client-chosen file name from bloating the log.
+func clipName(name string) string {
+	if utf8.RuneCountInString(name) <= 200 {
+		return name
+	}
+	return string([]rune(name)[:200])
 }
 
 // resultText joins a tool result's text. Non-text blocks become a placeholder.

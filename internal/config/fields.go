@@ -225,6 +225,6 @@ func (c Config) ContentWarning() string {
 	if days > 0 {
 		kept = fmt.Sprintf("%d days after their last write", days)
 	}
-	return fmt.Sprintf("request_log_content=%s: conversation text (prompts, replies, tool arguments and results) of %s is written verbatim, without truncation or redaction, to %s/sessions/*.content.jsonl and kept %s. Only a signed-in admin can read it in the console.",
-		mode, scope, c.RequestLogDir, kept)
+	return fmt.Sprintf("request_log_content=%s: conversation text (prompts, replies, tool arguments and results) and the images and files of %s are written verbatim, without truncation or redaction, to %s/sessions/*.content.jsonl and %s/media, and kept %s. Only a signed-in admin can read them in the console.",
+		mode, scope, c.RequestLogDir, c.RequestLogDir, kept)
 }

@@ -109,11 +109,27 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 				}
 			}
 		}
+		if envelope.EventType == "invokeAgent" {
+			invoke, _ := envelope.EventBody["invokeAgent"].(map[string]any)
+			if path, _ := invoke["path"].(string); strings.HasPrefix(path, "files/upload/") {
+				// An attachment delivered into the session's workspace.
+				body, _ := json.Marshal(map[string]any{"path": "/data/s3files/" + path + "/attached.bin"})
+				inner, _ := json.Marshal(map[string]any{"type": "api_response", "status": 200, "body": string(body)})
+				_ = json.NewEncoder(w).Encode(map[string]any{"eventResponse": map[string]any{"invokeAgentResponse": string(inner)}})
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"eventResponse": map[string]any{
 				envelope.EventType + "Response": map[string]any{"status": 200, "body": "{}"},
 			},
 		})
+	})
+	mux.HandleFunc("/integration/quick-work/upload-attachment", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"attachmentId": "att-1"})
+	})
+	mux.HandleFunc("/integration/quick-work/attachment-dlp-status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"dlpJobStatus": "COMPLETED", "policyAction": "ALLOW"})
 	})
 	stub.srv = httptest.NewServer(mux)
 	t.Cleanup(stub.srv.Close)
