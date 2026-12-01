@@ -402,9 +402,23 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			// signatures this gateway emits carry no upstream state.
 		case "document":
 			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+		case "search_result":
+			if text := anthropicSearchResultText(rawBlock); text != "" {
+				out = append(out, chat.Block{Type: "text", Text: text})
+			}
+		case "compaction":
+			// The summary that replaces the turns before it; without it the
+			// model would never see what was compacted.
+			var block struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(rawBlock, &block); err == nil && strings.TrimSpace(block.Content) != "" {
+				out = append(out, chat.Block{Type: "text", Text: "[Summary of the earlier conversation]\n" + block.Content + "\n"})
+			}
 		default:
 			// Server-tool blocks and other first-party extensions have no
-			// equivalent in this transport.
+			// equivalent in this transport. container_upload only references
+			// a file by id, so there is no content to carry.
 		}
 	}
 	return out, images, nil
@@ -482,11 +496,50 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 			out = append(out, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
 		case "document":
 			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+		case "search_result":
+			if text := anthropicSearchResultText(rawBlock); text != "" {
+				out = append(out, chat.Block{Type: "text", Text: text})
+			}
 		default:
 			out = append(out, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
 		}
 	}
 	return out
+}
+
+// anthropicSearchResultText renders a search_result block (source, title and
+// text content) as text, "" when it carries none.
+func anthropicSearchResultText(raw json.RawMessage) string {
+	var block struct {
+		Source  string `json:"source"`
+		Title   string `json:"title"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &block) != nil {
+		return ""
+	}
+	var body []string
+	for _, part := range block.Content {
+		if part.Type == "text" && part.Text != "" {
+			body = append(body, part.Text)
+		}
+	}
+	if len(body) == 0 {
+		return ""
+	}
+	header := "[Search result"
+	if title := strings.TrimSpace(block.Title); title != "" {
+		header += ": " + title
+	}
+	if block.Source != "" {
+		header += " (" + block.Source + ")"
+	}
+	// Adjacent text blocks are merged without a separator, so end the result
+	// on a line break to keep whatever follows apart from it.
+	return header + "]\n" + strings.Join(body, "\n") + "\n"
 }
 
 // anthropicDocumentText renders a document whose source is plain text or text
