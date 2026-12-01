@@ -35,6 +35,15 @@ const (
 	CooldownAuthFailed          = "auth_failed"
 )
 
+// Auth states mark an account whose refresh token Quick's sign-in service
+// refused for good: the token was revoked, or the account was suspended. Such
+// an account leaves the pool until it is signed in again or an admin
+// re-enables it, instead of asking the service for a token every few minutes.
+const (
+	AuthRevoked   = "revoked"
+	AuthSuspended = "suspended"
+)
+
 // ErrAllCoolingDown reports that every enabled account is cooling down or was
 // excluded by the caller, so no account can take the turn right now.
 var ErrAllCoolingDown = errors.New("all quick accounts are currently in cooldown")
@@ -65,6 +74,9 @@ type Account struct {
 	// switched back on: automatic switching-off leaves it alone until an
 	// admin switches them off again.
 	CloudSkillsManual bool `json:"cloud_skills_manual,omitempty"`
+	// AuthState is AuthRevoked or AuthSuspended once the sign-in service has
+	// refused this account's refresh token for good; empty otherwise.
+	AuthState string `json:"auth_state,omitempty"`
 }
 
 // CloudSkillsRestore names what the gateway switched off, by the call that
@@ -141,6 +153,7 @@ type AccountStatus struct {
 	CooldownKind         string     `json:"cooldown_kind,omitempty"`
 	CooldownUntil        string     `json:"cooldown_until,omitempty"`
 	LastError            string     `json:"last_error,omitempty"`
+	AuthState            string     `json:"auth_state,omitempty"`
 	HasRefreshToken      bool       `json:"has_refresh_token"`
 	Quota                *QuotaInfo `json:"quota,omitempty"`
 	// CloudSkills is unset until the account's built-in skills are checked.
@@ -179,6 +192,10 @@ type accountRuntime struct {
 	// connection, as of failedAt.
 	failures float64
 	failedAt time.Time
+	// authStreak counts rejections of a freshly refreshed token since the
+	// last clean turn; authAt is when the latest counted one happened.
+	authStreak int
+	authAt     time.Time
 }
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
@@ -422,7 +439,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 				res.Updated = append(res.Updated, a.ID)
 			}
 		}
-		if !a.Disabled {
+		if a.usable() {
 			res.Enabled++
 		}
 	}
@@ -486,18 +503,23 @@ func (s *Store) SetAccountDisabled(id string, disabled bool) (changed bool, stat
 		s.mu.Unlock()
 		return false, AccountStatus{}, fmt.Errorf("account %q not found", id)
 	}
-	oldVal := target.Disabled
+	oldVal, oldAuth := target.Disabled, target.AuthState
 	target.Disabled = disabled
-	if oldVal != disabled {
+	if !disabled {
+		// Enabling an account is how an admin retries one marked revoked.
+		target.AuthState = ""
+	}
+	changed = oldVal != disabled || oldAuth != target.AuthState
+	if changed {
 		if saveErr := s.persistLocked(target); saveErr != nil {
-			target.Disabled = oldVal
+			target.Disabled, target.AuthState = oldVal, oldAuth
 			s.mu.Unlock()
 			return false, AccountStatus{}, fmt.Errorf("persist account state: %w", saveErr)
 		}
 	}
 	st := s.statusLocked(target, time.Now())
 	s.mu.Unlock()
-	return oldVal != disabled, st, nil
+	return changed, st, nil
 }
 
 // DeleteAccount removes an account from the pool and deletes its file.
@@ -568,7 +590,7 @@ func (s *Store) AccountCount() int {
 	defer s.mu.RUnlock()
 	n := 0
 	for _, a := range s.accounts {
-		if !a.Disabled {
+		if a.usable() {
 			n++
 		}
 	}
@@ -621,6 +643,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		Email:                a.Email,
 		DisplayName:          a.DisplayName,
 		Disabled:             a.Disabled,
+		AuthState:            a.AuthState,
 		Region:               a.Region,
 		TenantHost:           host,
 		Proxy:                proxyDisplay,
@@ -677,7 +700,7 @@ func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]boo
 	now := time.Now()
 	ready := make([]candidate, 0, len(s.accounts))
 	for _, a := range s.accounts {
-		if a.Disabled {
+		if !a.usable() {
 			continue
 		}
 		hasEnabled = true
@@ -794,7 +817,7 @@ func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []st
 	s.mu.RLock()
 	list := make([]due, 0, len(s.accounts))
 	for _, a := range s.accounts {
-		if a.Disabled {
+		if !a.usable() {
 			continue
 		}
 		rt := s.runtime[a.ID]
@@ -845,7 +868,7 @@ func (s *Store) isAvailable(id string) bool {
 
 func (s *Store) availableLocked(a *Account, now time.Time) bool {
 	rt := s.runtime[a.ID]
-	return !a.Disabled && (rt == nil || !now.Before(rt.cooldownUntil))
+	return a.usable() && (rt == nil || !now.Before(rt.cooldownUntil))
 }
 
 // NextAvailable reports the earliest moment an enabled account is out of
@@ -855,7 +878,7 @@ func (s *Store) NextAvailable() (at time.Time, ok bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, a := range s.accounts {
-		if a.Disabled {
+		if !a.usable() {
 			continue
 		}
 		var until time.Time
@@ -871,6 +894,19 @@ func (s *Store) NextAvailable() (at time.Time, ok bool) {
 
 // EnsureFresh returns a specific account with a valid token (optionally forcing refresh).
 func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account, error) {
+	return s.ensureFresh(ctx, id, force, "")
+}
+
+// RefreshRejected renews an account's token after Quick refused rejected, the
+// access token the failed request carried. When the account already holds a
+// newer, still valid token because a concurrent request refreshed it first,
+// that token is returned and no second refresh runs: a burst of 401s from one
+// stale token costs one sign-in call, not one per request.
+func (s *Store) RefreshRejected(ctx context.Context, id, rejected string) (Account, error) {
+	return s.ensureFresh(ctx, id, true, rejected)
+}
+
+func (s *Store) ensureFresh(ctx context.Context, id string, force bool, rejected string) (Account, error) {
 	s.mu.RLock()
 	var acct *Account
 	var rt *accountRuntime
@@ -888,6 +924,9 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	snap := *acct
 	s.mu.RUnlock()
 
+	if snap.AuthState != "" {
+		return Account{}, authStateError(snap)
+	}
 	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(time.Duration(s.refreshLead.Load()))) {
 		return snap, nil
 	}
@@ -896,22 +935,25 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
-	// Re-check after acquiring per-account refresh lock.
+	// Re-check after acquiring per-account refresh lock: a refresh that ran
+	// while this call waited may already have renewed the token, or marked
+	// the account revoked.
 	s.mu.RLock()
-	acct = nil
-	for _, a := range s.accounts {
-		if a.ID == id {
-			acct = a
-			break
-		}
-	}
-	if acct == nil {
+	live := s.accountLocked(id)
+	if live == nil {
 		s.mu.RUnlock()
 		return Account{}, fmt.Errorf("account %q removed during refresh", id)
 	}
-	snap = *acct
+	snap = *live
 	s.mu.RUnlock()
+	if snap.AuthState != "" {
+		return Account{}, authStateError(snap)
+	}
 	if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(time.Duration(s.refreshLead.Load()))) {
+		return snap, nil
+	}
+	if rejected != "" && snap.AccessToken != "" && snap.AccessToken != rejected &&
+		time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(30*time.Second)) {
 		return snap, nil
 	}
 
@@ -929,9 +971,23 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	refreshed, err := s.doOIDCRefresh(rctx, snap)
 	cancel()
 	if err != nil {
+		var refusal *RefreshError
+		state := ""
+		if errors.As(err, &refusal) {
+			state = refusal.State()
+		}
 		s.mu.Lock()
 		if curRT, ok := s.runtime[id]; ok {
 			curRT.lastError = err.Error()
+		}
+		// A refusal of credentials an import replaced meanwhile says nothing
+		// about the new ones.
+		if cur := s.accountLocked(id); state != "" && cur != nil && sameCredentials(cur, snap) {
+			cur.AuthState = state
+			if saveErr := s.persistLocked(cur); saveErr != nil {
+				log.Printf("[auth] WARNING: %s is %s but the accounts file could not record it: %v", id, state, saveErr)
+			}
+			log.Printf("[auth] account %s is %s (%v); out of the pool until it is signed in again or re-enabled", id, state, err)
 		}
 		s.mu.Unlock()
 		// If token isn't actually expired yet and this was a proactive refresh, still serve current token.
@@ -943,37 +999,66 @@ func (s *Store) EnsureFresh(ctx context.Context, id string, force bool) (Account
 	}
 
 	s.mu.Lock()
-	// Re-resolve pointer in case Reload replaced the slice while OIDC HTTP was in-flight.
-	var liveAcct *Account
-	for _, a := range s.accounts {
-		if a.ID == id {
-			liveAcct = a
-			break
-		}
-	}
+	// Re-resolve the account in case Reload replaced the slice while OIDC HTTP was in-flight.
+	cur := s.accountLocked(id)
 	out := refreshed
 	var persistErr error
-	if liveAcct != nil {
-		liveAcct.AccessToken = refreshed.AccessToken
-		liveAcct.AccessTokenExpiry = refreshed.AccessTokenExpiry
-		if refreshed.RefreshToken != "" {
-			liveAcct.RefreshToken = refreshed.RefreshToken
+	replaced := false
+	if cur != nil {
+		out = *cur
+		if sameCredentials(cur, snap) {
+			cur.AccessToken = refreshed.AccessToken
+			cur.AccessTokenExpiry = refreshed.AccessTokenExpiry
+			if refreshed.RefreshToken != "" {
+				cur.RefreshToken = refreshed.RefreshToken
+			}
+			if curRT, ok := s.runtime[id]; ok {
+				curRT.lastError = ""
+			}
+			out = *cur
+			persistErr = s.persistLocked(cur)
+		} else {
+			// An import replaced the credentials during the call; the old
+			// refresh token's result must not overwrite the new login.
+			replaced = true
 		}
-		if curRT, ok := s.runtime[id]; ok {
-			curRT.lastError = ""
-		}
-		out = *liveAcct
-		persistErr = s.persistLocked(liveAcct)
 	}
 	s.mu.Unlock()
 
-	if persistErr != nil {
+	switch {
+	case replaced:
+		log.Printf("[auth] credentials of %s were replaced while its token refresh ran; dropped the refresh result", id)
+	case persistErr != nil:
 		log.Printf("[auth] WARNING: refreshed %s in memory but failed to persist accounts file: %v", id, persistErr)
-	} else if liveAcct != nil {
+	case cur != nil:
 		log.Printf("[auth] refreshed access token for %s (expires_in=%ds, rotated=%v)",
 			id, int64(out.AccessTokenExpiry)-time.Now().Unix(), refreshed.RefreshToken != "" && refreshed.RefreshToken != snap.RefreshToken)
 	}
 	return out, nil
+}
+
+// accountLocked finds an account by ID; the caller holds s.mu.
+func (s *Store) accountLocked(id string) *Account {
+	for _, a := range s.accounts {
+		if a.ID == id {
+			return a
+		}
+	}
+	return nil
+}
+
+// sameCredentials reports whether a still holds the credentials that b was
+// read with, that is, no import replaced them since.
+func sameCredentials(a *Account, b Account) bool {
+	return a.ClientID == b.ClientID && a.ClientSecret == b.ClientSecret && a.RefreshToken == b.RefreshToken
+}
+
+// usable reports whether the pool may route to the account: it is enabled and
+// its refresh token has not been refused for good.
+func (a *Account) usable() bool { return !a.Disabled && a.AuthState == "" }
+
+func authStateError(a Account) error {
+	return fmt.Errorf("account %s is %s and out of the pool: sign it in again or re-enable it", a.ID, a.AuthState)
 }
 
 // refreshTimeout bounds one OIDC token refresh, detached from the request
@@ -1032,12 +1117,46 @@ func (s *Store) NoteSuccess(id string) {
 	defer s.mu.Unlock()
 	if rt, ok := s.runtime[id]; ok {
 		rt.rateStreak = 0
+		rt.authStreak = 0
 		rt.lastError = ""
 		rt.turns++
 		if !time.Now().Before(rt.cooldownUntil) {
 			rt.cooldownKind = ""
 		}
 	}
+}
+
+// authCooldowns is how long an account rests after its first, second and
+// further rejections of a freshly refreshed token without a clean turn between.
+var authCooldowns = [...]time.Duration{2 * time.Minute, 10 * time.Minute, 30 * time.Minute}
+
+// authRejectWindow is the span in which rejections count once: requests that
+// were in flight together all see the same refusal.
+const authRejectWindow = 5 * time.Second
+
+// NoteAuthRejected records that Quick refused a token that had just been
+// refreshed, and cools the account down for longer with each repeat, so one
+// that keeps failing stops costing every request a refresh and a retry. It
+// returns the cooldown applied.
+func (s *Store) NoteAuthRejected(id string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rt, ok := s.runtime[id]
+	if !ok {
+		return 0
+	}
+	now := time.Now()
+	if rt.authStreak == 0 || now.Sub(rt.authAt) >= authRejectWindow {
+		rt.authStreak++
+		rt.authAt = now
+	}
+	d := authCooldowns[min(rt.authStreak, len(authCooldowns))-1]
+	if until := now.Add(d); until.After(rt.cooldownUntil) {
+		rt.cooldownUntil = until
+		rt.cooldownKind = CooldownAuthFailed
+	}
+	rt.lastError = "quick rejected the refreshed token"
+	return d
 }
 
 // ResetCooldown clears active cooldowns for one account, or all accounts when id == "".
@@ -1297,7 +1416,7 @@ func (s *Store) StartBackgroundRefresher(ctx context.Context) {
 				s.mu.RLock()
 				ids := make([]string, 0, len(s.accounts))
 				for _, a := range s.accounts {
-					if !a.Disabled {
+					if a.usable() {
 						ids = append(ids, a.ID)
 					}
 				}
@@ -1390,7 +1509,7 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 		if msg == "" {
 			msg = fmt.Sprintf("http %d", resp.StatusCode)
 		}
-		return Account{}, fmt.Errorf("sso-oidc token refresh failed (%d): %s", resp.StatusCode, msg)
+		return Account{}, &RefreshError{Status: resp.StatusCode, Code: parsed.Error, Msg: msg}
 	}
 	if parsed.AccessToken == "" {
 		return Account{}, errors.New("sso-oidc returned empty accessToken")
@@ -1417,4 +1536,40 @@ func (s *Store) persistLocked(a *Account) error {
 	}
 	s.files[a.ID] = name
 	return nil
+}
+
+// RefreshError is a token refresh the sign-in service refused.
+type RefreshError struct {
+	Status int
+	// Code is the service's error code ("invalid_grant"), if it sent one.
+	Code string
+	Msg  string
+}
+
+func (e *RefreshError) Error() string {
+	return fmt.Sprintf("sso-oidc token refresh failed (%d): %s", e.Status, e.Msg)
+}
+
+// revokedCodes are the error codes of a refresh token that cannot work again.
+var revokedCodes = map[string]bool{
+	"invalid_grant": true, "invalid_client": true, "unauthorized_client": true,
+	"expired_token": true, "access_denied": true,
+}
+
+// State returns the auth state the refusal proves (AuthRevoked or
+// AuthSuspended), or "" when it may pass: a throttle, a server error or any
+// answer that does not name the credentials.
+func (e *RefreshError) State() string {
+	if e.Status < 400 || e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout {
+		return ""
+	}
+	text := strings.ToLower(e.Code + " " + e.Msg)
+	if e.Status == http.StatusForbidden && (strings.Contains(text, "sso-oauth:createtoken") ||
+		strings.Contains(text, "suspended") || strings.Contains(text, "on hold")) {
+		return AuthSuspended
+	}
+	if revokedCodes[strings.ToLower(e.Code)] || strings.Contains(text, "invalid refresh token") {
+		return AuthRevoked
+	}
+	return ""
 }

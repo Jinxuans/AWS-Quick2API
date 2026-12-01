@@ -133,7 +133,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 		if errors.As(err, &authErr) {
 			log.Printf("[chat] auth error on account=%s req=%s; forcing refresh", acct.ID, req)
 			s.manager.InvalidateConn(acct.ID)
-			refreshed, refreshErr := s.store.EnsureFresh(ctx, acct.ID, true)
+			refreshed, refreshErr := s.store.RefreshRejected(ctx, acct.ID, acct.AccessToken)
 			if refreshErr != nil {
 				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
 				return acct, nil, refreshErr
@@ -143,6 +143,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 		}
 		return acct, nil, err
 	}
+	s.store.NoteAuthRejected(acct.ID)
 	return acct, nil, &quick.AuthError{Status: http.StatusUnauthorized, Msg: "Quick cloud rejected the refreshed token"}
 }
 

@@ -158,8 +158,12 @@ func (s *Server) pumpTurn(
 					code = "context_length_exceeded"
 				}
 				if !sink.Emitted() {
-					if code == "auth_error" && canRetryAuth {
-						return retryDirective{kind: "auth_refresh", status: code, errMsg: event.ErrorMsg}
+					if code == "auth_error" {
+						if canRetryAuth {
+							return retryDirective{kind: "auth_refresh", status: code, errMsg: event.ErrorMsg}
+						}
+						// Quick refused a token refreshed moments ago.
+						s.store.NoteAuthRejected(acct.ID)
 					}
 					if event.Retryable {
 						switch {
@@ -425,7 +429,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			retriedAuth = true
 			s.manager.InvalidateConn(acct.ID)
 			log.Printf("[chat] upstream auth error account=%s req=%s; forcing token refresh and retrying once", acct.ID, id)
-			if _, refreshErr := s.store.EnsureFresh(r.Context(), acct.ID, true); refreshErr != nil {
+			if _, refreshErr := s.store.RefreshRejected(r.Context(), acct.ID, acct.AccessToken); refreshErr != nil {
 				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
 				tried[acct.ID] = true
 				lastRotateErr = refreshErr.Error()

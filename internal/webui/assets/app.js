@@ -295,6 +295,7 @@
 
   function accountStateBadge(acct) {
     if (acct.disabled) return { cls: "pill-muted", text: "已禁用", cd: 0 };
+    if (acct.auth_state) return { cls: "pill-err", text: acct.auth_state === "suspended" ? "账号被封" : "需重新授权", cd: 0 };
     const cd = liveCooldownRemaining(acct);
     if (cd > 0) {
       const isSevere = acct.cooldown_kind === "monthly_quota" || acct.cooldown_kind === "subscription_expired" || acct.cooldown_kind === "auth_failed";
