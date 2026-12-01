@@ -398,6 +398,16 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		return
 	}
 
+	// A repeated short request is answered from memory while an account could
+	// serve it. Without one the request goes on, so its real error shows.
+	cacheKey, cacheable := s.replyCacheKey(opts)
+	if cacheable && s.store.HasAvailable() {
+		if hit := s.replies.Lookup(cacheKey); hit.Hit {
+			s.serveCachedReply(w, r, opts, rl, id, created, out, hit.Reply)
+			return
+		}
+	}
+
 	tried := make(map[string]bool)
 	maxRotate := s.store.AccountCount()
 	if maxRotate < 1 {
@@ -477,7 +487,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		// A response names the model that served it (see servedModels); a
 		// JSON sink replaces this with the turn's own report.
 		model := s.served.lookup(acct.ID, opts.target.AgentMode, opts.modelEcho)
-		sink := retryAfterSink{turnSink: opts.newSink(out, id, created, model), s: s, out: out}
+		var sink turnSink = retryAfterSink{turnSink: opts.newSink(out, id, created, model), s: s, out: out}
+		var recorder *replyRecorder
+		if cacheable {
+			recorder = &replyRecorder{turnSink: sink}
+			sink = recorder
+		}
 		directive := s.pumpTurn(turnCtx, cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
 		cancel()
 		rl.attemptDone(directive)
@@ -525,6 +540,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
+			if recorder != nil {
+				s.learnReply(cacheKey, recorder, directive.status)
+			}
 			rl.end(r.Context(), turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg})
 			return
 		}

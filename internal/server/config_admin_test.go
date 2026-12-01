@@ -237,6 +237,54 @@ func TestConfigPasswordChangeSignsOutOtherSessions(t *testing.T) {
 	}
 }
 
+// The warm spare and reply cache keys show up on the settings page with a
+// description although config.yaml does not mention them; saving one writes
+// it into the file and applies it at once, and a bad value is refused.
+func TestConfigPageListsAndAppliesTheCacheAndSpareKeys(t *testing.T) {
+	srv, path := newConfigServer(t)
+	cookie := adminCookie(t, srv)
+	code, view := adminCall(t, srv, cookie, http.MethodGet, "/admin/config", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET: %d %v", code, view)
+	}
+	for _, key := range []string{"warm_spare_sec", "warm_spare_max", "reply_cache_sec", "reply_cache_probe_sec", "reply_cache_variants", "reply_cache_max_chars", "reply_cache_entries"} {
+		field := configField(view, key)
+		if field == nil {
+			t.Fatalf("%s is missing from the settings page", key)
+		}
+		if field["type"] != "int" || field["apply"] != "hot" || field["in_file"] != false {
+			t.Fatalf("%s view = %v, want a hot int shown with its default", key, field)
+		}
+		if comment, _ := field["comment"].(string); comment == "" {
+			t.Fatalf("%s has no description on the settings page", key)
+		}
+	}
+
+	hash := configHash(t, srv, cookie)
+	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"reply_cache_sec": 3600, "warm_spare_max": 2},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT: %d %v", code, change)
+	}
+	if !srv.replies.Enabled() || srv.conf().WarmSpareMax != 2 {
+		t.Fatalf("not applied: cache on=%v, warm_spare_max=%d", srv.replies.Enabled(), srv.conf().WarmSpareMax)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "reply_cache_sec: 3600") || !strings.Contains(string(data), "warm_spare_max: 2") {
+		t.Fatalf("the file does not carry the new values:\n%s", data)
+	}
+
+	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": configHash(t, srv, cookie), "values": map[string]any{"warm_spare_max": -1},
+	}); code != http.StatusBadRequest {
+		t.Fatalf("a negative warm_spare_max: %d %v", code, body)
+	}
+	if srv.conf().WarmSpareMax != 2 {
+		t.Fatal("a refused edit must leave the running value alone")
+	}
+}
+
 func loginCode(srv *Server, password string) int {
 	req := httptest.NewRequest(http.MethodPost, "/admin/auth/login", strings.NewReader(`{"username":"root","password":"`+password+`"}`))
 	w := httptest.NewRecorder()

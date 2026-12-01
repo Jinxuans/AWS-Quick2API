@@ -22,6 +22,7 @@ import (
 	"quick2api/internal/models"
 	"quick2api/internal/netproxy"
 	"quick2api/internal/quick"
+	"quick2api/internal/replycache"
 	"quick2api/internal/telemetry"
 	"quick2api/internal/webui"
 )
@@ -54,6 +55,8 @@ type Server struct {
 	configMu   sync.Mutex
 	// update is the console's self-update state (update.go).
 	update updateState
+	// replies answers repeated short requests from memory (replycache.go).
+	replies *replycache.Cache
 }
 
 // New creates a configured HTTP handler.
@@ -71,9 +74,11 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		mux:        http.NewServeMux(),
 		probeURL:   "https://api.ipify.org?format=json",
 		skillSweep: newCloudSkillsQueue(),
+		replies:    replycache.New(),
 		configPath: "config.yaml",
 	}
 	s.cfg.Store(&cfg)
+	s.applyReplyCache(cfg)
 	s.update.restart = make(chan struct{})
 	s.setConcurrency(cfg.MaxConcurrentTurn)
 	uiHandler := webui.Handler()

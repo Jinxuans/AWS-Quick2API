@@ -173,6 +173,8 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.manager.SetWarmSpare(next.WarmSpare())
 		case "warm_spare_max":
 			s.manager.SetWarmSpareMax(next.WarmSpareMax)
+		case "reply_cache_sec", "reply_cache_probe_sec", "reply_cache_variants", "reply_cache_entries":
+			s.applyReplyCache(next)
 		case "quota_stop_percent":
 			s.store.SetQuotaStopPercent(next.QuotaStopPercent)
 		case "quota_refresh_sec":
@@ -317,6 +319,9 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 			continue
 		}
 		comment, inFile := comments[f.Key]
+		if comment == "" {
+			comment = config.DefaultComment(f.Key)
+		}
 		view := configFieldView{
 			Key: f.Key, Type: f.Kind, Value: file.Get(f.Key), Apply: applyClass(f.Key),
 			InFile: inFile, LockedBy: locked[f.Key], Comment: comment,
