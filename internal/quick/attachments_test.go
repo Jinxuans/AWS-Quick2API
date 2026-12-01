@@ -175,3 +175,21 @@ func TestUploadImagesServiceFailureIsNotTheCallersFault(t *testing.T) {
 		t.Fatalf("err = %v, want a service error that is not a 400", err)
 	}
 }
+
+func TestUploadImagesSendsDocumentsUnconverted(t *testing.T) {
+	srv, seen := quickUploadServer(t, false)
+	c := uploadConversation(t, srv)
+	pdf, _ := chat.FileFromData(1, "report.pdf", "data:application/pdf;base64,JVBERi0xLjQKZmFrZQ==")
+	other, _ := chat.FileFromData(2, "report.pdf", "data:application/pdf;base64,JVBERi0xLjQKb3RoZXI=")
+	notes, _ := chat.FileFromData(3, "notes.txt", "data:text/plain;base64,aGVsbG8gdG9rZW4K")
+	attachments, failed, err := c.uploadImages(context.Background(), []chat.Image{pdf, other, notes})
+	if err != nil || len(failed) != 0 || len(attachments) != 3 {
+		t.Fatalf("attachments=%v failed=%v err=%v", attachments, failed, err)
+	}
+	if strings.Join(seen.types, ",") != "application/pdf,application/pdf,text/plain" {
+		t.Errorf("types = %v", seen.types)
+	}
+	if seen.names[0] != "report.pdf" || seen.names[1] == "report.pdf" || !strings.HasSuffix(seen.names[1], "-report.pdf") || seen.names[2] != "notes.txt" {
+		t.Errorf("names = %v, want same-named files kept apart", seen.names)
+	}
+}

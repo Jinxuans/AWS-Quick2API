@@ -401,7 +401,16 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			// Reasoning is not replayable through Quick's transport, and the
 			// signatures this gateway emits carry no upstream state.
 		case "document":
-			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+			file, isFile, ok := anthropicFile(rawBlock, imageIndex)
+			switch {
+			case !isFile:
+				out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+			case !ok:
+				return nil, nil, chat.ErrUnreadableFile
+			default:
+				images = append(images, file)
+				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(file)})
+			}
 		case "search_result":
 			if text := anthropicSearchResultText(rawBlock); text != "" {
 				out = append(out, chat.Block{Type: "text", Text: text})
@@ -495,7 +504,15 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 			}
 			out = append(out, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
 		case "document":
-			out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+			file, isFile, ok := anthropicFile(rawBlock, imageIndex)
+			switch {
+			case !isFile:
+				out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
+			case !ok:
+				out = append(out, chat.Block{Type: "text", Text: "[unreadable document omitted]"})
+			default:
+				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(file), Image: &file})
+			}
 		case "search_result":
 			if text := anthropicSearchResultText(rawBlock); text != "" {
 				out = append(out, chat.Block{Type: "text", Text: text})
@@ -542,9 +559,38 @@ func anthropicSearchResultText(raw json.RawMessage) string {
 	return header + "]\n" + strings.Join(body, "\n") + "\n"
 }
 
+// anthropicFile reads a document block whose source is base64 data or a URL
+// into a file to upload. isFile is false for the other sources (plain text and
+// text blocks), which anthropicDocumentText inlines.
+func anthropicFile(raw json.RawMessage, index *int) (file chat.Image, isFile, ok bool) {
+	var block struct {
+		Title  string `json:"title"`
+		Source struct {
+			Type      string `json:"type"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+			URL       string `json:"url"`
+		} `json:"source"`
+	}
+	if json.Unmarshal(raw, &block) != nil {
+		return chat.Image{}, false, false
+	}
+	switch block.Source.Type {
+	case "base64":
+		*index++
+		file, ok = chat.FileFromData(*index, block.Title, "data:"+block.Source.MediaType+";base64,"+block.Source.Data)
+		return file, true, ok
+	case "url":
+		*index++
+		file, ok = chat.FileFromURL(*index, block.Title, block.Source.URL)
+		return file, true, ok
+	}
+	return chat.Image{}, false, false
+}
+
 // anthropicDocumentText renders a document whose source is plain text or text
-// blocks; PDFs and file references cannot be read by Quick cloud, so they keep
-// a placeholder.
+// blocks; any other source is a placeholder, as is a document the
+// caller's request leaves without readable text.
 func anthropicDocumentText(raw json.RawMessage) string {
 	var block struct {
 		Title  string `json:"title"`

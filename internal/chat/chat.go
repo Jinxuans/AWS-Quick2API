@@ -62,12 +62,16 @@ type ToolChoice struct {
 	Name string
 }
 
-// Image is one attachment extracted from the current turn.
+// Image is one attachment extracted from the current turn. File marks a
+// document (PDF, text, ...) rather than a picture: it uploads as it is, and the
+// image-only checks and conversions do not apply to it. The "image" message
+// block that stands for it in a conversation covers both.
 type Image struct {
 	Name     string
 	MimeType string
 	Data     []byte
 	URL      string
+	File     bool
 }
 
 // ErrUnreadableImage is a message image that is neither base64 image data nor

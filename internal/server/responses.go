@@ -404,6 +404,8 @@ func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []cha
 			ImageURL json.RawMessage `json:"image_url"`
 			URL      string          `json:"url"`
 			Filename string          `json:"filename"`
+			FileData string          `json:"file_data"`
+			FileURL  string          `json:"file_url"`
 		}
 		if err := json.Unmarshal(rawPart, &part); err != nil {
 			continue
@@ -426,14 +428,25 @@ func responsesContent(raw json.RawMessage, imageIndex *int) ([]chat.Block, []cha
 			images = append(images, image)
 			blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(image)})
 		case "input_file":
-			name := part.Filename
-			if name == "" {
-				name = "file"
+			file, ok := responsesFile(part.Filename, part.FileData, part.FileURL, imageIndex)
+			if !ok {
+				return nil, nil, chat.ErrUnreadableFile
 			}
-			blocks = append(blocks, chat.Block{Type: "text", Text: "[file omitted: Quick cloud cannot read " + name + "]"})
+			images = append(images, file)
+			blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(file)})
 		}
 	}
 	return blocks, images, nil
+}
+
+// responsesFile reads an input_file part: file_data (a data URL or bare base64)
+// or file_url. A file_id names a file uploaded to OpenAI, which cannot be read.
+func responsesFile(name, fileData, fileURL string, index *int) (chat.Image, bool) {
+	*index++
+	if fileData != "" {
+		return chat.FileFromData(*index, name, fileData)
+	}
+	return chat.FileFromURL(*index, name, fileURL)
 }
 
 func responsesImageURL(raw json.RawMessage, fallback string) string {
@@ -495,6 +508,9 @@ func responsesOutput(raw json.RawMessage, imageIndex *int) []chat.Block {
 		Text     string          `json:"text"`
 		ImageURL json.RawMessage `json:"image_url"`
 		URL      string          `json:"url"`
+		Filename string          `json:"filename"`
+		FileData string          `json:"file_data"`
+		FileURL  string          `json:"file_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil
@@ -510,6 +526,12 @@ func responsesOutput(raw json.RawMessage, imageIndex *int) []chat.Block {
 				continue
 			}
 			blocks = append(blocks, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+		case "input_file":
+			if file, ok := responsesFile(part.Filename, part.FileData, part.FileURL, imageIndex); ok {
+				blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(file), Image: &file})
+				continue
+			}
+			blocks = append(blocks, chat.Block{Type: "text", Text: "[unreadable file omitted]"})
 		default:
 			blocks = append(blocks, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
 		}

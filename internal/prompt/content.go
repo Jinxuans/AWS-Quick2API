@@ -37,6 +37,13 @@ func ExtractMessageContent(raw json.RawMessage) (string, []chat.Image, error) {
 			continue
 		case "image_url", "input_image":
 			url = extractImageURL(part.ImageURL, part.URL)
+		case "file", "input_file":
+			file, ok := filePart(part, len(images))
+			if !ok {
+				return "", nil, chat.ErrUnreadableFile
+			}
+			images = append(images, file)
+			continue
 		case "image":
 			switch {
 			case part.Source == nil:
@@ -61,12 +68,38 @@ func ExtractMessageContent(raw json.RawMessage) (string, []chat.Image, error) {
 	return strings.Join(texts, "\n"), images, nil
 }
 
+// fileFields are the fields of a file part: file_data is a data URL or bare
+// base64, file_url an http(s) URL, file_id a reference to a file uploaded to
+// OpenAI, which this gateway cannot resolve.
+type fileFields struct {
+	FileData string `json:"file_data,omitempty"`
+	FileURL  string `json:"file_url,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
+func filePart(part contentPart, index int) (chat.Image, bool) {
+	fields := part.fileFields
+	if part.File != nil {
+		fields = *part.File
+	}
+	switch {
+	case fields.FileData != "":
+		return chat.FileFromData(index+1, fields.Filename, fields.FileData)
+	case fields.FileURL != "":
+		return chat.FileFromURL(index+1, fields.Filename, fields.FileURL)
+	}
+	return chat.Image{}, false
+}
+
 type contentPart struct {
 	Type     string          `json:"type"`
 	Text     string          `json:"text,omitempty"`
 	URL      string          `json:"url,omitempty"`
 	ImageURL json.RawMessage `json:"image_url,omitempty"`
-	Source   *struct {
+	File     *fileFields     `json:"file,omitempty"`
+	fileFields
+	Source *struct {
 		Type      string `json:"type,omitempty"`
 		MediaType string `json:"media_type,omitempty"`
 		Data      string `json:"data,omitempty"`

@@ -863,6 +863,7 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 	}
 	out := make([]Attachment, 0, len(images))
 	seen := make(map[string]bool, len(images))
+	names := make(map[string]bool, len(images))
 	var failed []string
 	var serviceErr error
 	for _, image := range images {
@@ -885,9 +886,16 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 		}
 		seen[key] = true
 		name := image.Name
-		if name != "" {
+		switch {
+		case name != "" && !image.File:
 			// The bytes may have been re-encoded; keep the name's extension in step.
 			name = strings.TrimSuffix(name, path.Ext(name)) + imageExtension(mimeType)
+		case image.File:
+			// Two files of one name would share a path in the session.
+			for names[name] {
+				name = key[:6] + "-" + name
+			}
+			names[name] = true
 		}
 		attachment, err := c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, name, mimeType, data)
 		if err != nil {
@@ -920,7 +928,7 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 // downloading remote URLs.
 func (c *conversation) imageBytes(ctx context.Context, image chat.Image) ([]byte, string, error) {
 	if len(image.Data) > 0 {
-		return uploadableImage(image.Data, image.MimeType)
+		return uploadableAttachment(image, image.Data, image.MimeType)
 	}
 	if image.URL == "" {
 		return nil, "", errors.New("image has no data")
@@ -942,5 +950,18 @@ func (c *conversation) imageBytes(ctx context.Context, image chat.Image) ([]byte
 	if mimeType == "" {
 		mimeType = response.Header.Get("Content-Type")
 	}
-	return uploadableImage(body, mimeType)
+	return uploadableAttachment(image, body, mimeType)
+}
+
+// uploadableAttachment prepares one attachment for upload. A picture is
+// converted to a type Quick accepts; a document goes up as it is, and Quick's
+// own list of file types decides.
+func uploadableAttachment(image chat.Image, data []byte, mimeType string) ([]byte, string, error) {
+	if !image.File {
+		return uploadableImage(data, mimeType)
+	}
+	if len(data) == 0 {
+		return nil, "", errors.New("file is empty")
+	}
+	return data, chat.NewFile(0, "", mimeType, data, "").MimeType, nil
 }

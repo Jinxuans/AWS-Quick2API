@@ -1254,21 +1254,28 @@ func fitToolResult(frame map[string]any, content []any) error {
 // failure is returned; other failures are reported to the model in the note.
 func (c *conversation) toolImageNote(ctx context.Context, image chat.Image) (string, error) {
 	data, mimeType, err := c.imageBytes(ctx, image)
+	kind, article, verb := "image", "an", "View"
+	if image.File {
+		kind, article, verb = "file", "a", "Read"
+	}
 	if err == nil {
 		sum := sha256.Sum256(data)
 		name := "tool-image-" + hex.EncodeToString(sum[:6]) + imageExtension(mimeType)
+		if image.File {
+			name = "tool-file-" + hex.EncodeToString(sum[:6]) + "-" + image.Name
+		}
 		var attachment Attachment
 		attachment, err = c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, name, mimeType, data)
 		if err == nil {
-			return fmt.Sprintf("[The tool returned an image (%s, %d bytes), saved at %s. View that file to see it.]", mimeType, len(data), attachment.Path), nil
+			return fmt.Sprintf("[The tool returned %s %s (%s, %d bytes), saved at %s. %s that file to see it.]", article, kind, mimeType, len(data), attachment.Path, verb), nil
 		}
 		var authErr *AuthError
 		if errors.As(err, &authErr) {
 			return "", err
 		}
 	}
-	log.Printf("[quick-ws] tool image warning %s: %v", c.logTag(), err)
-	return "[The tool returned an image that could not be delivered: " + err.Error() + "]", nil
+	log.Printf("[quick-ws] tool %s warning %s: %v", kind, c.logTag(), err)
+	return "[The tool returned " + article + " " + kind + " that could not be delivered: " + err.Error() + "]", nil
 }
 
 // imageExtension names a file for an image uploadableImage produced: PNG or JPEG.
