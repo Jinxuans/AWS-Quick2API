@@ -342,6 +342,20 @@ func readInnerFrame(ws *websocket.Conn) (map[string]any, error) {
 	return frame, nil
 }
 
+// frameWriteLocks holds one mutex per mock connection. A websocket allows one
+// writer at a time and the mock gateway writes from several goroutines (a
+// reply streaming, the answer to a stop, the reply to an edit), so every frame
+// goes through writeFrame instead of each caller taking a lock of its own.
+var frameWriteLocks sync.Map // *websocket.Conn -> *sync.Mutex
+
+func writeFrame(ws *websocket.Conn, frame []byte) error {
+	lock, _ := frameWriteLocks.LoadOrStore(ws, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	return ws.WriteMessage(websocket.BinaryMessage, frame)
+}
+
 func emitInnerFrame(ws *websocket.Conn, event map[string]any) error {
 	inner, err := json.Marshal(event)
 	if err != nil {
@@ -355,7 +369,7 @@ func emitInnerFrame(ws *websocket.Conn, event map[string]any) error {
 		":message-type": "event",
 		":event-type":   "rawOutputEvent",
 	}, outer)
-	return ws.WriteMessage(websocket.BinaryMessage, frame)
+	return writeFrame(ws, frame)
 }
 
 func newTestManager(t *testing.T, gatewayURL string) *Manager {
@@ -726,7 +740,7 @@ func emitRawInnerFrame(ws *websocket.Conn, inner string) error {
 		return err
 	}
 	frame := EncodeEventStreamMessage(map[string]string{":message-type": "event", ":event-type": "rawOutputEvent"}, outer)
-	return ws.WriteMessage(websocket.BinaryMessage, frame)
+	return writeFrame(ws, frame)
 }
 
 // The approval carries back what Quick needs to store the decision, in the
