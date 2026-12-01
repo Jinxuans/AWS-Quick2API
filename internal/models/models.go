@@ -186,14 +186,16 @@ func lookupExact(norm string) (ModelSpec, string, bool) {
 }
 
 // lookupFamily maps any name naming a Claude family (e.g. Anthropic clients'
-// "claude-opus-4-5") onto the tier serving it.
+// "claude-opus-4-5", or Claude Code's "claude-fable-5") onto the tier serving it.
 func lookupFamily(norm string) (ModelSpec, bool) {
 	switch {
 	case strings.Contains(norm, "haiku"):
 		return LookupCatalog("quick-fast")
 	case strings.Contains(norm, "sonnet"):
 		return LookupCatalog("quick-balanced")
-	case strings.Contains(norm, "opus"):
+	case strings.Contains(norm, "opus"), strings.Contains(norm, "fable"):
+		// Fable is Claude Code's top "toughest challenges" model; like Opus
+		// it takes the smart tier.
 		return LookupCatalog("quick-smart")
 	}
 	return ModelSpec{}, false

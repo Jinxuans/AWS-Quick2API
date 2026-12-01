@@ -25,6 +25,9 @@ func TestResolveModels(t *testing.T) {
 		{"quick-opus-5.5", "", true, "quick-smart", "off"},
 		{"[quick]-claude-opus-5-5", "medium", true, "quick-smart", "medium"},
 		{"claude-sonnet-5-5-high", "", true, "quick-balanced", "high"},
+		// Claude Code's Fable family (the gateway-provider id is claude-fable-5).
+		{"claude-fable-5", "", true, "quick-smart", "off"},
+		{"claude-fable-5-2", "high", true, "quick-smart", "high"},
 		{"[quick]-claude-opus-5.5(max)", "", true, "quick-smart", "max"},
 		// Efforts above the tier's ceiling are lowered to it.
 		{"quick-balanced", "max", true, "quick-balanced", "high"},
