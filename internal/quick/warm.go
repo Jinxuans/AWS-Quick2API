@@ -101,7 +101,10 @@ func (p *warmPool) dropClosedLocked() {
 }
 
 // liveLocked lists the accounts holding a spare that is still open, oldest
-// spare first.
+// spare first. Spares dialed in the same clock tick (the clock may be coarse)
+// are ordered by account id, so that "the oldest" names the same spare every
+// time it is asked: a cap that closes the oldest must close the one listed
+// first.
 func (p *warmPool) liveLocked() []string {
 	ids := make([]string, 0, len(p.spares))
 	for id, s := range p.spares {
@@ -109,7 +112,13 @@ func (p *warmPool) liveLocked() []string {
 			ids = append(ids, id)
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return p.spares[ids[i]].at.Before(p.spares[ids[j]].at) })
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := p.spares[ids[i]].at, p.spares[ids[j]].at
+		if !a.Equal(b) {
+			return a.Before(b)
+		}
+		return ids[i] < ids[j]
+	})
 	return ids
 }
 

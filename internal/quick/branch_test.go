@@ -147,7 +147,9 @@ func TestStoppedReplyKeptForBranch(t *testing.T) {
 		}
 		go func() {
 			defer close(streaming)
+			mu.Lock()
 			_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
+			mu.Unlock()
 			for range 200 {
 				select {
 				case <-stopped:
