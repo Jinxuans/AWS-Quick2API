@@ -5,7 +5,6 @@ import (
 	"log"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -273,6 +272,7 @@ func (m *Manager) takeSpare(ctx context.Context, acct auth.Account, req TurnRequ
 		conv.closeKeep("spare_register_failed")
 		return nil
 	}
+	conv.spareAge = time.Since(s.at)
 	return conv
 }
 
@@ -541,7 +541,9 @@ func (m *Manager) stopSpares() {
 	m.closeSpares("shutdown")
 }
 
-// markWarm notes in a route's detail that its socket was a spare.
-func markWarm(route *Route) {
-	route.Detail = strings.TrimSpace(route.Detail + " warm_spare")
+// markWarm notes on a route that its socket was a spare, and for how long the
+// spare had been waiting: the dial the conversation did not have to make.
+func markWarm(route *Route, conv *conversation) {
+	route.Warm = true
+	route.SpareAge = conv.spareAge
 }

@@ -81,6 +81,10 @@ type Route struct {
 	// the previous account for "account_changed", why the dormant session was
 	// unusable for "reattach_failed".
 	Detail string
+	// Warm reports that the turn ran on a spare socket dialed ahead of time,
+	// so it skipped the dial; SpareAge is how long that socket had waited.
+	Warm     bool
+	SpareAge time.Duration
 	// Imported is the number of history messages imported.
 	Imported int
 	// Thread is the cloud session the turn runs on; "" when none opened.
@@ -213,7 +217,7 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	// A spare socket of the account, dialed ahead of time, replaces the dial.
 	conv := m.takeSpare(ctx, acct, req)
 	if conv != nil {
-		markWarm(&route)
+		markWarm(&route, conv)
 	} else {
 		var err error
 		if conv, err = m.dial(ctx, acct, req, dialOptions{}); err != nil {

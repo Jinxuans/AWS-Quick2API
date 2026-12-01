@@ -240,6 +240,9 @@ type conversation struct {
 	// noiseDropped counts status-only batches readLoop dropped while no
 	// reader drained the queue.
 	noiseDropped atomic.Int64
+	// spareAge is how long the socket waited as a spare before a conversation
+	// took it; 0 for a socket dialed for its own conversation.
+	spareAge time.Duration
 }
 
 // dialOptions qualify a conversation dial.

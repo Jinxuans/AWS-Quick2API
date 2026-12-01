@@ -86,15 +86,15 @@ func TestWarmSpareServesTheNextNewConversation(t *testing.T) {
 	}
 
 	route, _ := runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("first")}, nil))
-	if route.Path != "new" || strings.Contains(route.Detail, "warm_spare") {
+	if route.Path != "new" || route.Warm || route.SpareAge != 0 {
 		t.Fatalf("first turn: path %q detail %q, want a cold new conversation", route.Path, route.Detail)
 	}
 	waitUntil(t, "the spare", func() bool { return spareOf(manager, "a1") != nil })
 	spare := spareOf(manager, "a1")
 
 	route, _ = runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("second")}, nil))
-	if route.Path != "new" || !strings.Contains(route.Detail, "warm_spare") {
-		t.Fatalf("second turn: path %q detail %q, want the spare to serve it", route.Path, route.Detail)
+	if route.Path != "new" || !route.Warm || route.SpareAge <= 0 || route.Detail != "" {
+		t.Fatalf("second turn: %+v, want the spare to serve it, with its age, and nothing but the flag to say so", route)
 	}
 	mu.Lock()
 	got := messageOutposts[len(messageOutposts)-1]
@@ -141,8 +141,8 @@ func TestWarmSpareRegistersToolsWhenTaken(t *testing.T) {
 
 	tools := []chat.Tool{{Name: "read_file", Description: "Read a file", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}}
 	route, events := runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("please read a.go")}, tools))
-	if !strings.Contains(route.Detail, "warm_spare") {
-		t.Fatalf("detail %q, want the spare to serve the tool turn", route.Detail)
+	if !route.Warm {
+		t.Fatalf("route %+v, want the spare to serve the tool turn", route)
 	}
 	called := false
 	for _, event := range events {
@@ -174,7 +174,7 @@ func TestWarmSpareThatDiedFallsBackToADial(t *testing.T) {
 	waitUntil(t, "the spare to notice", func() bool { return spare.closed.Load() })
 
 	route, _ := runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("second")}, nil))
-	if route.Path != "new" || strings.Contains(route.Detail, "warm_spare") || route.Thread == spare.thread {
+	if route.Path != "new" || route.Warm || route.Thread == spare.thread {
 		t.Fatalf("route %+v, want a fresh dial, not the dead spare", route)
 	}
 }
@@ -190,7 +190,7 @@ func TestWarmSpareIsNotUsedForAnotherSurface(t *testing.T) {
 	other := toolTurn([]chat.Message{userText("second")}, nil)
 	other.SurfaceType = "QUICK_WORK_DESKTOP_MAC"
 	route, _ := runWarmTurn(t, manager, gateway.srv.URL, other)
-	if strings.Contains(route.Detail, "warm_spare") || route.Thread == spare.thread {
+	if route.Warm || route.Thread == spare.thread {
 		t.Fatalf("route %+v, want a dial for the other surface", route)
 	}
 	if !spare.closed.Load() {
@@ -214,7 +214,7 @@ func TestWarmSpareWithAStrayFrameIsNotUsed(t *testing.T) {
 	waitUntil(t, "the frames to arrive", func() bool { return len(spare.batches) >= 2 })
 
 	route, _ := runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("second")}, nil))
-	if strings.Contains(route.Detail, "warm_spare") || route.Thread == spare.thread {
+	if route.Warm || route.Thread == spare.thread {
 		t.Fatalf("route %+v, want a dial instead of the spare that saw a stray frame", route)
 	}
 }
