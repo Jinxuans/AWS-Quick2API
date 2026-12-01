@@ -11,14 +11,17 @@ import (
 // is no confident guess; omp then shows no prediction.
 const noPrediction = "NO_PREDICTION"
 
-// localReplyUsage is the usage a reply answered here reports. No model ran,
-// but it must not be zero: a gateway in front of this one (new-api and
-// similar) that receives no or zero usage counts the whole request with its
-// own tokenizer instead, billing a long conversation's full history for a
-// reply that cost nothing. One input token and the reply's few output tokens
-// keep that from happening.
-func localReplyUsage() *quick.TurnUsage {
-	return &quick.TurnUsage{InputTokens: 1, OutputTokens: 3, TotalTokens: 4}
+// localReplyUsage is the usage shown to the client for a reply answered here.
+// No model ran, but it must not be zero: a gateway in front of this one
+// (new-api and similar) that receives no or zero usage counts the whole
+// request with its own tokenizer instead, billing a long conversation's full
+// history for a reply that cost nothing. One input token keeps that from
+// happening; the output is the reply's estimated size, at least one token
+// (an empty reply is how "no suggestion" is answered). It goes to the client
+// only: the request log keeps Quick's own report, and nothing here was one.
+func localReplyUsage(reply string) *quick.TurnUsage {
+	out := max(1, estimateOutputTokens(len(reply)))
+	return &quick.TurnUsage{InputTokens: 1, OutputTokens: out, TotalTokens: 1 + out}
 }
 
 // composerPrediction reports omp's composer-prediction side-channel turn: the

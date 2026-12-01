@@ -389,11 +389,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		if reply != "" {
 			sink.Text(reply)
 		}
-		usage := localReplyUsage()
-		sink.Usage(usage)
+		sink.Usage(localReplyUsage(reply))
 		sink.Finish("stop")
+		// The log records no usage: it holds what Quick reported, and no model
+		// ran. The status and the note say why there is none.
 		rl.end(r.Context(), turnOutcome{status: "side_channel", httpStatus: http.StatusOK, finish: "stop",
-			usage: usage, errMsg: note + " answered locally, not sent to Quick"})
+			errMsg: note + " answered locally, not sent to Quick"})
 		return
 	}
 
