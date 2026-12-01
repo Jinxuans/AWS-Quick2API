@@ -117,6 +117,29 @@ go build -trimpath -ldflags="-s -w" -o quick2api ./cmd/quick2api
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o quick2api-linux-amd64 ./cmd/quick2api
 ```
 
+### 下载预编译版本
+
+仓库的 [Releases](https://github.com/Jinxuans/AWS-Quick2API/releases) 页面提供预编译的单文件程序，不需要安装 Go：
+
+| 系统 | 架构 | 文件 |
+| :--- | :--- | :--- |
+| Linux | amd64 / arm64 | `quick2api_<版本>_linux_<架构>.tar.gz` |
+| macOS | amd64（Intel）/ arm64（Apple 芯片） | `quick2api_<版本>_darwin_<架构>.tar.gz` |
+| Windows | amd64 / arm64 | `quick2api_<版本>_windows_<架构>.zip` |
+
+压缩包里有程序本身、`config.example.yaml`、`accounts.example.json`、`README.md`、`LICENSE` 和 `NOTICE`。`SHA256SUMS` 是所有压缩包的校验和，下载后可以用 `sha256sum -c SHA256SUMS` 核对。
+
+**发布新版本**：给要发布的提交打一个 `v` 开头的标签并推送，GitHub Actions 会先跑测试，通过后编译上面六个平台，生成校验和，并把它们挂到同名的 Release 上（说明文字由 GitHub 按提交自动生成）：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+- 标签格式是 `v1.2.3`；带后缀的如 `v1.2.3-rc1` 会作为预发布版本，不会成为“最新版本”。
+- 每次推送到 `main` 和每个 Pull Request 都会跑 `.github/workflows/ci.yml`：格式、编译、`go vet` 和全部测试。
+- 想重新生成某个已有版本的文件，在 Actions 页面手动运行 `release`，填入那个标签。
+
 ### 快速启动
 
 ```bash
