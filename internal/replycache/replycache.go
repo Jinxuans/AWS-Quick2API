@@ -202,13 +202,17 @@ func (c *Cache) Store(key, reply string) {
 	e.next = 0
 }
 
-// Forget drops the key, for a request that failed upstream when it was probed.
-func (c *Cache) Forget(key string) {
+// Forget drops the key, for a request that failed upstream when it was probed,
+// and reports whether there was an entry to drop.
+func (c *Cache) Forget(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.entries[key]; e != nil {
-		c.removeLocked(e)
+	e := c.entries[key]
+	if e == nil {
+		return false
 	}
+	c.removeLocked(e)
+	return true
 }
 
 func (c *Cache) removeLocked(e *entry) {
