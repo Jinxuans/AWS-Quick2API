@@ -132,8 +132,13 @@ type Manager struct {
 	liveConvs atomic.Int64
 	// preloadSeen records that Quick has confirmed a skill preload with
 	// aqe_preload_complete; only then is a fresh session that starts without
-	// one treated as a failed preload (tools.go: startPreloadWatch).
+	// one treated as a failed preload (tools.go: startPreloadWatch). A miss
+	// does not clear it.
 	preloadSeen atomic.Bool
+	// preloadMisses counts the first turns in a row that began without a
+	// confirmed preload; a confirmation resets it. The check stands down once
+	// it reaches preloadGiveUp.
+	preloadMisses atomic.Int32
 	// cleanup tracks background device removal after a conversation closes.
 	cleanup sync.WaitGroup
 

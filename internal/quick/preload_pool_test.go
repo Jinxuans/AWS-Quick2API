@@ -10,9 +10,10 @@ import (
 	"quick2api/internal/chat"
 )
 
-// A first turn Quick never confirmed the client tools for may be let through
-// once (the retry after a failed check), but its session must not be pooled:
-// reusing it would answer every later turn without the client tools.
+// Once the preload check stands down (preloadGiveUp misses in a row, as with a
+// Quick that stopped sending the confirmation), a first turn it lets through
+// without confirmed tools must not be pooled: reusing it would answer every
+// later turn without the client tools.
 func TestUnconfirmedToolSessionIsNotReused(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
@@ -43,11 +44,13 @@ func TestUnconfirmedToolSessionIsNotReused(t *testing.T) {
 		t.Fatalf("a confirmed preload must succeed: %s", code)
 	}
 	unconfirmed.Store(true)
-	if _, code := run(userText("miss")); code != "skill_preload_missing" {
-		t.Fatalf("first miss = %q, want skill_preload_missing", code)
+	for i := range preloadGiveUp {
+		if _, code := run(userText("miss")); code != "skill_preload_missing" {
+			t.Fatalf("miss %d = %q, want skill_preload_missing", i+1, code)
+		}
 	}
 	if _, code := run(userText("miss")); code != "" {
-		t.Fatalf("the retry after a miss is let through: %s", code)
+		t.Fatalf("after %d misses in a row the check stands down: %s", preloadGiveUp, code)
 	}
 	if route, _ := run(userText("miss"), assistantText("ok"), userText("next")); route.Path == "reuse" {
 		t.Fatalf("a session without a confirmed preload was reused: %+v", route)

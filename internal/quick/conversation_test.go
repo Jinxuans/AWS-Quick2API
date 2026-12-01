@@ -1455,9 +1455,11 @@ func TestConversationCutOffResponseIsNetworkFailure(t *testing.T) {
 }
 
 // Quick confirms the client tools' skill before a fresh session's model
-// starts. Once it has been seen doing so, a fresh session that starts without
-// the confirmation fails retryably; a miss suspends the check until the next
-// confirmation, so a Quick that stopped sending it costs one retry only.
+// starts. A fresh session that starts without the confirmation fails
+// retryably, and so does every retry that misses too: a miss does not switch
+// the check off (a retry answering in text without the tools did exactly that
+// on 2026-12-01). It stands down after preloadGiveUp misses in a row, and the
+// next confirmation arms it again.
 func TestConversationRetriesFreshSessionWithoutSkillPreload(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
@@ -1482,18 +1484,30 @@ func TestConversationRetriesFreshSessionWithoutSkillPreload(t *testing.T) {
 		}
 		return nil
 	}
+	wantMissing := func(text string) {
+		t.Helper()
+		failure := turnError(text)
+		if failure == nil || failure.ErrorCode != "skill_preload_missing" || !failure.Retryable {
+			t.Fatalf("%s: failure = %+v, want a retryable skill_preload_missing", text, failure)
+		}
+	}
 
 	if failure := turnError("confirmed"); failure != nil {
 		t.Fatalf("a confirmed preload must succeed: %+v", failure)
 	}
 	unconfirmed.Store(true)
-	failure := turnError("unconfirmed")
-	if failure == nil || failure.ErrorCode != "skill_preload_missing" || !failure.Retryable {
-		t.Fatalf("failure = %+v, want a retryable skill_preload_missing", failure)
+	for i := range preloadGiveUp {
+		wantMissing(fmt.Sprintf("unconfirmed %d", i))
 	}
-	if failure := turnError("unconfirmed again"); failure != nil {
-		t.Fatalf("after a miss the check waits for the next confirmation: %+v", failure)
+	if failure := turnError("after give-up"); failure != nil {
+		t.Fatalf("after %d misses in a row the check stands down: %+v", preloadGiveUp, failure)
 	}
+	unconfirmed.Store(false)
+	if failure := turnError("confirmed again"); failure != nil {
+		t.Fatalf("a confirmed preload must succeed: %+v", failure)
+	}
+	unconfirmed.Store(true)
+	wantMissing("unconfirmed after a confirmation")
 }
 
 // Quick's keepalives (and other sessions' status frames) are not progress: a
