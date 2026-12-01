@@ -127,11 +127,24 @@ func TestToOpenAIUsageIncludesCacheDetails(t *testing.T) {
 	if u.PromptTokens != 67410 || u.CompletionTokens != 25 || u.TotalTokens != 67435 {
 		t.Fatalf("unexpected usage totals: %+v", u)
 	}
-	if u.PromptTokensDetails == nil || u.PromptTokensDetails.CachedTokens != 66000 {
-		t.Fatalf("expected cached_tokens=66000, got %+v", u.PromptTokensDetails)
+	if u.PromptTokensDetails == nil || u.PromptTokensDetails.CachedTokens != 66000 || u.PromptTokensDetails.CacheCreationInputTokens != 1400 {
+		t.Fatalf("expected cached_tokens=66000 and cache_creation_input_tokens=1400 in the details, got %+v", u.PromptTokensDetails)
 	}
 	if u.CacheReadInputTokens != 66000 || u.PromptCacheHitTokens != 66000 || u.CacheCreationInputTokens != 1400 {
 		t.Fatalf("expected cache aliases populated, got %+v", u)
+	}
+}
+
+// A reply that only wrote the cache still reports its details: that is where
+// OpenAI-format billing looks for the write.
+func TestToOpenAIUsageDetailsForCacheWriteOnly(t *testing.T) {
+	u := toOpenAIUsage(&quick.TurnUsage{InputTokens: 4, CacheWriteTokens: 34798, OutputTokens: 9})
+	if u.PromptTokens != 34802 || u.PromptTokensDetails == nil ||
+		u.PromptTokensDetails.CachedTokens != 0 || u.PromptTokensDetails.CacheCreationInputTokens != 34798 {
+		t.Fatalf("cache-write-only usage: %+v details=%+v", u, u.PromptTokensDetails)
+	}
+	if plain := toOpenAIUsage(&quick.TurnUsage{InputTokens: 4, OutputTokens: 9}); plain.PromptTokensDetails != nil {
+		t.Fatalf("no cache, no details: %+v", plain.PromptTokensDetails)
 	}
 }
 

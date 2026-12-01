@@ -750,15 +750,18 @@ func responsesUsage(usage *quick.TurnUsage) map[string]any {
 		}
 	}
 	input := usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens
-	report := map[string]any{
-		"input_tokens":  input,
-		"output_tokens": usage.OutputTokens,
-		"total_tokens":  input + usage.OutputTokens,
-		"input_tokens_details": map[string]any{
-			"cached_tokens": usage.CacheReadTokens,
-		},
+	details := map[string]any{"cached_tokens": usage.CacheReadTokens}
+	if usage.CacheWriteTokens > 0 {
+		// Where OpenAI-format billing reads the cache write; the prompt total
+		// above already includes it.
+		details["cache_creation_input_tokens"] = usage.CacheWriteTokens
 	}
-	return report
+	return map[string]any{
+		"input_tokens":         input,
+		"output_tokens":        usage.OutputTokens,
+		"total_tokens":         input + usage.OutputTokens,
+		"input_tokens_details": details,
+	}
 }
 
 // responsesStatus maps a turn's finish reason onto the final Responses status

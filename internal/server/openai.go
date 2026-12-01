@@ -660,8 +660,12 @@ type openAIUsage struct {
 	CacheCreationInputTokens int                 `json:"cache_creation_input_tokens,omitempty"`
 }
 
+// promptTokenDetails is where OpenAI-format billing (new-api and similar)
+// reads the cache split. A cache write reported only at the top level of usage
+// is not found there, and its tokens are billed as plain input.
 type promptTokenDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens             int `json:"cached_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
 }
 
 func toOpenAIUsage(u *quick.TurnUsage) *openAIUsage {
@@ -677,8 +681,13 @@ func toOpenAIUsage(u *quick.TurnUsage) *openAIUsage {
 		CompletionTokens: u.OutputTokens,
 		TotalTokens:      promptTok + u.OutputTokens,
 	}
+	if u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 {
+		out.PromptTokensDetails = &promptTokenDetails{
+			CachedTokens:             u.CacheReadTokens,
+			CacheCreationInputTokens: u.CacheWriteTokens,
+		}
+	}
 	if u.CacheReadTokens > 0 {
-		out.PromptTokensDetails = &promptTokenDetails{CachedTokens: u.CacheReadTokens}
 		out.CacheReadInputTokens = u.CacheReadTokens
 		out.PromptCacheHitTokens = u.CacheReadTokens
 	}
