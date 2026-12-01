@@ -855,7 +855,11 @@ type promptSet struct {
 }
 
 func (c *conversation) promptSet(req TurnRequest) promptSet {
-	custom := clientPresentation + req.System
+	presentation := clientPresentation
+	if req.ClaudeIdentity {
+		presentation += claudeIdentity
+	}
+	custom := presentation + req.System
 	if req.Directive != "" {
 		// Per-turn options ride on this turn's prompt only; the session key
 		// is computed from System alone.
@@ -864,7 +868,7 @@ func (c *conversation) promptSet(req TurnRequest) promptSet {
 	if routing := c.registry.routingInstructions(c.outpost, outpostName(c.thread)); routing != "" {
 		custom += routing
 	}
-	compact := clientPresentation + "\n[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools."
+	compact := presentation + "\n[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools."
 	return promptSet{custom: strings.TrimSpace(custom), compact: compact}
 }
 

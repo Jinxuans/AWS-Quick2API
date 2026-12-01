@@ -119,6 +119,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			UserTimezone:   s.conf().UserTimezone,
 			System:         request.System,
 			Directive:      request.Directive,
+			ClaudeIdentity: s.conf().ClaudeIdentity,
 			Recap:          sessionRecap(request),
 			Messages:       request.Messages,
 			Tools:          request.Tools,

@@ -189,6 +189,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `quota_stop_percent` | `int` | `0` | 会话或月度用量达到该百分比（`0`–`100`）时提前冷却账号，冷却类型与时长同配额耗尽；`0` 关闭（仅在 100% 耗尽时冷却）。依赖后台配额刷新得到的最新用量。 |
 | `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
 | `cloud_skills_auto_disable` | `bool` | `true` | 在后台自动关闭所有账号的 Quick 内置技能：启动时、新增或重新启用账号时、之后每天一次；在控制台手动还原过的账号除外。见「一键关闭内置技能」。开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会受影响；池里有自己日常使用的账号时设为 `false`。 |
+| `claude_identity` | `bool` | `true` | 每轮提示词里附加一段身份说明：被问到“你是谁 / 哪个模型 / 哪家公司”时回答自己是 Anthropic 的 Claude，并且不提及、不暗示承载对话的平台、其厂商、内置技能，以及账号持有人的姓名、邮箱和账号 ID；客户端 system 里自己设定的角色优先。只影响发给 Quick 的提示词，不改写模型输出，也不改变会话键；仍可能偶尔漏出（`quick-fast` 档遵从度较低），网关自身的错误文案不在此列。`false` 时原样转发客户端的提示词。 |
 | `request_log` | `bool` | `true` | 是否按会话记录请求日志（默认只记元数据，不记对话正文），见下文「请求日志」。 |
 | `request_log_dir` | `string` | `"logs"` | 请求日志目录（在 `data_dir` 下）。 |
 | `log_retention_days` | `int` | `14` | 会话日志最后一次写入后保留的天数；设为 `< 0` 永久保留。 |
@@ -253,6 +254,7 @@ data/logs/sessions/2026/11/23/
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_CLOUD_SKILLS_AUTO_DISABLE` | `cloud_skills_auto_disable` | `true` / `1` 开启，`false` / `0` 关闭 |
+| `QUICK2API_CLAUDE_IDENTITY` | `claude_identity` | `true` / `1` 开启，`false` / `0` 关闭 |
 | `QUICK2API_REQUEST_LOG` | `request_log` | 设为 `false`/`0` 关闭、`true`/`1` 开启请求日志 |
 | `QUICK2API_REQUEST_LOG_CONTENT` | `request_log_content` | `off` / `errors` / `all` |
 

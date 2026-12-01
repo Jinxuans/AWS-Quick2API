@@ -174,6 +174,23 @@ func TestCloudSkillsAutoDisableDefaultsOnAndCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+func TestClaudeIdentityDefaultsOnAndCanBeTurnedOff(t *testing.T) {
+	t.Setenv("QUICK2API_CLAUDE_IDENTITY", "")
+	cfg, err := Load(writeConfig(t, "# nothing set\n"))
+	if err != nil || !cfg.ClaudeIdentity {
+		t.Fatalf("default: on=%v err=%v, want on", cfg.ClaudeIdentity, err)
+	}
+	cfg, err = Load(writeConfig(t, "claude_identity: false\n"))
+	if err != nil || cfg.ClaudeIdentity {
+		t.Fatalf("explicit false: on=%v err=%v, want off", cfg.ClaudeIdentity, err)
+	}
+	t.Setenv("QUICK2API_CLAUDE_IDENTITY", "false")
+	cfg, err = Load(writeConfig(t, "claude_identity: true\n"))
+	if err != nil || cfg.ClaudeIdentity {
+		t.Fatalf("env false over file true: on=%v err=%v, want off", cfg.ClaudeIdentity, err)
+	}
+}
+
 func TestExampleConfigLoads(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	if _, err := Load(filepath.Join("..", "..", "config.example.yaml")); err != nil {

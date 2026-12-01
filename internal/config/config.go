@@ -103,6 +103,12 @@ type Config struct {
 	// seconds; it holds the account's headroom connection and gives way to
 	// any dial that needs it. < 0 turns it off.
 	WarmSpareSec int `yaml:"warm_spare_sec"`
+	// ClaudeIdentity adds an identity instruction to every turn's prompt: the
+	// model answers who it is as Claude, made by Anthropic, and keeps the
+	// hosting product and the account holder's name and email out of its
+	// replies. A persona in the client's own system prompt is kept. On by
+	// default; set false to send the client's prompt unchanged.
+	ClaudeIdentity bool `yaml:"claude_identity"`
 	// SessionStateFile keeps the cloud sessions a restart can resume. Empty
 	// derives a name in DataDir from the first listen address, so instances
 	// on different ports sharing a data directory never share a file.
@@ -142,6 +148,7 @@ func Default() Config {
 		RequestLogContentDays:    3,
 		CloudSkillsAutoDisable:   true,
 		WarmSpareSec:             300,
+		ClaudeIdentity:           true,
 	}
 }
 

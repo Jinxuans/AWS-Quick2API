@@ -112,6 +112,11 @@ quota_refresh_sec: 600
 # 开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会看到技能被关闭；池里有自己日常使用的账号时设为 false。
 cloud_skills_auto_disable: true
 
+# 每轮提示词里附加身份说明：被问到“你是谁 / 哪个模型”时回答自己是 Anthropic 的 Claude，
+# 不提及承载对话的平台及其厂商，也不提及账号持有人的姓名和邮箱；客户端 system 里设定的角色优先。
+# 只影响发给 Quick 的提示词，不改写模型输出；默认开启，设为 false 则原样转发客户端提示词。
+claude_identity: true
+
 # 按会话记录请求日志（默认只记元数据，不记对话正文）。
 request_log: true
 

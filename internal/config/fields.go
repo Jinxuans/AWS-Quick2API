@@ -38,6 +38,13 @@ var envOverrides = []envOverride{
 		}
 		return ok
 	}},
+	{"claude_identity", "QUICK2API_CLAUDE_IDENTITY", func(c *Config, v string) bool {
+		on, ok := envBool(v)
+		if ok {
+			c.ClaudeIdentity = on
+		}
+		return ok
+	}},
 	{"request_log", "QUICK2API_REQUEST_LOG", func(c *Config, v string) bool {
 		on, ok := envBool(v)
 		if ok {
