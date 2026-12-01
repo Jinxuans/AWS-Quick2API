@@ -66,7 +66,12 @@ type fileFormat struct {
 // Store holds the limits and usage of every key. The zero value is not
 // usable; use Open or NewMemory.
 type Store struct {
-	path    string // "" keeps everything in memory
+	path string // "" keeps everything in memory
+	// flushMu serializes saves, taken before mu: a save's snapshot and its
+	// write happen together, so an older snapshot cannot reach the disk after
+	// a newer one, and a save that finds nothing dirty returns only once the
+	// save that took the snapshot has written it.
+	flushMu sync.Mutex
 	mu      sync.Mutex
 	entries map[string]*entry
 	dirty   bool
@@ -256,10 +261,21 @@ func (s *Store) SetPolicy(key string, p *Policy) error {
 		e = &entry{}
 		s.entries[id] = e
 	}
+	prev := e.Policy
 	e.Policy = p
 	s.dirty = true
 	s.mu.Unlock()
-	return s.Flush()
+	if err := s.Flush(); err != nil {
+		// Not saved, so not in effect: the caller is told it failed. Usage
+		// stays dirty and is written by the next save.
+		s.mu.Lock()
+		if e.Policy == p {
+			e.Policy = prev
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // ResetUsage clears what key has consumed. The change is saved at once.
@@ -275,6 +291,8 @@ func (s *Store) ResetUsage(key string) error {
 
 // Flush writes the store to its file if it changed.
 func (s *Store) Flush() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	if s.path == "" || !s.dirty {
 		s.mu.Unlock()
@@ -284,7 +302,7 @@ func (s *Store) Flush() error {
 	s.dirty = false
 	s.mu.Unlock()
 	if err == nil {
-		err = writeFileAtomic(s.path, append(data, '\n'))
+		err = writeFile(s.path, append(data, '\n'))
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -294,6 +312,9 @@ func (s *Store) Flush() error {
 	}
 	return nil
 }
+
+// writeFile saves the store's file; a variable so tests can hold a write.
+var writeFile = writeFileAtomic
 
 func writeFileAtomic(file string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(file), filepath.Base(file)+".*.tmp")
