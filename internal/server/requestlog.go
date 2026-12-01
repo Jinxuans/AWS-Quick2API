@@ -620,4 +620,9 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+// FlushError lets http.ResponseController see a failed flush.
+func (r *statusRecorder) FlushError() error {
+	return http.NewResponseController(r.ResponseWriter).Flush()
+}
+
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

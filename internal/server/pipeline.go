@@ -311,6 +311,11 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	w.Header().Set("X-Request-Id", id)
 	created := time.Now().Unix()
 	out := newSSEWriter(w)
+	// A downstream write that fails or times out (the client stopped reading)
+	// cancels the request: the turn stops and the slot and connection free up.
+	reqCtx, reqCancel := context.WithCancel(r.Context())
+	defer reqCancel()
+	out.onBroken = reqCancel
 	// fail renders an error outside an attempt, after an earlier attempt may
 	// already have committed a stream with keep-alive comments.
 	fail := func(status int, code, message string) {
@@ -350,7 +355,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
-		turnCtx, cancel := context.WithTimeout(withRequestID(r.Context(), id), s.conf().RequestTimeout())
+		turnCtx, cancel := context.WithTimeout(withRequestID(reqCtx, id), s.conf().RequestTimeout())
 		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, rl)
 		if err != nil {
 			cancel()
@@ -371,7 +376,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 					continue
 				}
 			}
-			if quick.IsConnectionLimit(err) && s.waitForConnection(r.Context(), queueDeadline, keepAlive) {
+			if quick.IsConnectionLimit(err) && s.waitForConnection(reqCtx, queueDeadline, keepAlive) {
 				log.Printf("[chat] a Quick connection freed up; retrying req=%s", id)
 				tried = make(map[string]bool)
 				lastRotateErr = ""
@@ -419,7 +424,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			log.Printf("[chat] transient upstream error account=%s req=%s code=%s; retrying once on a fresh session", acct.ID, id, directive.status)
 			if directive.backoff > 0 {
 				select {
-				case <-r.Context().Done():
+				case <-reqCtx.Done():
 					return
 				case <-time.After(directive.backoff):
 				}
