@@ -45,6 +45,13 @@ var envOverrides = []envOverride{
 		}
 		return ok
 	}},
+	{"self_update", "QUICK2API_SELF_UPDATE", func(c *Config, v string) bool {
+		on, ok := envBool(v)
+		if ok {
+			c.SelfUpdate = on
+		}
+		return ok
+	}},
 	{"request_log", "QUICK2API_REQUEST_LOG", func(c *Config, v string) bool {
 		on, ok := envBool(v)
 		if ok {

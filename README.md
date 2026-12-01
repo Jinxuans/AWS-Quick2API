@@ -155,6 +155,38 @@ git push origin v1.0.0
 - 每次推送到 `main` 和每个 Pull Request 都会跑 `.github/workflows/ci.yml`：格式、编译、`go vet` 和全部测试。
 - 想重新生成某个已有版本的文件，在 Actions 页面手动运行 `release`，填入那个标签。
 
+### 在控制台更新
+
+控制台「设置」页顶部的「版本与更新」卡片显示当前版本和 GitHub 上最新的稳定版（`v1.2.3` 形式的 Release；草稿和预发布版本不会被当作更新），并提供「检查更新」和「一键更新」两个按钮。
+
+- **检查更新**不需要任何开关，同一次查询结果缓存 2 分钟，按钮最多每 10 秒强制重查一次。GitHub 匿名访问每个 IP 每小时只有 60 次，够用。服务器访问 GitHub 要走代理时，用 `proxy_url`。
+- **一键更新**默认关闭，因为它会运行下载来的程序。在设置里把 `self_update` 设为 `true`（或设环境变量 `QUICK2API_SELF_UPDATE=true`）并保存，保存即生效。
+- **只用管理员登录**：两个接口都只接受控制台的登录会话，API Key 一律返回 `403`。
+
+点「一键更新」后依次发生：
+
+1. 从该仓库自己的 Release 下载当前平台的压缩包和 `SHA256SUMS`，核对哈希；
+2. 只取压缩包里 `quick2api_<版本>_<系统>_<架构>/quick2api`（Windows 是 `.exe`）这一个路径的文件，写成程序旁边的 `quick2api.new`；
+3. 运行 `quick2api.new -version`，必须报出要安装的那个版本才继续（防止注入路径写错的程序混进来）；
+4. 把当前程序改名为 `quick2api.prev`，再把新程序改名为 `quick2api`，两步都是改名，出错会自动恢复旧程序；
+5. 新的 `/v1/*` 请求先返回 `503 server_restarting`（带 `Retry-After`），已经在处理的请求最多等 60 秒，然后保存会话状态、关闭监听并重启。
+
+重启不会改变进程号：Linux 和 macOS 用原地替换进程映像的方式启动新程序，所以宝塔、systemd、supervisor、Docker 都看不到进程变化，容器不会重启；Windows 会另起新进程再退出旧进程。空闲的云端会话按状态文件接回（见 `session_state_file`），只有重启那一刻还没结束的请求会断开。控制台的登录会话在内存里，重启后需要重新登录；页面会等新版本报出版本号后自动刷新。
+
+旧版本保留为 `quick2api.prev`（Windows 是 `quick2api.prev.exe`），新版本有问题时停掉服务，把它改名回 `quick2api` 即可。每次更新只保留上一个版本。
+
+**宝塔「Go 项目 / Go 网站」**：
+
+- 运行用户对程序所在目录必须可写（要在同一目录里新建、改名文件），目录属于 `root` 而服务以 `www` 运行时，一键更新会提示“没法替换程序文件”，这时用 `chown` 把目录交给运行用户，或者继续手动替换。
+- 项目的启动命令要指向程序文件本身（如 `/www/wwwroot/quick2api/quick2api`），不要指向每次更新都变化的路径。
+- 更新后面板里的进程号不变，不需要在面板里点重启。
+
+**限制**：
+
+- 新程序能通过 `-version` 自检，但自检过了、真正启动时才出错（比如配置不兼容）时，不会自动回滚：Linux 上它会继续崩溃，需要手动把 `quick2api.prev` 改名回来。启动本身失败（文件无法执行）会自动换回旧版本。
+- 仓库固定为 `Jinxuans/AWS-Quick2API`。用自己的 fork 或镜像时，只能通过环境变量 `QUICK2API_UPDATE_REPO`（`owner/name`）和 `QUICK2API_UPDATE_API_URL` 设置，不能在控制台里改：谁能发布 Release，谁就能在所有部署上运行代码，所以这个来源不放进可以在网页上编辑的配置。
+- Release 里的 `SHA256SUMS` 与程序来自同一个地方，只能防下载损坏，防不了仓库或账号被盗。需要更强保证时保持 `self_update: false`，手动下载并核对。
+
 ### 快速启动
 
 ```bash
@@ -228,6 +260,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
 | `cloud_skills_auto_disable` | `bool` | `true` | 在后台自动关闭所有账号的 Quick 内置技能：启动时、新增或重新启用账号时、之后每天一次；在控制台手动还原过的账号除外。见「一键关闭内置技能」。开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会受影响；池里有自己日常使用的账号时设为 `false`。 |
 | `claude_identity` | `bool` | `true` | 每轮提示词里附加一段身份说明：被问到“你是谁 / 哪个模型 / 哪家公司”时回答自己是 Anthropic 的 Claude，并且不提及、不暗示承载对话的平台、其厂商、内置技能，以及账号持有人的姓名、邮箱和账号 ID；客户端 system 里自己设定的角色优先。只影响发给 Quick 的提示词，不改写模型输出，也不改变会话键；仍可能偶尔漏出（`quick-fast` 档遵从度较低），网关自身的错误文案不在此列。`false` 时原样转发客户端的提示词。 |
+| `self_update` | `bool` | `false` | 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 `SHA256SUMS`，替换程序文件后原地重启，见下文「在控制台更新」。检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭。 |
 | `request_log` | `bool` | `true` | 是否按会话记录请求日志（默认只记元数据，不记对话正文），见下文「请求日志」。 |
 | `request_log_dir` | `string` | `"logs"` | 请求日志目录（在 `data_dir` 下）。 |
 | `log_retention_days` | `int` | `14` | 会话日志最后一次写入后保留的天数；设为 `< 0` 永久保留。 |
@@ -310,6 +343,7 @@ data/logs/
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_CLOUD_SKILLS_AUTO_DISABLE` | `cloud_skills_auto_disable` | `true` / `1` 开启，`false` / `0` 关闭 |
 | `QUICK2API_CLAUDE_IDENTITY` | `claude_identity` | `true` / `1` 开启，`false` / `0` 关闭 |
+| `QUICK2API_SELF_UPDATE` | `self_update` | `true` / `1` 开启，`false` / `0` 关闭；设了环境变量，控制台里就不能改这一项 |
 | `QUICK2API_REQUEST_LOG` | `request_log` | 设为 `false`/`0` 关闭、`true`/`1` 开启请求日志 |
 | `QUICK2API_REQUEST_LOG_CONTENT` | `request_log_content` | `off` / `errors` / `all` |
 

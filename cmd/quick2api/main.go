@@ -24,6 +24,7 @@ import (
 	"quick2api/internal/quick"
 	"quick2api/internal/server"
 	"quick2api/internal/telemetry"
+	"quick2api/internal/update"
 )
 
 // defaultConfigPath is read from the working directory when -config is omitted;
@@ -175,19 +176,28 @@ func main() {
 	handler := server.New(cfg, store, manager)
 	handler.SetLogBuffer(logBuf)
 	handler.SetConfigFile(path)
+	// Read before any update renames the file: afterwards the operating system
+	// reports the new name for the old file.
+	if exe, err := update.ExecutablePath(); err != nil {
+		log.Printf("[quick2api] update: cannot find the program's own file, so one-click update is unavailable: %v", err)
+	} else {
+		handler.SetExecutable(exe)
+	}
 	handler.StartCloudSkillsSweeper(bgCtx)
 	keyPolicies, err := apikeys.Open(cfg.APIKeyPolicyFile)
 	if err != nil {
 		log.Fatalf("[quick2api] %v", err)
 	}
 	handler.SetKeyPolicies(bgCtx, keyPolicies, 10*time.Second)
+	var requestLog *convlog.Logger
 	if cfg.RequestLogEnabled() {
 		// Content retention applies even with content logging off, so text
 		// left by an earlier "errors"/"all" run still expires.
-		requestLog, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(), convlog.WithContentRetention(cfg.ContentRetention()))
+		opened, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(), convlog.WithContentRetention(cfg.ContentRetention()))
 		if err != nil {
 			log.Fatalf("[quick2api] open request log %s: %v", cfg.RequestLogDir, err)
 		}
+		requestLog = opened
 		defer requestLog.Close()
 		handler.SetConversationLog(requestLog)
 		log.Printf("[quick2api] request log: %s (retention %d days)", cfg.RequestLogDir, cfg.LogRetentionDays)
@@ -222,8 +232,14 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	log.Printf("[quick2api] received signal %s, shutting down...", sig)
+	restart := false
+	select {
+	case sig := <-sigCh:
+		log.Printf("[quick2api] received signal %s, shutting down...", sig)
+	case <-handler.RestartRequested():
+		restart = true
+		log.Printf("[quick2api] update installed; shutting down to start the new version...")
+	}
 	// Save first: draining requests can outlast the time Windows gives a
 	// closing console window.
 	manager.SaveSessionState()
@@ -241,4 +257,27 @@ func main() {
 	manager.Close()
 	wg.Wait()
 	log.Printf("[quick2api] shutdown complete")
+	if restart {
+		// Starting the new program replaces this process, which skips deferred
+		// calls: close what they would.
+		requestLog.Close()
+		restartProgram(handler.Executable())
+	}
+}
+
+// restartProgram starts the installed program in this process's place. When
+// that fails it puts the previous program back and starts that, so a bad
+// update leaves the old version running instead of nothing.
+func restartProgram(exe string) {
+	err := update.Restart(exe, os.Args)
+	if err == nil {
+		return // Windows: the new process is running; this one ends
+	}
+	log.Printf("[quick2api] update: starting the new version failed: %v; putting the previous version back", err)
+	if rollbackErr := update.Rollback(exe); rollbackErr != nil {
+		log.Fatalf("[quick2api] update: %v; nothing is running, start the program by hand", rollbackErr)
+	}
+	if err := update.Restart(exe, os.Args); err != nil {
+		log.Fatalf("[quick2api] update: starting the previous version failed too: %v", err)
+	}
 }

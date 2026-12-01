@@ -117,6 +117,11 @@ cloud_skills_auto_disable: true
 # 只影响发给 Quick 的提示词，不改写模型输出；默认开启，设为 false 则原样转发客户端提示词。
 claude_identity: true
 
+# 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 SHA256SUMS，替换程序文件后原地重启。
+# 检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭，需要时设为 true。
+# 程序文件所在目录必须对运行用户可写，详见 README「在控制台更新」。
+self_update: false
+
 # 按会话记录请求日志（默认只记元数据，不记对话正文）。
 request_log: true
 

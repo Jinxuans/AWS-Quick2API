@@ -355,6 +355,20 @@
         </div>
         <div id="settings-error" class="form-error hidden" role="alert"></div>
 
+        <article class="panel" id="update-panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">版本与更新</h3>
+              <p class="panel-desc" id="update-desc">从 GitHub Releases 检查是否有新版本。</p>
+            </div>
+            <div class="action-row">
+              <button type="button" id="btn-update-check" class="btn btn-secondary btn-sm">检查更新</button>
+              <button type="button" id="btn-update-apply" class="btn btn-primary btn-sm" disabled>一键更新</button>
+            </div>
+          </div>
+          <div id="update-body" class="update-body"></div>
+        </article>
+
         <article class="panel">
           <div class="panel-head">
             <div>

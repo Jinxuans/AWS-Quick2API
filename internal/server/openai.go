@@ -16,6 +16,7 @@ import (
 
 	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
+	"quick2api/internal/buildinfo"
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
 	"quick2api/internal/models"
@@ -51,6 +52,8 @@ type Server struct {
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
+	// update is the console's self-update state (update.go).
+	update updateState
 }
 
 // New creates a configured HTTP handler.
@@ -71,6 +74,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		configPath: "config.yaml",
 	}
 	s.cfg.Store(&cfg)
+	s.update.restart = make(chan struct{})
 	s.setConcurrency(cfg.MaxConcurrentTurn)
 	uiHandler := webui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +111,8 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
 	s.mux.HandleFunc("/admin/requests/content", s.withAdminSession(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/requests/media", s.withAdminSession(s.handleAdminRequestMedia))
+	s.mux.HandleFunc("/admin/update/check", s.withAdminSession(s.handleAdminUpdateCheck))
+	s.mux.HandleFunc("/admin/update/apply", s.withAdminSession(s.handleAdminUpdateApply))
 	s.mux.HandleFunc("/admin/reload", s.withAdminAuth(s.handleAdminReload))
 	s.mux.HandleFunc("/admin/oauth/login", s.withAdminAuth(s.handleAdminOAuthLogin))
 	s.mux.HandleFunc("/admin/oauth/paste", s.withAdminAuth(s.handleAdminOAuthPaste))
@@ -166,6 +172,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// While an update waits to restart, API requests already inside finish and
+	// new ones are turned away (update.go).
+	ok, done := s.admit(r.URL.Path)
+	if !ok {
+		writeRestarting(w)
+		return
+	}
+	defer done()
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -216,6 +230,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Service", serviceName)
 	writeJSON(w, status, map[string]any{
 		"status":             label,
+		"version":            buildinfo.Get().Version,
 		"service":            serviceName,
 		"enabled_accounts":   enabled,
 		"active_connections": s.manager.ActiveConnections(),
@@ -228,6 +243,8 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	statuses := s.store.Statuses()
 	resp := map[string]any{
 		"status":             "ok",
+		"version":            buildinfo.Get().Version,
+		"commit":             buildinfo.Get().Commit,
 		"active_connections": s.manager.ActiveConnections(),
 		"active_sessions":    s.manager.Sessions(),
 		"accounts":           statuses,

@@ -109,6 +109,10 @@ type Config struct {
 	// replies. A persona in the client's own system prompt is kept. On by
 	// default; set false to send the client's prompt unchanged.
 	ClaudeIdentity bool `yaml:"claude_identity"`
+	// SelfUpdate lets the console download the newest GitHub release and
+	// restart into it. Checking for a new version needs no switch; installing
+	// one runs a downloaded program, so it is off until turned on.
+	SelfUpdate bool `yaml:"self_update"`
 	// SessionStateFile keeps the cloud sessions a restart can resume. Empty
 	// derives a name in DataDir from the first listen address, so instances
 	// on different ports sharing a data directory never share a file.

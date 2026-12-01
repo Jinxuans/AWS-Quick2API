@@ -1022,6 +1022,7 @@
     }
     if (tab === "settings") {
       fetchSettings();
+      fetchUpdate(false);
     }
     if (tab === "playground") {
       loadPlaygroundModels();
@@ -1042,6 +1043,121 @@
   function closeProxyModal() {
     $("proxy-modal").classList.add("hidden");
     state.proxyModalAcctId = "";
+  }
+
+  /* Version and update */
+  const UPDATE_ERROR_HINT = {
+    no_release: "仓库还没有发布过版本。",
+    rate_limited: "GitHub 暂时限制了请求次数，过几分钟再检查。",
+    check_failed: "无法连接 GitHub，检查服务器的网络或在设置里配置 proxy_url。",
+  };
+  // How long to wait for the restarted program to report the new version.
+  const UPDATE_WAIT_MS = 3 * 60 * 1000;
+
+  async function fetchUpdate(force) {
+    if (state.updating) return;
+    const btn = $("btn-update-check");
+    btn.disabled = true;
+    try {
+      state.update = await apiFetch("/admin/update/check" + (force ? "?force=1" : ""));
+    } catch (err) {
+      if (err.unauthorized) return;
+      state.update = { error: "检查失败：" + err.message, error_code: "check_failed", current: "" };
+    } finally {
+      btn.disabled = false;
+    }
+    renderUpdate();
+  }
+
+  // Why the one-click button is off, as a sentence; "" when it can be pressed.
+  function updateBlocker(u) {
+    if (!u || u.error) return "";
+    if (!u.available) return "";
+    if (!u.enabled) return "一键更新还没开启：在下面的配置项里把 self_update 设为 true 并保存（保存即生效）。";
+    if (!u.has_package) return `这个版本没有适合 ${u.platform} 的安装包，需要手动更新。`;
+    if (!u.can_install) return `没法替换程序文件：${u.install_error || "未知原因"}`;
+    if (u.applying) return "正在更新。";
+    return "";
+  }
+
+  function renderUpdate() {
+    const u = state.update;
+    const body = $("update-body");
+    const applyBtn = $("btn-update-apply");
+    if (!u) {
+      body.innerHTML = "";
+      applyBtn.disabled = true;
+      return;
+    }
+    const rows = [];
+    const known = u.current_known ? "" : '<span class="cb-meta">自编译或未标注版本，无法与发布版本比较</span>';
+    rows.push(["当前版本", `<span class="mono strong-text">${esc(u.current || "-")}</span> ${known}`]);
+    if (u.platform) rows.push(["平台", `<span class="mono">${esc(u.platform)}</span>`]);
+    if (u.error) {
+      rows.push(["检查结果", `<span class="status-pill pill-warn">${esc(UPDATE_ERROR_HINT[u.error_code] || "出错")}</span> <span class="cb-meta">${esc(u.error)}</span>`]);
+    } else if (u.latest) {
+      let pill;
+      if (u.available) pill = '<span class="status-pill pill-cache">有新版本</span>';
+      else pill = '<span class="status-pill pill-ok">已是最新</span>';
+      const when = u.published_at ? ` <span class="cb-meta">${esc(fmtDateTime(Date.parse(u.published_at) / 1000))}</span>` : "";
+      const link = u.url && /^https:\/\//i.test(u.url)
+        ? `<a href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">${esc(u.latest)}</a>`
+        : esc(u.latest);
+      rows.push(["最新版本", `<span class="mono strong-text">${link}</span> ${pill}${when}`]);
+    }
+    const blocker = updateBlocker(u);
+    if (blocker) rows.push(["", `<span class="field-hint">${esc(blocker)}</span>`]);
+    if (u.available && u.notes) {
+      rows.push(["更新内容", `<details><summary class="cb-meta">展开</summary><pre class="cb-text update-notes">${esc(u.notes)}</pre></details>`]);
+    }
+    body.innerHTML = rows.map(([k, v]) => `<div class="update-row"><div class="update-key">${esc(k)}</div><div>${v}</div></div>`).join("");
+    if (u.checked_at) $("update-desc").textContent = `上次检查 ${fmtClock(u.checked_at)}，结果最多缓存 2 分钟。`;
+    applyBtn.disabled = state.updating || !(u.available && u.enabled && u.has_package && u.can_install && !u.applying && !u.error);
+  }
+
+  async function applyUpdate() {
+    const u = state.update;
+    if (!u || !u.latest || state.updating) return;
+    if (!confirm(`更新到 ${u.latest} 并重启？\n\n正在处理的请求最多等 60 秒，新请求会先返回 503；重启后需要重新登录控制台。`)) return;
+    state.updating = true;
+    $("btn-update-apply").disabled = true;
+    $("btn-update-check").disabled = true;
+    setUpdateProgress("正在下载并校验…");
+    try {
+      await apiFetch("/admin/update/apply", { method: "POST", body: { tag: u.latest } });
+    } catch (err) {
+      state.updating = false;
+      $("btn-update-check").disabled = false;
+      if (!err.unauthorized) toast("更新失败: " + err.message, true);
+      fetchUpdate(true);
+      return;
+    }
+    setUpdateProgress("已安装，正在等待进行中的请求结束并重启…");
+    const deadline = Date.now() + UPDATE_WAIT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        // /healthz needs no session, so it still answers after the restart
+        // has dropped the console's sign-in.
+        const resp = await fetch("/healthz", { cache: "no-store" });
+        const data = await resp.json();
+        if (data && data.version === u.latest) {
+          setUpdateProgress(`已更新到 ${u.latest}，页面即将刷新，请重新登录。`);
+          toast(`已更新到 ${u.latest}`);
+          setTimeout(() => location.reload(), 1200);
+          return;
+        }
+      } catch (_) {
+        // The program is between versions; keep waiting.
+      }
+    }
+    state.updating = false;
+    $("btn-update-check").disabled = false;
+    setUpdateProgress("等了 3 分钟还没看到新版本。程序可能没有自动重启：请到服务器上确认进程是否在运行，必要时手动启动。", true);
+  }
+
+  function setUpdateProgress(text, isError) {
+    $("update-body").innerHTML = `<div class="update-row"><div class="update-key">进度</div><div><span class="status-pill ${isError ? "pill-warn" : "pill-cache"}">${esc(text)}</span></div></div>`;
   }
 
   /* Settings (config.yaml) */
@@ -1384,6 +1500,7 @@
       const res = await apiFetch("/admin/config", { method: "PUT", body: { hash: state.settings.hash, values } });
       toast("已保存。" + describeConfigChange(res));
       await fetchSettings();
+      fetchUpdate(false);
     } catch (err) {
       await onConfigError(err, "保存");
     } finally {
@@ -1396,6 +1513,7 @@
       const res = await apiFetch("/admin/config/reload", { method: "POST" });
       toast("已从文件重新加载。" + describeConfigChange(res));
       await fetchSettings();
+      fetchUpdate(false);
     } catch (err) {
       await onConfigError(err, "重新加载");
     }
@@ -1476,6 +1594,8 @@
     $("settings-password-form").addEventListener("submit", changePassword);
     $("newkey-close").addEventListener("click", closeNewKeyModal);
     $("newkey-copy").addEventListener("click", () => copyToClipboard($("newkey-value").value, "已复制"));
+    $("btn-update-check").addEventListener("click", () => fetchUpdate(true));
+    $("btn-update-apply").addEventListener("click", applyUpdate);
   }
 
   /* Request Detail (conversation log) */

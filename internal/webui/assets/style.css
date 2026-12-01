@@ -1864,6 +1864,38 @@ html, body {
   margin-top: 0;
 }
 
+/* Version and update */
+.update-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.update-row {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.update-row:last-child {
+  border-bottom: none;
+}
+
+.update-key {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.update-notes {
+  margin-top: 6px;
+  max-height: 240px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
 /* Settings */
 .settings-fields {
   display: flex;

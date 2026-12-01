@@ -191,6 +191,26 @@ func TestClaudeIdentityDefaultsOnAndCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateIsOffByDefaultAndEnvCanLockIt(t *testing.T) {
+	t.Setenv("QUICK2API_SELF_UPDATE", "")
+	cfg, err := Load(writeConfig(t, "# nothing set\n"))
+	if err != nil || cfg.SelfUpdate {
+		t.Fatalf("default: on=%v err=%v, want off", cfg.SelfUpdate, err)
+	}
+	cfg, err = Load(writeConfig(t, "self_update: true\n"))
+	if err != nil || !cfg.SelfUpdate {
+		t.Fatalf("explicit true: on=%v err=%v, want on", cfg.SelfUpdate, err)
+	}
+	t.Setenv("QUICK2API_SELF_UPDATE", "false")
+	cfg, err = Load(writeConfig(t, "self_update: true\n"))
+	if err != nil || cfg.SelfUpdate {
+		t.Fatalf("env false over file true: on=%v err=%v, want off", cfg.SelfUpdate, err)
+	}
+	if got := EnvLocked()["self_update"]; got != "QUICK2API_SELF_UPDATE" {
+		t.Fatalf("the console must see the key as locked, got %q", got)
+	}
+}
+
 func TestExampleConfigLoads(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	if _, err := Load(filepath.Join("..", "..", "config.example.yaml")); err != nil {
