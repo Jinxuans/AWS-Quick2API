@@ -116,3 +116,4 @@ if os.Getenv("Q2A_EXP_PRELOAD") == "1" && c.registry != nil && !c.registry.empty
 - **只测了一个模型**（`quick-sonnet-5.5`）和一种工具（无参数歧义的 `echo_probe`），没测 `quick-opus-5.5` 和复杂工具集。
 - **字段没有官方文档**：这个字段名来自对 Quick 协议的观察，Quick 随时可能修改或忽略它。
 - **样本量**：每组 7 段对话，足以确定“消除绕路”，不足以精确估计放弃率。
+- **后续调查**：上线后发现仍有一部分新建和导入的会话没有装上技能（Quick 不发 `aqe_preload_complete`），失败率、时序、同会话补装和同时开两个会话等实测见 [`preload-miss-investigation.md`](preload-miss-investigation.md)。第一条说的“生产日志看不到 Quick 内部的绕路”，在那里用 `skill_preload_missing` 日志补上了一部分。
