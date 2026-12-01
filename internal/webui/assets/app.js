@@ -640,7 +640,9 @@
     }
     tbody.innerHTML = list.slice(0, 10).map((r) => {
       const ok = r.status === "ok";
-      const pill = ok ? '<span class="status-pill pill-ok">200</span>' : `<span class="status-pill pill-err" title="${esc(r.status)}">${esc(r.http_status || r.status)}</span>`;
+      const pill = ok
+        ? (r.cached ? '<span class="status-pill pill-cache" title="回复缓存命中，未发给 Quick">缓存</span>' : '<span class="status-pill pill-ok">200</span>')
+        : `<span class="status-pill pill-err" title="${esc(r.status)}">${esc(r.http_status || r.status)}</span>`;
       const cacheTag = r.cache_read_tokens > 0 ? ` / <span style="color:var(--cache)">${fmtCompact(r.cache_read_tokens)}</span>` : "";
       const acctCell = formatAccountCell(r.account_id);
       return `
@@ -921,6 +923,8 @@
       const chips = [];
       if (r.stream) chips.push('<span class="tag-chip">SSE</span>');
       if (r.tool_calls > 0) chips.push(`<span class="tag-chip">tools:${r.tool_calls}</span>`);
+      if (r.cached) chips.push('<span class="tag-chip" title="回复缓存命中，未发给 Quick">缓存</span>');
+      if (r.warm) chips.push('<span class="tag-chip" title="使用了提前拨好的备用连接，省掉拨号">热连接</span>');
       const shortID = (r.id || "").replace(/^chatcmpl-/, "").slice(0, 10) || "-";
       const acctCell = formatAccountCell(r.account_id);
       return `
@@ -1608,7 +1612,7 @@
   };
   const RETRY_LABEL = { rotate_account: "换号重试", stale_conn: "新会话重试", auth_refresh: "刷新 Token 后重试", retry: "原账号重试" };
   const STOP_LABEL = { stop: "正常结束", tool_calls: "调用工具", stop_sequence: "命中停止词", content_filter: "内容过滤" };
-  const CLOSE_LABEL = { pooled: "放回会话池", closed: "会话未入池", client_gone: "客户端断开", turn_failed: "会话已关闭", stop_sequence: "命中停止词后关闭" };
+  const CLOSE_LABEL = { pooled: "放回会话池", closed: "会话未入池", client_gone: "客户端断开", turn_failed: "会话已关闭", stop_sequence: "命中停止词后关闭", reply_cache: "回复缓存命中，未开会话" };
   const DETAIL_ERRORS = {
     request_log_disabled: "请求日志未开启（config.yaml 中 request_log: false）。",
     request_not_found: "日志里没有这个请求：可能来自上次重启之前，或日志已过保留期。",
@@ -1774,7 +1778,14 @@
         let html = `#${ev.n} 账号 <span class="mono" title="${esc(acct.title)}">${esc(acct.label)}</span>`;
         if (ev.sticky) html += " <span class=\"tag-chip\">粘性</span>";
         if (ev.path) html += ` · ${esc(PATH_LABEL[ev.path] || ev.path)}`;
-        if (ev.reason) html += ` · ${esc(REASON_LABEL[ev.reason] || ev.reason)}${ev.detail ? `（${esc(ev.detail)}）` : ""}`;
+        // Older logs marked a spare socket with "warm_spare" in the detail.
+        const legacyWarm = /(^|\s)warm_spare(\s|$)/.test(ev.detail || "");
+        const detail = (ev.detail || "").replace(/(^|\s)warm_spare(?=\s|$)/g, " ").trim();
+        if (ev.reason) html += ` · ${esc(REASON_LABEL[ev.reason] || ev.reason)}${detail ? `（${esc(detail)}）` : ""}`;
+        if (ev.warm || legacyWarm) {
+          const waited = ev.spare_age_ms > 0 ? `，该备用连接已等待 ${fmtLatency(ev.spare_age_ms)}` : "";
+          html += ` <span class="tag-chip" title="使用了提前拨好的备用连接，省掉拨号${waited}">热连接${ev.spare_age_ms > 0 ? " · 等待 " + fmtLatency(ev.spare_age_ms) : ""}</span>`;
+        }
         if (ev.imported) html += ` · 导入 ${fmtNum(ev.imported)} 条`;
         if (ev.thread) html += ` <span class="tag-chip" title="云端会话 thread=${esc(ev.thread)}">thread ${esc(shortRef(ev.thread))}</span>`;
         return { label: "尝试", cls: ev.path === "reuse" || ev.path === "reattach" || ev.path === "branch" ? "ok" : "", html };
