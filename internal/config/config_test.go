@@ -225,3 +225,18 @@ func TestAdminPasswordEnvAndStrongGeneration(t *testing.T) {
 		t.Fatal("two generated passwords collided")
 	}
 }
+
+func TestWarmSpareDefaultsOnAndCanBeTunedOrTurnedOff(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil || cfg.WarmSpare() != 300*time.Second {
+		t.Fatalf("default: %v err=%v, want 5m", cfg.WarmSpare(), err)
+	}
+	cfg, err = Load(writeConfig(t, "warm_spare_sec: 90\n"))
+	if err != nil || cfg.WarmSpare() != 90*time.Second {
+		t.Fatalf("explicit 90: %v err=%v", cfg.WarmSpare(), err)
+	}
+	cfg, err = Load(writeConfig(t, "warm_spare_sec: -1\n"))
+	if err != nil || cfg.WarmSpare() != 0 {
+		t.Fatalf("explicit -1: %v err=%v, want off", cfg.WarmSpare(), err)
+	}
+}

@@ -322,6 +322,7 @@ func (m *Manager) janitor() {
 
 func (m *Manager) maintain() {
 	m.cleanupSessions()
+	m.expireSpares()
 	m.expireDormant()
 	for _, accountID := range m.slotAccounts() {
 		m.ensureHeadroom(accountID)

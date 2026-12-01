@@ -247,6 +247,10 @@ type dialOptions struct {
 	resume *dormantSession
 	// noEvict fails on a full account instead of retiring an idle session.
 	noEvict bool
+	// onSlot runs under the slot lock as the dial takes its connection slot
+	// (see reserveSlot): a spare counts as the account's free connection from
+	// that instant on.
+	onSlot func()
 }
 
 // dial opens a conversation socket. When Quick refuses it for an account that
@@ -318,7 +322,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	headers := http.Header{}
 	headers.Set("User-Agent", "Amazon Quick/"+appVersion)
-	slot, err := m.reserveSlot(ctx, acct.ID, !opts.noEvict)
+	slot, err := m.reserveSlot(ctx, acct.ID, !opts.noEvict, opts.onSlot)
 	if err != nil {
 		return nil, err
 	}

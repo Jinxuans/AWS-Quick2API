@@ -129,6 +129,7 @@ func main() {
 	manager.SetSessionTTL(cfg.SessionTTL())
 	manager.SetMaxSessionsPerAccount(cfg.MaxSessionsPerAccount)
 	manager.SetMaxConnectionsPerAccount(cfg.MaxConnectionsPerAccount)
+	manager.SetWarmSpare(cfg.WarmSpare())
 	manager.SetDormantTTL(cfg.DormantTTL())
 	statePath := cfg.SessionStatePath()
 	restored, pendingDeletes, err := manager.EnableSessionState(statePath)

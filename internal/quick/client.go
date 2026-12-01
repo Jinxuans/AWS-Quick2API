@@ -123,6 +123,10 @@ type Manager struct {
 	sessionTTL  time.Duration
 	maxSessions int
 	heartbeat   time.Duration
+	// warm holds one pre-dialed spare socket per account and warmTTL how long
+	// an unused one is kept, 0 meaning the pool is off (warm.go).
+	warm    warmPool
+	warmTTL atomic.Int64 // time.Duration
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64
@@ -272,6 +276,7 @@ func (m *Manager) getIdleTimeout() time.Duration {
 // is deleted.
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
+		m.stopSpares()
 		close(m.janitorStop)
 		if m.stateEnabled() {
 			<-m.stateDone
@@ -290,6 +295,7 @@ func (m *Manager) ActiveConnections() int {
 // 401, token refresh or proxy change), forgets its dormant sessions and stops
 // routing its prefixes there.
 func (m *Manager) InvalidateConn(accountID string) {
+	m.dropSpare(accountID, "invalidated")
 	var stale []*conversation
 	m.sessionsMu.Lock()
 	for key, entry := range m.sessions {

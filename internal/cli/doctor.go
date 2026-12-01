@@ -152,6 +152,7 @@ func configSummary(cfg config.Config, cfgPath string) map[string]any {
 		"max_sessions_per_account":    cfg.MaxSessionsPerAccount,
 		"session_ttl_sec":             cfg.SessionTTLSec,
 		"dormant_ttl_sec":             cfg.DormantTTLSec,
+		"warm_spare_sec":              cfg.WarmSpareSec,
 		"queue_wait_sec":              cfg.QueueWaitSec,
 		"quota_stop_percent":          cfg.QuotaStopPercent,
 		"quota_refresh_sec":           cfg.QuotaRefreshSec,

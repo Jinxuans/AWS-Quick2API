@@ -97,6 +97,12 @@ type Config struct {
 	// daily. Accounts an admin restored in the console are left alone. On by
 	// default; set false to leave accounts' skills as they are.
 	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
+	// WarmSpareSec keeps one Quick socket per account dialed ahead of time for
+	// the next new conversation, which then skips the dial (a few seconds from
+	// a server far from Quick). An unused spare is closed after this many
+	// seconds; it holds the account's headroom connection and gives way to
+	// any dial that needs it. < 0 turns it off.
+	WarmSpareSec int `yaml:"warm_spare_sec"`
 	// SessionStateFile keeps the cloud sessions a restart can resume. Empty
 	// derives a name in DataDir from the first listen address, so instances
 	// on different ports sharing a data directory never share a file.
@@ -135,6 +141,7 @@ func Default() Config {
 		RequestLogContent:        ContentOff,
 		RequestLogContentDays:    3,
 		CloudSkillsAutoDisable:   true,
+		WarmSpareSec:             300,
 	}
 }
 
@@ -230,6 +237,9 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.QueueWaitSec == 0 {
 		cfg.QueueWaitSec = 60
+	}
+	if cfg.WarmSpareSec == 0 {
+		cfg.WarmSpareSec = 300
 	}
 	if cfg.QuotaRefreshSec == 0 {
 		cfg.QuotaRefreshSec = 600
@@ -417,6 +427,14 @@ func (c Config) MaxBodyBytes() int64 {
 
 func (c Config) RefreshLead() time.Duration {
 	return time.Duration(c.RefreshLeadSec) * time.Second
+}
+
+// WarmSpare is how long an unused spare socket is kept; 0 means off.
+func (c Config) WarmSpare() time.Duration {
+	if c.WarmSpareSec < 0 {
+		return 0
+	}
+	return time.Duration(c.WarmSpareSec) * time.Second
 }
 
 func (c Config) ShouldDeleteSession() bool {

@@ -139,20 +139,22 @@ func (m *Manager) freeSlots(accountID string) int {
 }
 
 // ConnectionLoad reports the account's free Quick connections (free or being
-// freed) and how many it may hold right now; account selection weighs
-// accounts by it.
+// freed, plus an unused spare, which a dial releases at once) and how many it
+// may hold right now; account selection weighs accounts by it.
 func (m *Manager) ConnectionLoad(accountID string) (free, capacity int) {
 	m.slotMu.Lock()
 	defer m.slotMu.Unlock()
 	s := m.slotsLocked(accountID)
 	capacity = m.capLocked(s, time.Now())
-	return capacity - s.live + s.closing, capacity
+	// slotMu is taken before the pool's lock, never the other way round.
+	return capacity - s.live + s.closing + m.warm.spareFree(accountID), capacity
 }
 
 // reserveSlot takes a connection slot of the account. A full account retires
 // one idle pooled session at a time and waits for its slot, unless evict is
-// false.
-func (m *Manager) reserveSlot(ctx context.Context, accountID string, evict bool) (*slotToken, error) {
+// false. held, when set, runs under the slot lock as the slot is taken, so
+// that nothing sees the slot taken but not yet marked.
+func (m *Manager) reserveSlot(ctx context.Context, accountID string, evict bool, held func()) (*slotToken, error) {
 	timer := time.NewTimer(slotWait)
 	defer timer.Stop()
 	for {
@@ -161,6 +163,9 @@ func (m *Manager) reserveSlot(ctx context.Context, accountID string, evict bool)
 		limit := m.capLocked(s, time.Now())
 		if s.live < limit {
 			s.live++
+			if held != nil {
+				held()
+			}
 			m.slotMu.Unlock()
 			return &slotToken{mgr: m, accountID: accountID}, nil
 		}
@@ -171,7 +176,7 @@ func (m *Manager) reserveSlot(ctx context.Context, accountID string, evict bool)
 		full := func() error {
 			return connectionLimit(fmt.Sprintf("all %d Quick connections of account %s are in use", limit, accountID))
 		}
-		if closing == 0 && (!evict || !m.retireIdle(accountID, "capacity")) {
+		if closing == 0 && !m.dropSpare(accountID, "capacity") && (!evict || !m.retireIdle(accountID, "capacity")) {
 			return nil, full()
 		}
 		select {

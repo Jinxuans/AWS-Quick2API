@@ -209,10 +209,17 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	if err := validateHistory(imported); err != nil {
 		return nil, route, err
 	}
-	conv, err := m.dial(ctx, acct, req, dialOptions{})
-	if err != nil {
-		return nil, route, err
+	// A spare socket of the account, dialed ahead of time, replaces the dial.
+	conv := m.takeSpare(ctx, acct, req)
+	if conv != nil {
+		markWarm(&route)
+	} else {
+		var err error
+		if conv, err = m.dial(ctx, acct, req, dialOptions{}); err != nil {
+			return nil, route, err
+		}
 	}
+	m.noteDemand(acct.ID)
 	conv.origin = route.Path
 	route.Thread = conv.thread
 	conv.stickKey.Store(stickKey)
@@ -303,6 +310,7 @@ func (c *conversation) publishSession(key string, evictable, oneShot bool) {
 		m.retireIdle(c.acct.ID, "capacity")
 	}
 	m.ensureHeadroom(c.acct.ID)
+	m.refillIfDemand(c.acct.ID)
 }
 
 // cleanupSessions retires conversations that outlived the idle TTL: their
