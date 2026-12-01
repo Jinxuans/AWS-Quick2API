@@ -386,6 +386,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	retriedStale := false
 	retriedAuth := false
 	lastRotateErr := ""
+	// lastRotateCause is the setup failure that sent the request to another
+	// account, the failure to report when no account is left to try.
+	var lastRotateCause error
 	// A request finding every account's connections in use waits for one to
 	// free up instead of failing, until queueDeadline.
 	queueDeadline := started.Add(s.conf().QueueWait())
@@ -404,6 +407,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				if len(tried)+1 < maxRotate {
 					tried[acct.ID] = true
 					lastRotateErr = err.Error()
+					lastRotateCause = err
 					log.Printf("[chat] rotating away from account=%s req=%s: session setup failed: %v", acct.ID, id, err)
 					continue
 				}
@@ -417,12 +421,19 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				log.Printf("[chat] a Quick connection freed up; retrying req=%s", id)
 				tried = make(map[string]bool)
 				lastRotateErr = ""
+				lastRotateCause = nil
 				retriedStale = false
 				attempt = -1
 				continue
 			}
-			status, errCode := classifyStartError(err)
-			throttled := cooledDown(err)
+			failure := err
+			if errors.Is(err, auth.ErrAllCoolingDown) && lastRotateCause != nil {
+				// Nothing was left to pick because the accounts not yet tried
+				// are cooling down, which is not why this request failed.
+				failure = lastRotateCause
+			}
+			status, errCode := classifyStartError(failure)
+			throttled := cooledDown(failure)
 			if lastRotateErr != "" {
 				err = errors.New(lastRotateErr)
 			}
