@@ -197,6 +197,15 @@ func (l *requestLog) refreshRejected(account string, err error) {
 	}})
 }
 
+// queuedToolCall notes that the attempt's reply was a tool call taken from
+// Quick's queue, which has no usage of its own.
+func (l *requestLog) queuedToolCall() {
+	if l == nil {
+		return
+	}
+	l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: "queued_tool_call"})
+}
+
 // closeFailed writes the pending setup failure with the recovery that
 // followed it. next is the account of the next attempt, "" when the turn ends.
 func (l *requestLog) closeFailed(next string) {

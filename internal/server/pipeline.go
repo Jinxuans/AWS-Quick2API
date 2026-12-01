@@ -47,6 +47,14 @@ func estimateOutputTokens(bytes int) int {
 	return (bytes + 3) / 4
 }
 
+// queuedToolCallUsage is the usage reported with a tool call that came from
+// Quick's queue, where no model turn ran. See localReplyUsage for why it is
+// small instead of zero, and why the output is one token: the response that
+// delivered the first call already counted every call's arguments.
+func queuedToolCallUsage() *quick.TurnUsage {
+	return &quick.TurnUsage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2}
+}
+
 // pumpTurn consumes one upstream turn and drives a protocol sink. Retry
 // directives are returned to the caller so the request can be retried or
 // rotated without any protocol-specific code. The directive carries when the
@@ -254,6 +262,17 @@ finalize:
 	}
 	if tools > 0 && reason == "stop" {
 		reason = "tool_calls"
+	}
+	if tools > 0 && lastUsage == nil && !textOut && !hitStop {
+		// A tool call Quick handed over from its queue (the 2nd, 3rd... call
+		// of a parallel turn): no model ran for it, so Quick sent no usage,
+		// and its cost is already in the response that delivered the first
+		// call. The client still gets an explicit small usage; none at all
+		// makes a gateway in front of this one (new-api and similar) count
+		// the whole request with its own tokenizer. The log and the key's
+		// charge keep "no usage".
+		sink.Usage(queuedToolCallUsage())
+		rl.queuedToolCall()
 	}
 	sink.Finish(reason)
 	s.store.NoteSuccess(acct.ID)
