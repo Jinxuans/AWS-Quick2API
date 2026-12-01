@@ -95,6 +95,10 @@ type Attempt struct {
 	Detail   string `json:"detail,omitempty"`
 	Imported int    `json:"imported,omitempty"`
 	Thread   string `json:"thread,omitempty"`
+	// Warm marks an attempt that ran on a spare socket dialed ahead of time;
+	// SpareAgeMs is how long that socket had waited for it.
+	Warm       bool  `json:"warm,omitempty"`
+	SpareAgeMs int64 `json:"spare_age_ms,omitempty"`
 }
 
 // AttemptEnd closes an attempt. Retry names the recovery the gateway chose
