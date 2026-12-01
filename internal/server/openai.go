@@ -630,6 +630,10 @@ type chatMetrics struct {
 	sessionNew bool
 	// apiKey is the inference key the request used, "" for the console.
 	apiKey string
+	// cached marks a request answered from the reply cache.
+	cached bool
+	// warm marks a request whose answering attempt ran on a spare socket.
+	warm bool
 }
 
 func (s *Server) recordChatMetrics(m chatMetrics) {
@@ -646,6 +650,8 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		TTFTMs:     m.ttft.Milliseconds(),
 		SessionID:  m.sessionID,
 		SessionNew: m.sessionNew,
+		Cached:     m.cached,
+		Warm:       m.warm,
 	}
 	if m.ttft > 0 && rec.TTFTMs == 0 {
 		// Sub-millisecond output is still output; 0 would read as "none".
@@ -665,7 +671,10 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		rec.ServedModel = servedModelID(u)
 	}
 	s.metrics.Record(rec)
-	s.health.Record(m.httpStatus, rec.TTFTMs)
+	if !m.cached {
+		// A hit says nothing about how Quick is doing.
+		s.health.Record(m.httpStatus, rec.TTFTMs)
+	}
 	s.chargeKey(m.apiKey, int64(rec.TotalTokens))
 }
 

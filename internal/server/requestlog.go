@@ -55,6 +55,8 @@ type requestLog struct {
 	completed bool
 	reply     *chat.Message
 	pooled    bool
+	// warm reports that the current attempt ran on a spare socket.
+	warm bool
 
 	// streamed is the current attempt's reply as it arrived, without its
 	// thinking: what a reply that never completes is recorded from.
@@ -92,6 +94,8 @@ type turnOutcome struct {
 	finish     string
 	usage      *quick.TurnUsage
 	errMsg     string
+	// cached marks a reply served from the reply cache: it opened no session.
+	cached bool
 }
 
 func (s *Server) beginRequestLog(r *http.Request, id string, opts completionOptions, started time.Time) *requestLog {
@@ -167,6 +171,11 @@ func (l *requestLog) sessionNew() bool {
 	return l != nil && l.turn != nil && l.turn.New
 }
 
+// warmSpare reports that the answering attempt ran on a spare socket.
+func (l *requestLog) warmSpare() bool {
+	return l != nil && l.warm
+}
+
 // attempt records the account and cloud session one try used.
 func (l *requestLog) attempt(account string, sticky bool, route quick.Route) {
 	if l == nil {
@@ -179,16 +188,19 @@ func (l *requestLog) attempt(account string, sticky bool, route quick.Route) {
 	l.thinking = 0
 	l.thinkingText.Reset()
 	l.account = account
+	l.warm = route.Warm
 	l.frames = 0
 	l.turn.Attempt(convlog.Attempt{
-		N:        l.attempts,
-		Account:  account,
-		Sticky:   sticky,
-		Path:     route.Path,
-		Reason:   route.Reason,
-		Detail:   route.Detail,
-		Imported: route.Imported,
-		Thread:   route.Thread,
+		N:          l.attempts,
+		Account:    account,
+		Sticky:     sticky,
+		Path:       route.Path,
+		Reason:     route.Reason,
+		Detail:     route.Detail,
+		Imported:   route.Imported,
+		Thread:     route.Thread,
+		Warm:       route.Warm,
+		SpareAgeMs: route.SpareAge.Milliseconds(),
 	})
 }
 
@@ -338,6 +350,8 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 	status := out.status
 	closeReason := ""
 	switch {
+	case out.cached:
+		closeReason = "reply_cache"
 	case l.completed && l.pooled:
 		closeReason = "pooled"
 	case l.completed:

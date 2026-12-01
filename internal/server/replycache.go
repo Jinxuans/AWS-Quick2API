@@ -1,10 +1,12 @@
 package server
 
 import (
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"quick2api/internal/chat"
@@ -39,6 +41,10 @@ const replyCacheChunk = 12
 // timeSensitive matches requests whose right answer changes with the clock,
 // the weather or chance, which a cached reply would get wrong.
 var timeSensitive = regexp.MustCompile(`(?i)\b(today|tonight|tomorrow|yesterday|now|current(ly)?|latest|recent(ly)?|date|time|weather|random|news|price|stock)\b|今天|今晚|明天|昨天|现在|当前|最新|最近|日期|时间|几点|天气|随机|新闻|价格|股价`)
+
+// pointsAtAPage matches a request that names a page or file to fetch: its
+// answer follows what is there, not just the words of the request.
+var pointsAtAPage = regexp.MustCompile(`(?i)\b(https?|ftp|file)://|\bwww\.`)
 
 func (s *Server) applyReplyCache(cfg config.Config) {
 	s.replies.SetConfig(replycache.Config{
@@ -75,7 +81,7 @@ func (s *Server) replyCacheKey(opts completionOptions) (string, bool) {
 		text.WriteString(block.Text)
 	}
 	body := strings.TrimSpace(text.String())
-	if body == "" || utf8.RuneCountInString(body) > cfg.ReplyCacheMaxChars || timeSensitive.MatchString(body) {
+	if body == "" || utf8.RuneCountInString(body) > cfg.ReplyCacheMaxChars || timeSensitive.MatchString(body) || pointsAtAPage.MatchString(body) {
 		return "", false
 	}
 	return replycache.Key(
@@ -96,18 +102,29 @@ func boolText(b bool) string {
 // serveCachedReply writes a cached reply the way a model's would arrive: in
 // pieces for a stream. The usage is the small one a locally answered reply
 // carries (see localReplyUsage).
-func (s *Server) serveCachedReply(w http.ResponseWriter, r *http.Request, opts completionOptions, rl *requestLog, id string, created int64, out *sseWriter, reply string) {
+func (s *Server) serveCachedReply(w http.ResponseWriter, r *http.Request, opts completionOptions, rl *requestLog, id string, created int64, started time.Time, out *sseWriter, reply string) {
 	sink := opts.newSink(out, id, created, opts.modelEcho)
 	runes := []rune(reply)
 	for len(runes) > 0 {
 		n := min(replyCacheChunk, len(runes))
-		sink.Text(string(runes[:n]))
+		piece := string(runes[:n])
+		sink.Text(piece)
+		rl.observe(quick.StreamEvent{Kind: "text_delta", Text: piece})
 		runes = runes[n:]
 	}
 	sink.Usage(localReplyUsage(reply))
 	sink.Finish("stop")
-	rl.end(r.Context(), turnOutcome{status: "reply_cache", httpStatus: http.StatusOK, finish: "stop",
-		errMsg: "reply cache hit, not sent to Quick"})
+	// The request log and the console's request list record the hit like any
+	// other reply: a success, with the reply that was served. It used no
+	// tokens, account or session, and the log says so.
+	rl.observe(quick.StreamEvent{Kind: "complete", Reply: &chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: reply}}}})
+	s.recordChatMetrics(chatMetrics{
+		id: id, model: opts.modelEcho, stream: opts.stream, started: started,
+		status: "ok", httpStatus: http.StatusOK, ttft: time.Since(started),
+		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+		cached: true,
+	})
+	rl.end(r.Context(), turnOutcome{status: "ok", httpStatus: http.StatusOK, finish: "stop", cached: true})
 }
 
 // replyRecorder passes a turn through to its sink and keeps what a cache entry
@@ -165,9 +182,11 @@ func (r *replyRecorder) reply() (string, bool) {
 
 // learnReply records the outcome of a request the cache is allowed to learn
 // from: a good reply is stored and confirms the entry, a failed one drops it.
-func (s *Server) learnReply(key string, rec *replyRecorder, status string) {
+func (s *Server) learnReply(id, key string, rec *replyRecorder, status string) {
 	if rec.failed {
-		s.replies.Forget(key)
+		if s.replies.Forget(key) {
+			log.Printf("[chat] reply cache entry dropped: its re-check failed req=%s", id)
+		}
 		return
 	}
 	if status != "ok" {

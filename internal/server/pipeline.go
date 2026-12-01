@@ -403,8 +403,10 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	cacheKey, cacheable := s.replyCacheKey(opts)
 	if cacheable && s.store.HasAvailable() {
 		if hit := s.replies.Lookup(cacheKey); hit.Hit {
-			s.serveCachedReply(w, r, opts, rl, id, created, out, hit.Reply)
+			s.serveCachedReply(w, r, opts, rl, id, created, started, out, hit.Reply)
 			return
+		} else if hit.Probe {
+			log.Printf("[chat] reply cache entry is due for a re-check; req=%s goes to Quick", id)
 		}
 	}
 
@@ -538,10 +540,10 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
 				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
-				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),
 			})
 			if recorder != nil {
-				s.learnReply(cacheKey, recorder, directive.status)
+				s.learnReply(id, cacheKey, recorder, directive.status)
 			}
 			rl.end(r.Context(), turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg})
 			return
