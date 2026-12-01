@@ -207,3 +207,72 @@ func TestSessionRecapDetection(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code's prompt-suggestion request ("[SUGGESTION MODE: ...]", sent with
+// the conversation's own system prompt and tools) is answered without Quick in
+// every protocol. Sent upstream, a model that stays silent, as the prompt
+// allows, fails the whole request with an empty reply and closes the
+// conversation's pooled session, so the user's real next turn imports the
+// history again. The reply is empty: the client reads that as no suggestion.
+func TestSuggestionModeLeavesSessionUntouched(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) { complete(ws, "Answer.") }
+	dials := func() int {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return stub.dials
+	}
+
+	const first = `{"role":"user","content":"question"}`
+	const answered = first + `,{"role":"assistant","content":"Answer."}`
+	const suggestion = `<system-reminder>\nreminder\n</system-reminder>\n[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\nReply with ONLY the suggestion.`
+	if r := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[`+first+`]}`); r.Code != http.StatusOK {
+		t.Fatalf("first turn failed: %d %s", r.Code, r.Body.String())
+	}
+
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[` + answered + `,{"role":"user","content":"` + suggestion + `"}]}`},
+		{"/v1/chat/completions", `{"model":"quick-opus-5.5","stream":true,"messages":[` + answered + `,{"role":"user","content":"` + suggestion + `"}]}`},
+		{"/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"messages":[` + answered + `,{"role":"user","content":"` + suggestion + `"}]}`},
+		{"/v1/messages", `{"model":"quick-opus-5.5","max_tokens":64,"stream":true,"messages":[` + answered + `,{"role":"user","content":"` + suggestion + `"}]}`},
+		{"/v1/responses", `{"model":"quick-opus-5.5","input":[` + answered + `,{"role":"user","content":"` + suggestion + `"}]}`},
+	} {
+		response := postJSONTo(t, srv, tc.path, tc.body)
+		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "Answer.") {
+			t.Fatalf("%s: suggestion must be answered locally with no text, got %d %s", tc.path, response.Code, response.Body.String())
+		}
+	}
+	if got := dials(); got != 1 {
+		t.Fatalf("suggestions must not reach Quick: %d dials", got)
+	}
+	next := postAPI(srv, "/v1/chat/completions", `{"model":"quick-opus-5.5","messages":[`+answered+`,{"role":"user","content":"follow-up"}]}`)
+	if next.Code != http.StatusOK || dials() != 1 {
+		t.Fatalf("the real next turn must reuse the pooled session: %d %s, %d dials", next.Code, next.Body.String(), dials())
+	}
+}
+
+// Only a request whose last user message opens with the suggestion marker is a
+// suggestion request; the marker quoted in an earlier turn or mid-message is
+// an ordinary conversation.
+func TestSuggestionModeNeedsTheMarkerOpeningTheLastUserMessage(t *testing.T) {
+	user := func(text string) chat.Message {
+		return chat.Message{Role: "user", Blocks: []chat.Block{{Type: "text", Text: text}}}
+	}
+	for text, want := range map[string]bool{
+		"[SUGGESTION MODE: next]": true,
+		"[suggestion mode: next]": true,
+		"<system-reminder>x</system-reminder>\n[SUGGESTION MODE: next]": true,
+		"explain the [SUGGESTION MODE: x] feature":                      false,
+		"SUGGESTION MODE": false,
+		"":                false,
+	} {
+		if got := suggestionMode(chat.Request{Messages: []chat.Message{user(text)}}); got != want {
+			t.Errorf("suggestionMode(%q) = %v, want %v", text, got, want)
+		}
+	}
+	earlier := chat.Request{Messages: []chat.Message{user("[SUGGESTION MODE: x]"), {Role: "assistant"}, user("hello")}}
+	if suggestionMode(earlier) {
+		t.Error("a marker in an earlier turn is not a suggestion request")
+	}
+}

@@ -363,16 +363,18 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// Covers the early returns; the normal exits end the log with their outcome.
 	defer rl.end(r.Context(), turnOutcome{status: "client_gone", errMsg: "the client left before the reply"})
 
-	if composerPrediction(opts.request) {
+	if reply, note, ok := localSideReply(opts.request); ok {
 		// Answered here so the conversation's Quick session stays as it was
-		// (see composerPrediction).
+		// (see composerPrediction, suggestionMode).
 		sink := opts.newSink(out, id, created, opts.modelEcho)
-		sink.Text(noPrediction)
+		if reply != "" {
+			sink.Text(reply)
+		}
 		usage := localReplyUsage()
 		sink.Usage(usage)
 		sink.Finish("stop")
 		rl.end(r.Context(), turnOutcome{status: "side_channel", httpStatus: http.StatusOK, finish: "stop",
-			usage: usage, errMsg: "composer prediction answered locally, not sent to Quick"})
+			usage: usage, errMsg: note + " answered locally, not sent to Quick"})
 		return
 	}
 

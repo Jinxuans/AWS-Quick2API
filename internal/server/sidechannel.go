@@ -35,6 +35,37 @@ func composerPrediction(request chat.Request) bool {
 		strings.Contains(body, "<composer-prediction>")
 }
 
+// localSideReply is the reply to a side-channel request answered without
+// Quick, with a short name for the request log. The reply may be empty.
+func localSideReply(request chat.Request) (reply, note string, ok bool) {
+	switch {
+	case composerPrediction(request):
+		return noPrediction, "composer prediction", true
+	case suggestionMode(request):
+		return "", "suggestion mode", true
+	}
+	return "", "", false
+}
+
+// suggestionMode reports Claude Code's prompt-suggestion request: it is sent
+// after a reply with the conversation's own system prompt and tools plus a
+// last user message opening "[SUGGESTION MODE: ...]" that asks the model to
+// guess what the user types next, or to say nothing. Sent upstream it runs on
+// the conversation's pooled session like composerPrediction, and a model that
+// stays silent, as the prompt allows, ends in an empty-reply failure that
+// closes the session. It is answered here with no text, which the client reads
+// as "no suggestion".
+func suggestionMode(request chat.Request) bool {
+	body, ok := lastUserText(request)
+	if !ok {
+		return false
+	}
+	rest, _ := stripReminders(body)
+	return len(rest) >= len(suggestionModePrefix) && strings.EqualFold(rest[:len(suggestionModePrefix)], suggestionModePrefix)
+}
+
+const suggestionModePrefix = "[SUGGESTION MODE:"
+
 // awaySummaryPrompt opens Claude Code's away summary, its recap for a user
 // returning after a break.
 const awaySummaryPrompt = "The user stepped away and is coming back. Recap in under 40 words"
