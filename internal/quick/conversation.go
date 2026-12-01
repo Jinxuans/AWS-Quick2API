@@ -235,6 +235,9 @@ type conversation struct {
 	// lastRead is when the socket last delivered anything, a pong included
 	// (unix nanoseconds); pingLoop gives up on a socket silent too long.
 	lastRead atomic.Int64
+	// noiseDropped counts status-only batches readLoop dropped while no
+	// reader drained the queue.
+	noiseDropped atomic.Int64
 }
 
 // dialOptions qualify a conversation dial.
@@ -542,6 +545,18 @@ func (c *conversation) readLoop() {
 				}
 			}
 			batch = append(batch, event)
+		}
+		// An idle pooled conversation has no reader, and Quick keeps sending
+		// status frames on it (a keepalive every ~10 s, run and task lists,
+		// titles). Once the queue is half full, such a batch is dropped:
+		// blocking on it instead stops the socket from being read, so no pong
+		// arrives, and the heartbeat closes the session as pong_timeout long
+		// before its idle TTL, costing the next turn a history import. A batch
+		// holding any other frame is never dropped, as losing one would
+		// truncate a reply.
+		if len(batch) > 0 && len(c.batches) >= cap(c.batches)/2 && allIdleNoise(batch) {
+			c.noiseDropped.Add(1)
+			batch = nil
 		}
 		if len(batch) > 0 {
 			// Block instead of dropping: losing a batch silently truncates the

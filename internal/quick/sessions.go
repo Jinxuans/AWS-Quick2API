@@ -704,6 +704,16 @@ var idleNoise = map[string]bool{
 	"run_artifacts_saved": true, "usage_update": true,
 }
 
+// allIdleNoise reports a batch made only of idleNoise frames.
+func allIdleNoise(batch []inbound) bool {
+	for _, event := range batch {
+		if !idleNoise[event.kind] {
+			return false
+		}
+	}
+	return true
+}
+
 // turnActivity is what one turn's idle watchdog counts as progress.
 type turnActivity struct {
 	// tools counts Quick's own tools started and not yet finished, by
