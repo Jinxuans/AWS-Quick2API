@@ -97,12 +97,16 @@ type Config struct {
 	// daily. Accounts an admin restored in the console are left alone. On by
 	// default; set false to leave accounts' skills as they are.
 	CloudSkillsAutoDisable bool `yaml:"cloud_skills_auto_disable"`
-	// WarmSpareSec keeps one Quick socket per account dialed ahead of time for
-	// the next new conversation, which then skips the dial (a few seconds from
-	// a server far from Quick). An unused spare is closed after this many
-	// seconds; it holds the account's headroom connection and gives way to
-	// any dial that needs it. < 0 turns it off.
+	// WarmSpareSec keeps Quick sockets dialed ahead of time for the next new
+	// conversations, which then skip the dial (a few seconds from a server far
+	// from Quick). How many are held follows the rate of new conversations. An
+	// unused spare is closed after this many seconds; it holds its account's
+	// headroom connection and gives way to any dial that needs it. < 0 turns it
+	// off.
 	WarmSpareSec int `yaml:"warm_spare_sec"`
+	// WarmSpareMax caps how many spare sockets are held at once. 0 (the
+	// default) sizes the pool by the new conversations arriving alone.
+	WarmSpareMax int `yaml:"warm_spare_max"`
 	// ClaudeIdentity adds an identity instruction to every turn's prompt: the
 	// model answers who it is as Claude, made by Anthropic, and keeps the
 	// hosting product and the account holder's name and email out of its
@@ -260,6 +264,9 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.QuotaStopPercent < 0 || cfg.QuotaStopPercent > 100 {
 		return cfg, fmt.Errorf("quota_stop_percent must be between 0 (off) and 100, got %d", cfg.QuotaStopPercent)
+	}
+	if cfg.WarmSpareMax < 0 {
+		return cfg, fmt.Errorf("warm_spare_max must be 0 (sized by the arrival rate) or a positive cap, got %d", cfg.WarmSpareMax)
 	}
 	if strings.TrimSpace(cfg.APIKeyFile) == "" {
 		cfg.APIKeyFile = "api_key.txt"

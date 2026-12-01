@@ -277,3 +277,17 @@ func TestWarmSpareDefaultsOnAndCanBeTunedOrTurnedOff(t *testing.T) {
 		t.Fatalf("explicit -1: %v err=%v, want off", cfg.WarmSpare(), err)
 	}
 }
+
+func TestWarmSpareMaxDefaultsToAutoAndRejectsNegative(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil || cfg.WarmSpareMax != 0 {
+		t.Fatalf("default: %d err=%v, want 0 (sized by the arrival rate)", cfg.WarmSpareMax, err)
+	}
+	cfg, err = Load(writeConfig(t, "warm_spare_max: 2\n"))
+	if err != nil || cfg.WarmSpareMax != 2 {
+		t.Fatalf("explicit 2: %d err=%v", cfg.WarmSpareMax, err)
+	}
+	if _, err = Load(writeConfig(t, "warm_spare_max: -1\n")); err == nil {
+		t.Fatal("a negative warm_spare_max must be rejected")
+	}
+}

@@ -84,6 +84,18 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 		}
 	}
 
+	// A spare socket was dialed on an account drawn the way the pick below
+	// draws one, so a new conversation sent there skips the dial and spreads
+	// over the accounts as before. An account that cannot serve is passed over.
+	for _, id := range s.manager.WarmSpareAccounts() {
+		if exclude[id] {
+			continue
+		}
+		if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
+			return s.turnWithRefresh(ctx, acct, target, request, false, rl)
+		}
+	}
+
 	// Prefer an account with a free connection; fall back to the plain pick so
 	// a full pool still rotates and queues. Among the candidates the store
 	// draws by quota left, free connections and recent health.

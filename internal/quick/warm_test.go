@@ -3,12 +3,14 @@ package quick
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"quick2api/internal/auth"
 	"quick2api/internal/chat"
 )
 
@@ -305,7 +307,7 @@ func TestWarmSpareIsClosedWhenTheAccountIsInvalidated(t *testing.T) {
 }
 
 // The spare never starves a request: while every connection of the account is
-// taken by real work no spare is dialed, and a refill starts once one frees.
+// taken by real work no spare is dialed, and a spare is dialed once one frees.
 func TestWarmSpareWaitsForAFreeConnection(t *testing.T) {
 	_, manager := newWarmSetup(t)
 	manager.SetMaxConnectionsPerAccount(1)
@@ -313,14 +315,140 @@ func TestWarmSpareWaitsForAFreeConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manager.waitFreeSlot(context.Background(), "a1", 100*time.Millisecond) {
-		t.Fatal("a refill must not go ahead while real work holds the account's only connection")
+	manager.noteArrival()
+	waitUntil(t, "the placement to give up", func() bool {
+		manager.warm.mu.Lock()
+		defer manager.warm.mu.Unlock()
+		return manager.warm.placing == 0
+	})
+	if spareOf(manager, "a1") != nil {
+		t.Fatal("a spare must not be dialed while real work holds the account's only connection")
 	}
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		busy.release()
-	}()
-	if !manager.waitFreeSlot(context.Background(), "a1", 2*time.Second) {
-		t.Fatal("the refill must proceed once a connection frees")
+	busy.release()
+	manager.topUpSpares()
+	waitUntil(t, "the spare", func() bool { return spareOf(manager, "a1") != nil })
+}
+
+// newMultiWarmSetup is newWarmSetup with one account per id, all on the
+// same mock gateway.
+func newMultiWarmSetup(t *testing.T, ids ...string) (*mockGateway, *Manager) {
+	t.Helper()
+	gateway := newMockGateway(t)
+	accounts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		accounts = append(accounts, fmt.Sprintf(`{"id":%q,"tenant_url":%q,"access_token":"at","access_token_expiry":2000000000}`, id, gateway.srv.URL))
+	}
+	dir := writeAccountFiles(t, `{"accounts":[`+strings.Join(accounts, ",")+`]}`)
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	manager.SetWarmSpare(time.Minute)
+	return gateway, manager
+}
+
+// seedArrivals records n new conversations that just arrived, without
+// topping the pool up.
+func seedArrivals(m *Manager, n int) {
+	m.warm.mu.Lock()
+	defer m.warm.mu.Unlock()
+	now := time.Now()
+	for range n {
+		m.warm.arrivals = append(m.warm.arrivals, now)
+	}
+}
+
+func TestWarmTargetFollowsTheArrivalRate(t *testing.T) {
+	now := time.Now()
+	ago := func(n int, age time.Duration) []time.Time {
+		out := make([]time.Time, n)
+		for i := range out {
+			out[i] = now.Add(-age)
+		}
+		return out
+	}
+	ttl := 5 * time.Minute
+	cases := []struct {
+		name     string
+		arrivals []time.Time
+		ttl      time.Duration
+		dial     time.Duration
+		limit    int
+		want     int
+	}{
+		{"no arrivals", nil, ttl, 5 * time.Second, 0, 0},
+		{"only arrivals older than a spare lives", ago(5, 400*time.Second), ttl, 5 * time.Second, 0, 0},
+		{"a lone arrival inside the spare's life keeps one", ago(1, 200*time.Second), ttl, 5 * time.Second, 0, 1},
+		{"half a conversation a second covers two dials twice over", ago(30, 10*time.Second), ttl, 5 * time.Second, 0, 5},
+		{"the cap wins", ago(30, 10*time.Second), ttl, 5 * time.Second, 2, 2},
+		{"an unmeasured dial assumes five seconds", ago(30, 10*time.Second), ttl, 0, 0, 5},
+		{"a short spare life shortens the rate window", ago(30, 10*time.Second), 30 * time.Second, 5 * time.Second, 0, 10},
+		{"a slow dial needs more spares", ago(30, 10*time.Second), ttl, 10 * time.Second, 0, 10},
+	}
+	for _, c := range cases {
+		if got := warmTargetFor(c.arrivals, now, c.ttl, c.dial, c.limit); got != c.want {
+			t.Errorf("%s: target %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// Spares are placed on distinct accounts, as many as the arrivals call for,
+// and the next new conversation is pointed at one of them.
+func TestWarmSparesLandOnDistinctAccounts(t *testing.T) {
+	_, manager := newMultiWarmSetup(t, "a1", "a2", "a3")
+	seedArrivals(manager, 120)
+	manager.topUpSpares()
+	waitUntil(t, "three spares", func() bool { return manager.WarmSpares() == 3 })
+	seen := map[string]bool{}
+	for _, id := range manager.WarmSpareAccounts() {
+		seen[id] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("spare accounts %v, want one spare on each of three accounts", manager.WarmSpareAccounts())
+	}
+}
+
+// A cap limits the spares held, and lowering it closes the oldest ones.
+func TestWarmSpareMaxCapsAndEvictsTheOldest(t *testing.T) {
+	_, manager := newMultiWarmSetup(t, "a1", "a2", "a3")
+	manager.SetWarmSpareMax(2)
+	seedArrivals(manager, 120)
+	manager.topUpSpares()
+	waitUntil(t, "two spares", func() bool { return manager.WarmSpares() == 2 })
+	time.Sleep(200 * time.Millisecond)
+	if n := manager.WarmSpares(); n != 2 {
+		t.Fatalf("%d spares, want the cap of 2 to hold", n)
+	}
+
+	oldest := manager.WarmSpareAccounts()[0]
+	doomed := spareOf(manager, oldest)
+	manager.SetWarmSpareMax(1)
+	if n := manager.WarmSpares(); n != 1 {
+		t.Fatalf("%d spares after lowering the cap to 1", n)
+	}
+	if !doomed.closed.Load() || spareOf(manager, oldest) != nil {
+		t.Fatal("lowering the cap must close the oldest spare")
+	}
+
+	// Raising the cap, or removing it, lets the arrivals size the pool again:
+	// the dials measured so far were fast, so it takes a busier minute.
+	manager.SetWarmSpareMax(0)
+	seedArrivals(manager, 1200)
+	manager.topUpSpares()
+	waitUntil(t, "three spares again", func() bool { return manager.WarmSpares() == 3 })
+}
+
+// With no arrivals within a spare's life nothing is held.
+func TestWarmPoolStaysEmptyWithoutArrivals(t *testing.T) {
+	_, manager := newMultiWarmSetup(t, "a1", "a2")
+	manager.topUpSpares()
+	time.Sleep(200 * time.Millisecond)
+	if n := manager.WarmSpares(); n != 0 {
+		t.Fatalf("%d spares held with no new conversation having arrived", n)
 	}
 }

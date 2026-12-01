@@ -220,7 +220,7 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 			return nil, route, err
 		}
 	}
-	m.noteDemand(acct.ID)
+	m.noteArrival()
 	conv.origin = route.Path
 	route.Thread = conv.thread
 	conv.stickKey.Store(stickKey)
@@ -311,7 +311,7 @@ func (c *conversation) publishSession(key string, evictable, oneShot bool) {
 		m.retireIdle(c.acct.ID, "capacity")
 	}
 	m.ensureHeadroom(c.acct.ID)
-	m.refillIfDemand(c.acct.ID)
+	m.topUpSpares()
 }
 
 // cleanupSessions retires conversations that outlived the idle TTL: their

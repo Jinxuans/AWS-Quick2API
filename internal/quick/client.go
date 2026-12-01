@@ -123,10 +123,12 @@ type Manager struct {
 	sessionTTL  time.Duration
 	maxSessions int
 	heartbeat   time.Duration
-	// warm holds one pre-dialed spare socket per account and warmTTL how long
-	// an unused one is kept, 0 meaning the pool is off (warm.go).
+	// warm holds the pre-dialed spare sockets, warmTTL how long an unused one
+	// is kept (0: the pool is off) and warmMax how many may be held at once
+	// (0: as many as the arrivals call for; warm.go).
 	warm    warmPool
 	warmTTL atomic.Int64 // time.Duration
+	warmMax atomic.Int64
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64

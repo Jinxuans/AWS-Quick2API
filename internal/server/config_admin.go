@@ -171,6 +171,8 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.manager.SetDormantTTL(next.DormantTTL())
 		case "warm_spare_sec":
 			s.manager.SetWarmSpare(next.WarmSpare())
+		case "warm_spare_max":
+			s.manager.SetWarmSpareMax(next.WarmSpareMax)
 		case "quota_stop_percent":
 			s.store.SetQuotaStopPercent(next.QuotaStopPercent)
 		case "quota_refresh_sec":
