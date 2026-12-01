@@ -291,3 +291,19 @@ func TestWarmSpareMaxDefaultsToAutoAndRejectsNegative(t *testing.T) {
 		t.Fatal("a negative warm_spare_max must be rejected")
 	}
 }
+
+func TestReplyCacheDefaultsOffAndNormalizesItsBounds(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil || cfg.ReplyCacheTTL() != 0 || cfg.ReplyCacheProbe() != 10*time.Minute ||
+		cfg.ReplyCacheVariants != 3 || cfg.ReplyCacheMaxChars != 200 || cfg.ReplyCacheEntries != 512 {
+		t.Fatalf("defaults: %+v err=%v", cfg, err)
+	}
+	cfg, err = Load(writeConfig(t, "reply_cache_sec: 3600\nreply_cache_probe_sec: -1\nreply_cache_variants: 5\n"))
+	if err != nil || cfg.ReplyCacheTTL() != time.Hour || cfg.ReplyCacheProbe() != 0 || cfg.ReplyCacheVariants != 5 {
+		t.Fatalf("explicit: ttl=%v probe=%v variants=%d err=%v", cfg.ReplyCacheTTL(), cfg.ReplyCacheProbe(), cfg.ReplyCacheVariants, err)
+	}
+	cfg, err = Load(writeConfig(t, "reply_cache_sec: -5\nreply_cache_variants: -1\nreply_cache_entries: 0\n"))
+	if err != nil || cfg.ReplyCacheTTL() != 0 || cfg.ReplyCacheVariants != 3 || cfg.ReplyCacheEntries != 512 {
+		t.Fatalf("a negative ttl is off and bad bounds fall back: %+v err=%v", cfg, err)
+	}
+}

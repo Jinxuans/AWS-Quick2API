@@ -107,6 +107,23 @@ type Config struct {
 	// WarmSpareMax caps how many spare sockets are held at once. 0 (the
 	// default) sizes the pool by the new conversations arriving alone.
 	WarmSpareMax int `yaml:"warm_spare_max"`
+	// ReplyCacheSec answers a repeated short request (a greeting, a one-line
+	// probe) from memory without a Quick session: how long a reply is kept
+	// after it was last confirmed by Quick. 0 or < 0 turns it off (default).
+	ReplyCacheSec int `yaml:"reply_cache_sec"`
+	// ReplyCacheProbeSec sends a cached request to Quick again once its
+	// reply is this old, so an outage shows up instead of staying hidden
+	// behind the cache. 0 uses the default; < 0 never probes.
+	ReplyCacheProbeSec int `yaml:"reply_cache_probe_sec"`
+	// ReplyCacheVariants is how many different replies one request keeps;
+	// hits rotate through them. <= 0 uses the default.
+	ReplyCacheVariants int `yaml:"reply_cache_variants"`
+	// ReplyCacheMaxChars is the longest request text that is cached. <= 0
+	// uses the default.
+	ReplyCacheMaxChars int `yaml:"reply_cache_max_chars"`
+	// ReplyCacheEntries bounds how many requests are cached, least recently
+	// used out first. <= 0 uses the default.
+	ReplyCacheEntries int `yaml:"reply_cache_entries"`
 	// ClaudeIdentity adds an identity instruction to every turn's prompt: the
 	// model answers who it is as Claude, made by Anthropic, and keeps the
 	// hosting product and the account holder's name and email out of its
@@ -156,6 +173,10 @@ func Default() Config {
 		RequestLogContentDays:    3,
 		CloudSkillsAutoDisable:   true,
 		WarmSpareSec:             300,
+		ReplyCacheProbeSec:       600,
+		ReplyCacheVariants:       3,
+		ReplyCacheMaxChars:       200,
+		ReplyCacheEntries:        512,
 		ClaudeIdentity:           true,
 	}
 }
@@ -267,6 +288,18 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.WarmSpareMax < 0 {
 		return cfg, fmt.Errorf("warm_spare_max must be 0 (sized by the arrival rate) or a positive cap, got %d", cfg.WarmSpareMax)
+	}
+	if cfg.ReplyCacheProbeSec == 0 {
+		cfg.ReplyCacheProbeSec = 600
+	}
+	if cfg.ReplyCacheVariants <= 0 {
+		cfg.ReplyCacheVariants = 3
+	}
+	if cfg.ReplyCacheMaxChars <= 0 {
+		cfg.ReplyCacheMaxChars = 200
+	}
+	if cfg.ReplyCacheEntries <= 0 {
+		cfg.ReplyCacheEntries = 512
 	}
 	if strings.TrimSpace(cfg.APIKeyFile) == "" {
 		cfg.APIKeyFile = "api_key.txt"
@@ -453,6 +486,23 @@ func (c Config) WarmSpare() time.Duration {
 		return 0
 	}
 	return time.Duration(c.WarmSpareSec) * time.Second
+}
+
+// ReplyCacheTTL is how long a cached reply lives; 0 means the cache is off.
+func (c Config) ReplyCacheTTL() time.Duration {
+	if c.ReplyCacheSec <= 0 {
+		return 0
+	}
+	return time.Duration(c.ReplyCacheSec) * time.Second
+}
+
+// ReplyCacheProbe is how old a cached reply gets before the request goes to
+// Quick again; 0 means never.
+func (c Config) ReplyCacheProbe() time.Duration {
+	if c.ReplyCacheProbeSec < 0 {
+		return 0
+	}
+	return time.Duration(c.ReplyCacheProbeSec) * time.Second
 }
 
 func (c Config) ShouldDeleteSession() bool {
