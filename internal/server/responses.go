@@ -12,6 +12,7 @@ import (
 
 	"quick2api/internal/chat"
 	"quick2api/internal/models"
+	"quick2api/internal/prompts"
 	"quick2api/internal/quick"
 )
 
@@ -283,7 +284,7 @@ func responsesInput(raw json.RawMessage, addTools func([]json.RawMessage) error,
 				}
 				if len(parts) > 0 {
 					messages = append(messages, chat.Message{Role: "user", Blocks: []chat.Block{{
-						Type: "text", Text: "<system-reminder>\n" + strings.Join(parts, "\n\n") + "\n</system-reminder>",
+						Type: "text", Text: prompts.Reminder(strings.Join(parts, "\n\n")),
 					}}})
 				}
 				continue
@@ -525,15 +526,15 @@ func responsesOutput(raw json.RawMessage, imageIndex *int) []chat.Block {
 				blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
 				continue
 			}
-			blocks = append(blocks, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+			blocks = append(blocks, chat.Block{Type: "text", Text: prompts.UnreadableImage})
 		case "input_file":
 			if file, ok := responsesFile(part.Filename, part.FileData, part.FileURL, imageIndex); ok {
 				blocks = append(blocks, chat.Block{Type: "image", Digest: chat.ImageDigest(file), Image: &file})
 				continue
 			}
-			blocks = append(blocks, chat.Block{Type: "text", Text: "[unreadable file omitted]"})
+			blocks = append(blocks, chat.Block{Type: "text", Text: prompts.UnreadableFile})
 		default:
-			blocks = append(blocks, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
+			blocks = append(blocks, chat.Block{Type: "text", Text: prompts.NonTextToolOutput})
 		}
 	}
 	return blocks
@@ -728,9 +729,9 @@ func responsesFormatDirective(raw json.RawMessage) string {
 	}
 	switch format.Type {
 	case "json_object":
-		return "[Output Format] Respond with a single valid JSON object only, with no surrounding markdown code fences or extra commentary."
+		return prompts.OutputFormatJSONObject
 	case "json_schema":
-		return fmt.Sprintf("[Output Format] Respond with a single valid JSON value strictly conforming to this JSON Schema, with no surrounding markdown fences or extra commentary:\n%s", string(format.Schema))
+		return prompts.OutputFormatJSONSchema(string(format.Schema))
 	default:
 		return ""
 	}

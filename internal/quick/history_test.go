@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 func toolUse(id, name string) chat.Block {
@@ -175,7 +176,7 @@ func TestHistoryMarksImageOnlyUserTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("image-only user turn failed to import: %v", err)
 	}
-	if content := events[0]["data"].(map[string]any)["content"]; content != historyImagePlaceholder {
+	if content := events[0]["data"].(map[string]any)["content"]; content != prompts.ImageEarlier {
 		t.Fatalf("user content = %q, want the image placeholder", content)
 	}
 }

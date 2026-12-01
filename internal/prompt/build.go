@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 // DefaultMaxTokens mirrors the caller-visible default. Quick's cloud agent
@@ -96,7 +97,7 @@ func appendMessage(out *chat.Request, message Message, final bool) error {
 			Role: "user",
 			Blocks: []chat.Block{{
 				Type: "text",
-				Text: "<system-reminder>\n" + text + "\n</system-reminder>",
+				Text: prompts.Reminder(text),
 			}},
 		})
 		return nil
@@ -118,9 +119,9 @@ func appendMessage(out *chat.Request, message Message, final bool) error {
 			}
 		}
 		if !hasText && len(images) > 0 {
-			placeholder := "[image attached earlier in this conversation]"
+			placeholder := prompts.ImageEarlier
 			if final {
-				placeholder = "Continue."
+				placeholder = prompts.Continue
 			}
 			blocks = append([]chat.Block{{Type: "text", Text: placeholder}}, blocks...)
 		}
@@ -274,9 +275,9 @@ func directives(choice chat.ToolChoice, format json.RawMessage) string {
 	var parts []string
 	switch choice.Mode {
 	case chat.ChoiceRequired:
-		parts = append(parts, "[Tool Choice = REQUIRED] You MUST call at least one of the declared caller tools in this turn.")
+		parts = append(parts, prompts.ToolChoiceRequired)
 	case chat.ChoiceNamed:
-		parts = append(parts, fmt.Sprintf("[Tool Choice = FORCED] You MUST call the declared tool named %q in this turn.", choice.Name))
+		parts = append(parts, prompts.ToolChoiceNamed(choice.Name))
 	}
 	if directive := responseFormatDirective(format); directive != "" {
 		parts = append(parts, directive)
@@ -297,9 +298,9 @@ func responseFormatDirective(raw json.RawMessage) string {
 	}
 	switch format.Type {
 	case "json_object":
-		return "[Output Format] Respond with a single valid JSON object only, with no surrounding markdown code fences or extra commentary."
+		return prompts.OutputFormatJSONObject
 	case "json_schema":
-		return fmt.Sprintf("[Output Format] Respond with a single valid JSON value strictly conforming to this JSON Schema, with no surrounding markdown fences or extra commentary:\n%s", string(format.JSONSchema))
+		return prompts.OutputFormatJSONSchema(string(format.JSONSchema))
 	default:
 		return ""
 	}

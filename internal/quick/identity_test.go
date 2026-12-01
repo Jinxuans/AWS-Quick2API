@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 func identityPrompts(t *testing.T, req TurnRequest, tools []chat.Tool) promptSet {
@@ -29,7 +30,7 @@ func TestPromptCarriesClaudeIdentityOnlyWhenEnabled(t *testing.T) {
 	}
 	// The client's own persona follows the identity block, so it can refine
 	// the self-introduction.
-	if i, j := strings.Index(on.custom, claudeIdentity), strings.Index(on.custom, system); i < 0 || j < i {
+	if i, j := strings.Index(on.custom, prompts.ClaudeIdentity), strings.Index(on.custom, system); i < 0 || j < i {
 		t.Errorf("identity block must precede the client system text: identity at %d, system at %d", i, j)
 	}
 	if !strings.Contains(on.custom, "tool routing") {
@@ -46,7 +47,7 @@ func TestPromptCarriesClaudeIdentityOnlyWhenEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.TrimSpace(clientPresentation + system + registry.routingInstructions("", outpostName("thread-1")))
+	want := strings.TrimSpace(prompts.ClientPresentation + system + registry.routingInstructions("", outpostName("thread-1")))
 	if off.custom != want {
 		t.Errorf("disabled prompt changed: %q", off.custom)
 	}

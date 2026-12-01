@@ -15,6 +15,7 @@ import (
 
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 type sessionEntry struct {
@@ -477,11 +478,11 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		if strings.TrimSpace(text) == "" {
 			switch {
 			case importedResults && len(resultImages) > 0:
-				text = "Continue responding to the latest user request using the completed tool results in the conversation. The images those tool results returned are attached to this message."
+				text = prompts.ContinueAfterToolResultImages
 			case importedResults:
-				text = "Continue responding to the latest user request using the completed tool results in the conversation."
+				text = prompts.ContinueAfterToolResults
 			default:
-				text = "Continue."
+				text = prompts.Continue
 			}
 		}
 		attachments, failed, err := c.uploadImages(ctx, images)
@@ -493,7 +494,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			// Some attachments went through: the turn runs, and the model is
 			// told what it cannot see so it does not guess at the rest.
 			log.Printf("[quick-ws] attachment warning %s: %s", c.logTag(), strings.Join(failed, "; "))
-			text += fmt.Sprintf("\n\n[Quick2API: %d attachment(s) could not be delivered and are not visible to you: %s]", len(failed), strings.Join(failed, "; "))
+			text += prompts.AttachmentsNotDelivered(failed)
 		}
 		c.startPreloadWatch()
 		c.staged = nil
@@ -855,9 +856,9 @@ type promptSet struct {
 }
 
 func (c *conversation) promptSet(req TurnRequest) promptSet {
-	presentation := clientPresentation
+	presentation := prompts.ClientPresentation
 	if req.ClaudeIdentity {
-		presentation += claudeIdentity
+		presentation += prompts.ClaudeIdentity
 	}
 	custom := presentation + req.System
 	if req.Directive != "" {
@@ -868,7 +869,7 @@ func (c *conversation) promptSet(req TurnRequest) promptSet {
 	if routing := c.registry.routingInstructions(c.outpost, outpostName(c.thread)); routing != "" {
 		custom += routing
 	}
-	compact := presentation + "\n[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools."
+	compact := presentation + prompts.StagingCompact
 	return promptSet{custom: strings.TrimSpace(custom), compact: compact}
 }
 

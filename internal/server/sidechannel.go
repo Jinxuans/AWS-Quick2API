@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 	"quick2api/internal/quick"
 )
 
@@ -33,7 +34,7 @@ func localReplyUsage(reply string) *quick.TurnUsage {
 // also gives up on it after about 15 seconds, which closes the session.
 func composerPrediction(request chat.Request) bool {
 	body, ok := lastUserText(request)
-	return ok && strings.HasPrefix(body, "<system-reminder>") &&
+	return ok && strings.HasPrefix(body, prompts.ReminderOpen) &&
 		strings.Contains(body, "Ephemeral side-channel turn") &&
 		strings.Contains(body, "<composer-prediction>")
 }
@@ -111,7 +112,7 @@ func lastUserText(request chat.Request) (string, bool) {
 // stripReminders splits the <system-reminder> blocks that open body, which
 // clients prepend to a user message, from the text after them.
 func stripReminders(body string) (rest, reminders string) {
-	const open, closing = "<system-reminder>", "</system-reminder>"
+	const open, closing = prompts.ReminderOpen, prompts.ReminderClose
 	var stripped strings.Builder
 	for strings.HasPrefix(body, open) {
 		end := strings.Index(body, closing)

@@ -8,11 +8,8 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
-
-// historyImagePlaceholder stands in for a history user turn that consisted
-// only of images; it matches the marker the OpenAI converter writes.
-const historyImagePlaceholder = "[image attached earlier in this conversation]"
 
 // historyEvents converts a completed conversation prefix into Quick's native
 // session events.
@@ -124,7 +121,7 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 						case "text":
 							text = part.Text
 						case "image":
-							text = "[image]"
+							text = prompts.ToolResultImage
 						default:
 							return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_result %q contains a %q block; Quick history holds only text and image tool output", block.ToolUseID, part.Type))
 						}
@@ -160,7 +157,7 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 				return nil, invalidRequest(fmt.Sprintf("cannot import history: tool_use %s has no tool_result in the following user turn", unanswered()))
 			}
 			if text == "" && results == 0 && images > 0 {
-				text = historyImagePlaceholder
+				text = prompts.ImageEarlier
 			}
 			if text != "" {
 				push("message_user", messageID, map[string]any{"content": text, "attachments": []any{}})

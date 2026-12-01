@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 // maxToolDescription is Quick's hard limit on putOutpost descriptions. Longer
@@ -231,9 +232,9 @@ func (r *toolRegistry) routingInstructions(outpostID, device string) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n# Quick2API tool routing\nThis request's client executes its own tools on device %s (%s). Use these registered tools for client actions and return their results to the user. Use only this device and the exact registered names below; other devices belong to other client conversations. Client file paths are arguments to these tools; they are not Quick cloud filesystem paths. Do not substitute Quick's built-in file search, VFS, or another device for a client tool. Tool name mapping:\n", outpostID, device)
+	b.WriteString(prompts.ToolRouting(outpostID, device))
 	for _, tool := range r.tools {
-		fmt.Fprintf(&b, "- %s: %s (wire name %s)\n", tool.Name, modelToolName(device, tool.Name), toolAlias(tool.Name))
+		b.WriteString(prompts.ToolRoutingEntry(tool.Name, modelToolName(device, tool.Name), toolAlias(tool.Name)))
 	}
 	return b.String()
 }

@@ -10,6 +10,7 @@ import (
 
 	"quick2api/internal/chat"
 	"quick2api/internal/models"
+	"quick2api/internal/prompts"
 	"quick2api/internal/quick"
 )
 
@@ -275,7 +276,7 @@ func anthropicSystemTurn(raw json.RawMessage) ([]chat.Block, []anthropicTool) {
 			if strings.TrimSpace(block.Text) == "" || isClientTokenCounter(block.Text) {
 				continue
 			}
-			out = append(out, chat.Block{Type: "text", Text: "<system-reminder>\n" + block.Text + "\n</system-reminder>"})
+			out = append(out, chat.Block{Type: "text", Text: prompts.Reminder(block.Text)})
 		case "tool_addition":
 			if block.Tool.Definition.Name != "" {
 				tools = append(tools, block.Tool.Definition)
@@ -422,7 +423,7 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 				Content string `json:"content"`
 			}
 			if err := json.Unmarshal(rawBlock, &block); err == nil && strings.TrimSpace(block.Content) != "" {
-				out = append(out, chat.Block{Type: "text", Text: "[Summary of the earlier conversation]\n" + block.Content + "\n"})
+				out = append(out, chat.Block{Type: "text", Text: prompts.CompactionSummary(block.Content)})
 			}
 		default:
 			// Server-tool blocks and other first-party extensions have no
@@ -502,14 +503,14 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
 				continue
 			}
-			out = append(out, chat.Block{Type: "text", Text: "[unreadable image omitted]"})
+			out = append(out, chat.Block{Type: "text", Text: prompts.UnreadableImage})
 		case "document":
 			file, isFile, ok := anthropicFile(rawBlock, imageIndex)
 			switch {
 			case !isFile:
 				out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
 			case !ok:
-				out = append(out, chat.Block{Type: "text", Text: "[unreadable document omitted]"})
+				out = append(out, chat.Block{Type: "text", Text: prompts.UnreadableDocument})
 			default:
 				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(file), Image: &file})
 			}
@@ -518,7 +519,7 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 				out = append(out, chat.Block{Type: "text", Text: text})
 			}
 		default:
-			out = append(out, chat.Block{Type: "text", Text: "[non-text tool output omitted]"})
+			out = append(out, chat.Block{Type: "text", Text: prompts.NonTextToolOutput})
 		}
 	}
 	return out
@@ -547,16 +548,9 @@ func anthropicSearchResultText(raw json.RawMessage) string {
 	if len(body) == 0 {
 		return ""
 	}
-	header := "[Search result"
-	if title := strings.TrimSpace(block.Title); title != "" {
-		header += ": " + title
-	}
-	if block.Source != "" {
-		header += " (" + block.Source + ")"
-	}
-	// Adjacent text blocks are merged without a separator, so end the result
-	// on a line break to keep whatever follows apart from it.
-	return header + "]\n" + strings.Join(body, "\n") + "\n"
+	// Adjacent text blocks are merged without a separator, and the rendering
+	// ends on a line break so whatever follows stays apart from it.
+	return prompts.SearchResult(block.Title, block.Source, strings.Join(body, "\n"))
 }
 
 // anthropicFile reads a document block whose source is base64 data or a URL
@@ -610,10 +604,10 @@ func anthropicDocumentText(raw json.RawMessage) string {
 		}
 	}
 	if strings.TrimSpace(text) == "" {
-		return "[document omitted: Quick cloud cannot read documents]"
+		return prompts.DocumentOmitted
 	}
 	if block.Title != "" {
-		return "[document: " + block.Title + "]\n" + text
+		return prompts.DocumentTitled(block.Title, text)
 	}
 	return text
 }

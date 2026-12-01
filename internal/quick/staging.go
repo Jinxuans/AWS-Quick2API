@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"quick2api/internal/prompts"
 )
 
 const (
@@ -21,9 +23,6 @@ const (
 	// MaxStagedTurns caps automatic multi-turn context staging (~900 KB UTF-8,
 	// roughly Claude's 200K token context window) so pathological payloads fail
 	MaxStagedTurns = 16
-
-	stagingSystemDirective = "[Direct API Mode] Do NOT invoke any AWS Quick built-in tools. Acknowledge each incoming part briefly with 'OK' and wait for the final part."
-	defaultCompactFallback = "[Direct API Mode] Use the reference notes and context from earlier parts of this conversation. Do NOT invoke any built-in AWS Quick workspace, file, code, browser, memory, search, or connector tools."
 )
 
 // ContextOverflowError indicates a prompt exceeds the gateway's safe multi-turn staging cap.
@@ -110,19 +109,20 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	// whenever it leaves at least MinFinalTextHeadroom bytes for the final user text.
 	// This keeps all system/tool rules in Quick's system slot (immune to user-message
 	// prompt-attack false positives) and preserves 100% tool-calling accuracy.
-	const finalPrefixSample = "Part 99 of 99 (final part). Please respond now based on all parts above.\n\n"
-	const refPrefixSample = "Part 99 of 99 (reference notes). Please reply with 'OK' and wait for the next part.\n\n"
-	const convPrefixSample = "Part 99 of 99 (conversation context). Please reply with 'OK' and wait for the next part.\n\n"
-	const attPrefixSample = "Part 99 of 99 (attached files). Please reply with 'OK' and wait for the next part.\n\n"
-	const attOnlyBody = "Attached files for this conversation are included with this part."
+	// A header's length depends on its label and the digits of its numbers, so
+	// "99 of 99" is as long as any real part (there are at most MaxStagedTurns).
+	finalPrefixSample := prompts.FinalPartHeader(99, 99)
+	refPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("reference"))
+	convPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("conversation"))
+	attPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("attachments"))
 
 	// When staging across multiple turns, place Attachments on the first staging turn
-	// (which uses the tiny stagingSystemDirective) instead of the final turn. Quick retains
+	// (which uses the tiny prompts.StagingDirective) instead of the final turn. Quick retains
 	// Turn 0 attachments across the thread, so images never steal bytes from the final turn's
 	// custom_prompt budget.
 	stageAttachmentsOnFirst := len(req.Attachments) > 0
 	if stageAttachmentsOnFirst {
-		attOverhead, aerr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", stagingSystemDirective, attPrefixSample+attOnlyBody, req.Attachments)
+		attOverhead, aerr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", prompts.StagingDirective, attPrefixSample+prompts.AttachmentsPartBody, req.Attachments)
 		if aerr != nil {
 			return nil, singleSize, aerr
 		}
@@ -133,7 +133,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	keepCustomPromptInline := false
 	finalCP := strings.TrimSpace(req.CompactCustomPrompt)
 	if finalCP == "" {
-		finalCP = defaultCompactFallback
+		finalCP = prompts.StagingFallback
 	}
 	stageBody := ""
 	if req.CustomPrompt == "" {
@@ -173,7 +173,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	}
 	if finalOverhead+MinFinalTextHeadroom > maxInnerBytes {
 		keepCustomPromptInline = false
-		finalCP = defaultCompactFallback
+		finalCP = prompts.StagingFallback
 		stageBody = strings.TrimSpace(req.StageableCustomBody)
 		if stageBody == "" {
 			stageBody = req.CustomPrompt
@@ -231,7 +231,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			if best == 0 {
 				if len(curAtts) > 0 {
 					// Attachments nearly filled Turn 0 on their own; give them a dedicated first part.
-					parts = append(parts, rawPart{kind: "attachments", body: attOnlyBody})
+					parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 					if len(parts) >= MaxStagedTurns {
 						return &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
 					}
@@ -254,7 +254,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 
 	// Stage only the overflow prefix when full CustomPrompt exceeds final-turn capacity.
 	if !keepCustomPromptInline && stageBody != "" {
-		if cerr := sliceForFrame(stageBody, "reference", stagingSystemDirective, "low", refPrefixSample, maxInnerBytes); cerr != nil {
+		if cerr := sliceForFrame(stageBody, "reference", prompts.StagingDirective, "low", refPrefixSample, maxInnerBytes); cerr != nil {
 			return nil, singleSize, cerr
 		}
 	}
@@ -262,14 +262,14 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	// Slice Text so every staging turn and the final turn (with finalCP) fit strictly <= maxInnerBytes.
 	if req.Text == "" {
 		if stageAttachmentsOnFirst && len(parts) == 0 {
-			parts = append(parts, rawPart{kind: "attachments", body: attOnlyBody})
+			parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 		}
-		parts = append(parts, rawPart{kind: "conversation", body: "Continue."})
+		parts = append(parts, rawPart{kind: "conversation", body: prompts.Continue})
 	} else if sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+req.Text, nil); merr == nil && sz <= maxInnerBytes {
 		// If singleSize exceeded maxInnerBytes only because of attachments (while Text+finalCP fits alone),
 		// put attachments on a dedicated Part 1 so the final turn stays strictly <= maxInnerBytes.
 		if stageAttachmentsOnFirst && len(parts) == 0 {
-			parts = append(parts, rawPart{kind: "attachments", body: attOnlyBody})
+			parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 		}
 		parts = append(parts, rawPart{kind: "conversation", body: req.Text})
 	} else {
@@ -283,7 +283,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			}
 			curAtts := attsForNextPart()
 			fit := func(n int) bool {
-				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", stagingSystemDirective, convPrefixSample+rem[:n], curAtts)
+				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", prompts.StagingDirective, convPrefixSample+rem[:n], curAtts)
 				return merr == nil && sz <= maxInnerBytes
 			}
 			lo, hi, best := 1, len(rem), 0
@@ -303,7 +303,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			}
 			if best == 0 {
 				if len(curAtts) > 0 {
-					parts = append(parts, rawPart{kind: "attachments", body: attOnlyBody})
+					parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 					if len(parts) >= MaxStagedTurns {
 						return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
 					}
@@ -369,29 +369,16 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			turnAtts = req.Attachments
 		}
 		if !isFinal {
-			label := "conversation context"
-			switch p.kind {
-			case "reference":
-				label = "reference notes"
-			case "attachments":
-				label = "attached files"
-			}
-			txt := fmt.Sprintf(
-				"Part %d of %d (%s). Please reply with 'OK' and wait for the next part.\n\n%s",
-				partNum, total, label, p.body,
-			)
+			txt := prompts.StagedPartHeader(partNum, total, prompts.PartLabel(p.kind)) + p.body
 			turns = append(turns, stagedTurn{
 				Text:           txt,
-				CustomPrompt:   stagingSystemDirective,
+				CustomPrompt:   prompts.StagingDirective,
 				ThinkingEffort: "low",
 				Attachments:    turnAtts,
 				IsStaging:      true,
 			})
 		} else {
-			txt := fmt.Sprintf(
-				"Part %d of %d (final part). Please respond now based on all parts above.\n\n%s",
-				partNum, total, p.body,
-			)
+			txt := prompts.FinalPartHeader(partNum, total) + p.body
 			turns = append(turns, stagedTurn{
 				Text:           txt,
 				CustomPrompt:   finalCP,
