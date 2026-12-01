@@ -203,7 +203,8 @@ func (s *Server) pumpTurn(
 				status := http.StatusBadGateway
 				if code == "stream_idle_timeout" || code == "request_timeout" {
 					status = http.StatusGatewayTimeout
-				} else if code == "context_length_exceeded" {
+				} else if code == "context_length_exceeded" || code == "invalid_request" {
+					// The caller's request is the problem: a 400, as at session setup.
 					status = http.StatusBadRequest
 				}
 				if !sink.Emitted() {

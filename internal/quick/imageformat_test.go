@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"strings"
 	"testing"
@@ -45,13 +46,20 @@ func TestUploadableImageReencodesWebPAsPNG(t *testing.T) {
 }
 
 func TestUploadableImageKeepsAcceptedTypes(t *testing.T) {
-	data := []byte("not decoded")
+	var jpg bytes.Buffer
+	if err := jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil); err != nil {
+		t.Fatal(err)
+	}
 	for declared, want := range map[string]string{
 		"image/png":            "image/png",
 		"IMAGE/PNG; charset=x": "image/png",
 		"image/jpeg":           "image/jpeg",
 		"image/jpg":            "image/jpeg",
 	} {
+		data := jpg.Bytes()
+		if want == "image/png" {
+			data = testPNG(t)
+		}
 		out, mimeType, err := uploadableImage(data, declared)
 		if err != nil || mimeType != want || !bytes.Equal(out, data) {
 			t.Fatalf("declared %q: mime=%q err=%v changed=%v", declared, mimeType, err, !bytes.Equal(out, data))

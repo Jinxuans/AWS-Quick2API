@@ -476,14 +476,16 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				text = "Continue."
 			}
 		}
-		attachments, err := c.uploadImages(ctx, images)
+		attachments, failed, err := c.uploadImages(ctx, images)
 		if err != nil {
-			var authErr *AuthError
-			if errors.As(err, &authErr) {
-				fail(err)
-				return
-			}
-			log.Printf("[quick-ws] attachment warning %s: %v", c.logTag(), err)
+			fail(err)
+			return
+		}
+		if len(failed) > 0 {
+			// Some attachments went through: the turn runs, and the model is
+			// told what it cannot see so it does not guess at the rest.
+			log.Printf("[quick-ws] attachment warning %s: %s", c.logTag(), strings.Join(failed, "; "))
+			text += fmt.Sprintf("\n\n[Quick2API: %d attachment(s) could not be delivered and are not visible to you: %s]", len(failed), strings.Join(failed, "; "))
 		}
 		c.startPreloadWatch()
 		c.staged = nil
@@ -848,19 +850,32 @@ func (c *conversation) promptSet(req TurnRequest) promptSet {
 	return promptSet{custom: strings.TrimSpace(custom), compact: compact}
 }
 
-// uploadImages attaches this turn's images to the conversation. Failures are
-// non-fatal unless Quick rejected the account token.
-func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([]Attachment, error) {
+// uploadImages attaches this turn's images and files to the conversation. It
+// returns the delivered attachments and a "name: reason" line for each one that
+// was not. It fails the turn when Quick rejected the account token, and when
+// none of the attachments could be delivered: a reply that never saw what the
+// caller sent would answer a different question. That failure is the caller's
+// (a 400) when every attachment was refused for what it is, and the first
+// service error otherwise.
+func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([]Attachment, []string, error) {
 	if len(images) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]Attachment, 0, len(images))
 	seen := make(map[string]bool, len(images))
-	var lastErr error
+	var failed []string
+	var serviceErr error
 	for _, image := range images {
+		label := image.Name
+		if label == "" {
+			label = "attachment"
+		}
 		data, mimeType, err := c.imageBytes(ctx, image)
 		if err != nil {
-			lastErr = err
+			if ctx.Err() != nil {
+				return out, failed, ctx.Err()
+			}
+			failed = append(failed, label+": "+err.Error())
 			continue
 		}
 		digest := sha256.Sum256(data)
@@ -878,14 +893,27 @@ func (c *conversation) uploadImages(ctx context.Context, images []chat.Image) ([
 		if err != nil {
 			var authErr *AuthError
 			if errors.As(err, &authErr) {
-				return out, err
+				return out, failed, err
 			}
-			lastErr = err
+			if ctx.Err() != nil {
+				return out, failed, ctx.Err()
+			}
+			var rejected *AttachmentRejectedError
+			if !errors.As(err, &rejected) && serviceErr == nil {
+				serviceErr = err
+			}
+			failed = append(failed, label+": "+err.Error())
 			continue
 		}
 		out = append(out, attachment)
 	}
-	return out, lastErr
+	if len(out) == 0 && len(failed) > 0 {
+		if serviceErr != nil {
+			return nil, failed, serviceErr
+		}
+		return nil, failed, invalidRequest("none of the attachments could be delivered to Quick: " + strings.Join(failed, "; "))
+	}
+	return out, failed, nil
 }
 
 // imageBytes returns an image's bytes and MIME type in a form Quick accepts,

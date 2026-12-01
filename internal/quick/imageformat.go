@@ -2,9 +2,11 @@ package quick
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif" // registers the GIF decoder for image.Decode
+	"image/jpeg"
 	"image/png"
 	"net/http"
 	"strings"
@@ -30,9 +32,9 @@ func uploadableImage(data []byte, mimeType string) ([]byte, string, error) {
 	}
 	switch media {
 	case "image/png":
-		return data, media, nil
+		return data, media, checkDecodable(data, media)
 	case "image/jpeg", "image/jpg":
-		return data, "image/jpeg", nil
+		return data, "image/jpeg", checkDecodable(data, "image/jpeg")
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -50,6 +52,24 @@ func uploadableImage(data []byte, mimeType string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("encode %s image as PNG: %w", media, err)
 	}
 	return out.Bytes(), "image/png", nil
+}
+
+// checkDecodable rejects a PNG or JPEG that is cut off or corrupt. Quick takes
+// the upload and then either answers as if no image had come (a bad header) or
+// fails the whole turn with a 502 (a truncated body), neither of which tells
+// the caller the image was the problem. A feature Go's decoders do not support,
+// and an image too large to decode here, are Quick's to judge.
+func checkDecodable(data []byte, media string) error {
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err == nil && int64(config.Width)*int64(config.Height) <= maxConvertedImagePixels {
+		_, _, err = image.Decode(bytes.NewReader(data))
+	}
+	var pngUnsupported png.UnsupportedError
+	var jpegUnsupported jpeg.UnsupportedError
+	if err == nil || errors.As(err, &pngUnsupported) || errors.As(err, &jpegUnsupported) {
+		return nil
+	}
+	return fmt.Errorf("the %s image is corrupt or truncated: %v", media, err)
 }
 
 // mediaType lowercases a MIME type and drops its parameters.

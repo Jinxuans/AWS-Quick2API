@@ -1231,7 +1231,7 @@ func TestConversationToolResultImageUploadedAsSessionFile(t *testing.T) {
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Red."}})
 	}
 	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
-	history := toolImageHistory([]byte(strings.Repeat("p", 100<<10)))
+	history := toolImageHistory(noisePNG(t, 100<<10))
 	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history[:1], tools))
 	if err != nil {
 		t.Fatal(err)
@@ -1271,7 +1271,7 @@ func TestConversationImportedToolResultImageRidesContinuation(t *testing.T) {
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Red."}})
 	}
 	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
-	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(toolImageHistory([]byte("png")), tools))
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(toolImageHistory(testPNG(t)), tools))
 	if err != nil || route.Path != "import" {
 		t.Fatalf("route=%+v err=%v", route, err)
 	}

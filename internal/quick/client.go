@@ -35,6 +35,15 @@ func (e *AuthError) Error() string {
 	return fmt.Sprintf("quick auth error (%d): %s", e.Status, e.Msg)
 }
 
+// AttachmentRejectedError is a file Quick refused because of what it is (an
+// unsupported type) or what it holds (a DLP policy block): the caller's file
+// is the problem, not the account or the service.
+type AttachmentRejectedError struct {
+	Msg string
+}
+
+func (e *AttachmentRejectedError) Error() string { return e.Msg }
+
 // Attachment represents a cloud attachment reference on user_message.
 type Attachment struct {
 	Type          string `json:"type"`
@@ -586,6 +595,9 @@ func (m *Manager) UploadAttachment(ctx context.Context, acct auth.Account, name,
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return Attachment{}, &AuthError{Status: resp.StatusCode, Msg: string(raw)}
 	}
+	if resp.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte("'contentType'")) {
+		return Attachment{}, &AttachmentRejectedError{Msg: fmt.Sprintf("Quick does not accept %s attachments", mimeType)}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return Attachment{}, fmt.Errorf("upload-attachment failed (%d): %s", resp.StatusCode, truncate(string(raw), 300))
 	}
@@ -682,7 +694,7 @@ func (m *Manager) waitAttachmentDLP(ctx context.Context, acct auth.Account, atta
 			if policyMsg == "" {
 				policyMsg = "attachment blocked by AWS Quick DLP policy (" + action + ")"
 			}
-			return errors.New(policyMsg)
+			return &AttachmentRejectedError{Msg: policyMsg}
 		case "FAILED", "ERROR":
 			return fmt.Errorf("attachment DLP scan failed (%s)", status)
 		}
