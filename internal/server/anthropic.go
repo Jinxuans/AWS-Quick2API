@@ -127,6 +127,7 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 		System:    anthropicSystem(request.System),
 		Choice:    anthropicToolChoice(request.ToolChoice),
 		Images:    images,
+		Directive: anthropicFormatDirective(request.OutputConfig),
 	}
 	seenTools := make(map[string]bool)
 	for _, tools := range [][]anthropicTool{request.Tools, addedTools} {
@@ -540,6 +541,19 @@ func anthropicToolChoice(raw json.RawMessage) chat.ToolChoice {
 		}
 	}
 	return chat.ToolChoice{Mode: chat.ChoiceAuto}
+}
+
+// anthropicFormatDirective turns output_config.format (structured outputs)
+// into the prompt instruction the OpenAI and Responses routes use. Anthropic's
+// format object has the Responses shape: {"type":"json_schema","schema":{...}}.
+func anthropicFormatDirective(outputConfig json.RawMessage) string {
+	var config struct {
+		Format json.RawMessage `json:"format"`
+	}
+	if len(outputConfig) == 0 || json.Unmarshal(outputConfig, &config) != nil {
+		return ""
+	}
+	return responsesFormatDirective(config.Format)
 }
 
 func anthropicEffort(request anthropicRequest) string {
