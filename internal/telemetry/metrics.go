@@ -35,6 +35,12 @@ type RequestRecord struct {
 	// SessionID is the conversation log session; empty when the request log is off.
 	SessionID  string `json:"session_id,omitempty"`
 	SessionNew bool   `json:"session_new,omitempty"`
+	// Cached marks a request answered from the reply cache: no Quick session,
+	// no tokens, no account.
+	Cached bool `json:"cached,omitempty"`
+	// Warm marks a request whose conversation ran on a spare socket dialed
+	// ahead of time, which skipped the dial.
+	Warm bool `json:"warm,omitempty"`
 }
 
 // TotalsSnapshot summarizes aggregate request and token activity since startup or last reset.
@@ -54,6 +60,12 @@ type TotalsSnapshot struct {
 	SuccessRatePercent  float64 `json:"success_rate_percent"`
 	AvgLatencyMs        int64   `json:"avg_latency_ms"`
 	CostUSD             float64 `json:"cost_usd"`
+	// ReplyCacheHits counts the requests answered from the reply cache. They
+	// are among Requests and Success but hold no tokens, and their latency
+	// stays out of AvgLatencyMs, which describes what Quick took.
+	ReplyCacheHits int64 `json:"reply_cache_hits"`
+	// WarmSpareHits counts the requests that ran on a spare socket.
+	WarmSpareHits int64 `json:"warm_spare_hits"`
 }
 
 // ModelStats summarizes usage metrics for a single model ID.
@@ -127,6 +139,8 @@ type modelAgg struct {
 	cacheWriteTokens int64
 	totalLatencyMs   int64
 	costUSD          float64
+	replyCacheHits   int64
+	warmSpareHits    int64
 	lastUsedAt       int64
 }
 
@@ -241,8 +255,15 @@ func (m *Metrics) Record(rec RequestRecord) {
 		dst.outputTokens += int64(rec.OutputTokens)
 		dst.cacheReadTokens += int64(rec.CacheReadTokens)
 		dst.cacheWriteTokens += int64(rec.CacheWriteTokens)
-		dst.totalLatencyMs += rec.LatencyMs
+		if rec.Cached {
+			dst.replyCacheHits++
+		} else {
+			dst.totalLatencyMs += rec.LatencyMs
+		}
 		dst.costUSD += rec.CostUSD
+		if rec.Warm {
+			dst.warmSpareHits++
+		}
 		if rec.Timestamp > dst.lastUsedAt {
 			dst.lastUsedAt = rec.Timestamp
 		}
@@ -338,8 +359,10 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		TotalTokens:         totalPrompt + m.total.outputTokens,
 		CacheHitRatePercent: ratioPercent(m.total.cacheReadTokens, totalPrompt),
 		SuccessRatePercent:  ratioPercent(m.total.success, m.total.requests),
-		AvgLatencyMs:        safeAvg(m.total.totalLatencyMs, m.total.requests),
+		AvgLatencyMs:        safeAvg(m.total.totalLatencyMs, m.total.requests-m.total.replyCacheHits),
 		CostUSD:             roundCost(m.total.costUSD),
+		ReplyCacheHits:      m.total.replyCacheHits,
+		WarmSpareHits:       m.total.warmSpareHits,
 	}
 
 	models := make([]ModelStats, 0, len(m.byModel))
@@ -358,7 +381,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 			CacheWriteTokens:    a.cacheWriteTokens,
 			TotalTokens:         promptToks + a.outputTokens,
 			CacheHitRatePercent: ratioPercent(a.cacheReadTokens, promptToks),
-			AvgLatencyMs:        safeAvg(a.totalLatencyMs, a.requests),
+			AvgLatencyMs:        safeAvg(a.totalLatencyMs, a.requests-a.replyCacheHits),
 			CostUSD:             roundCost(a.costUSD),
 			LastUsedAt:          a.lastUsedAt,
 		})
