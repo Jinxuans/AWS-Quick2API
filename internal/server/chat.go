@@ -135,6 +135,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			s.manager.InvalidateConn(acct.ID)
 			refreshed, refreshErr := s.store.RefreshRejected(ctx, acct.ID, acct.AccessToken)
 			if refreshErr != nil {
+				rl.refreshRejected(acct.ID, refreshErr)
 				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
 				return acct, nil, refreshErr
 			}

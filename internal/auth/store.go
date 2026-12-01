@@ -975,6 +975,7 @@ func (s *Store) ensureFresh(ctx context.Context, id string, force bool, rejected
 		state := ""
 		if errors.As(err, &refusal) {
 			state = refusal.State()
+			log.Printf("[auth] token refresh rejected account=%s status=%d code=%q body=%s", id, refusal.Status, refusal.Code, refusal.Body)
 		}
 		s.mu.Lock()
 		if curRT, ok := s.runtime[id]; ok {
@@ -1509,7 +1510,7 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 		if msg == "" {
 			msg = fmt.Sprintf("http %d", resp.StatusCode)
 		}
-		return Account{}, &RefreshError{Status: resp.StatusCode, Code: parsed.Error, Msg: msg}
+		return Account{}, &RefreshError{Status: resp.StatusCode, Code: parsed.Error, Msg: msg, Body: sanitizeRefreshBody(raw)}
 	}
 	if parsed.AccessToken == "" {
 		return Account{}, errors.New("sso-oidc returned empty accessToken")
@@ -1544,10 +1545,37 @@ type RefreshError struct {
 	// Code is the service's error code ("invalid_grant"), if it sent one.
 	Code string
 	Msg  string
+	// Body is what the service answered, cut to maxRefreshBody and with any
+	// token or secret value masked, for the log.
+	Body string
 }
 
 func (e *RefreshError) Error() string {
 	return fmt.Sprintf("sso-oidc token refresh failed (%d): %s", e.Status, e.Msg)
+}
+
+// maxRefreshBody bounds the response text a RefreshError keeps.
+const maxRefreshBody = 2048
+
+// secretFieldRe matches the JSON fields of a token response that carry a
+// credential. An error answer has none, but a log line must not depend on it.
+var secretFieldRe = regexp.MustCompile(`(?i)("(?:access_?token|refresh_?token|id_?token|client_?secret)"\s*:\s*")[^"]*(")`)
+
+// sanitizeRefreshBody makes a refresh answer fit for a log line: credential
+// values masked, control characters (line breaks included) replaced by
+// spaces, and the length bounded.
+func sanitizeRefreshBody(raw []byte) string {
+	text := secretFieldRe.ReplaceAllString(string(raw), "${1}***${2}")
+	text = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, text))
+	if len(text) > maxRefreshBody {
+		text = strings.ToValidUTF8(text[:maxRefreshBody], "") + "…"
+	}
+	return text
 }
 
 // revokedCodes are the error codes of a refresh token that cannot work again.

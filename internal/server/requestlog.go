@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"quick2api/internal/auth"
 	"quick2api/internal/chat"
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
@@ -181,6 +182,19 @@ func (l *requestLog) attemptFailed(err error) {
 	if l != nil && err != nil {
 		l.failed = err
 	}
+}
+
+// refreshRejected records the sign-in service's refusal of a token refresh the
+// request needed, with its answer. Other refresh failures (the network, a
+// timeout) have no answer to record.
+func (l *requestLog) refreshRejected(account string, err error) {
+	var refusal *auth.RefreshError
+	if l == nil || !errors.As(err, &refusal) {
+		return
+	}
+	l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: "oidc_refresh_rejected", Detail: map[string]any{
+		"account": account, "status": refusal.Status, "code": refusal.Code, "body": refusal.Body,
+	}})
 }
 
 // closeFailed writes the pending setup failure with the recovery that

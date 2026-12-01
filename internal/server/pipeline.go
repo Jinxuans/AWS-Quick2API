@@ -472,6 +472,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			s.manager.InvalidateConn(acct.ID)
 			log.Printf("[chat] upstream auth error account=%s req=%s; forcing token refresh and retrying once", acct.ID, id)
 			if _, refreshErr := s.store.RefreshRejected(r.Context(), acct.ID, acct.AccessToken); refreshErr != nil {
+				rl.refreshRejected(acct.ID, refreshErr)
 				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
 				tried[acct.ID] = true
 				lastRotateErr = refreshErr.Error()
