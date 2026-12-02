@@ -19,7 +19,8 @@ type requestContent struct {
 }
 
 // handleAdminRequestContent returns one request's recorded conversation text.
-// Registered behind withAdminSession: API keys never read it.
+// Registered behind withAdminAuth: a signed-in administrator or an admin API
+// key reads it; inference keys never do.
 func (s *Server) handleAdminRequestContent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET is allowed.")

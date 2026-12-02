@@ -310,8 +310,8 @@ data/logs/sessions/2026/11/23/
 ```
 
 - **模式**：`errors` 先把请求正文暂存在内存，只有最终状态不是 `ok` 时才写盘；`all` 每个请求都写；`off`（默认）完全不记。
-- **原样记录**：正文不截断、不脱敏，对话里的密钥、`.env` 内容、源码等会原样写盘；只有已登录的管理员能在控制台查看，适合团队内部使用。
-- **查看**：控制台请求详情中展示，对应接口 `GET /admin/requests/content?id=<请求 ID>` **只接受已登录的管理员会话**，API Key 访问返回 `403`。
+- **原样记录**：正文不截断、不脱敏，对话里的密钥、`.env` 内容、源码等会原样写盘；只有已登录的管理员和持 `admin_api_keys` 管理 Key 的脚本能读取，适合团队内部使用。
+- **查看**：控制台请求详情中展示，对应接口 `GET /admin/requests/content?id=<请求 ID>` 接受已登录的管理员会话或 `admin_api_keys` 中的管理 Key（`Authorization: Bearer` 或 `x-api-key`）；`api_keys` 中的推理 Key 返回 `401`。
 - **保留**：独立于元数据，按 `request_log_content_days` 到期删除；关闭正文记录后，之前留下的正文仍会按期清理。
 
 #### 图片与文件
@@ -749,7 +749,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/reset-cooldown` | 清除单个账号（`{"id"}`）或全部账号（`{}`）的冷却状态 |
 | `POST /admin/accounts/cloud-skills` | 检查、全部关闭或还原账号的 Quick 内置技能（`{"id","action":"check" \| "disable" \| "restore"}`）；关闭约需 1 分钟，同一账号同时只运行一个操作 |
 | `GET /admin/requests/detail?id=` | 查看单个请求的日志元数据：该请求的全部事件行与所在会话最近 200 轮概览，不含对话正文（需开启 `request_log`；只能查本次启动以来最近 4096 个请求，日志过期后查不到） |
-| `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（**仅管理员会话**，需开启 `request_log_content`） |
+| `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（管理员会话或管理 Key，需开启 `request_log_content`） |
 
 ---
 

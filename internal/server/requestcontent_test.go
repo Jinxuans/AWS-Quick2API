@@ -183,8 +183,15 @@ func TestRequestContentAllRecordsConversation(t *testing.T) {
 	}
 	firstID, secondID := first.Header().Get("X-Request-Id"), second.Header().Get("X-Request-Id")
 
-	if code, _, raw := getContent(t, srv, firstID, nil); code != http.StatusForbidden || errorCode(raw) != "admin_session_required" {
-		t.Fatalf("an API key must not read content: %d %s", code, raw)
+	if code, _, raw := getContent(t, srv, firstID, nil); code != http.StatusUnauthorized || errorCode(raw) != "admin_auth_required" {
+		t.Fatalf("an inference key must not read content: %d %s", code, raw)
+	}
+	adminKey := srv.conf().AdminAPIKeys[0]
+	if w := serveWith(srv, http.MethodGet, "/admin/requests/content?id="+firstID, bearer(adminKey)); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "You are terse.") {
+		t.Fatalf("an admin key must read content: %d %s", w.Code, w.Body.String())
+	}
+	if w := serveWith(srv, http.MethodGet, "/admin/requests/content?id="+firstID, func(r *http.Request) { r.Header.Set("x-api-key", adminKey) }); w.Code != http.StatusOK {
+		t.Fatalf("an admin x-api-key must read content: %d %s", w.Code, w.Body.String())
 	}
 
 	code, content, raw := getContent(t, srv, firstID, cookie)

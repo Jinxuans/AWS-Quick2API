@@ -114,7 +114,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/playground/models", s.withAdminSession(s.handleModels))
 	s.mux.HandleFunc("/admin/playground/chat", s.withRequestLog(s.withAdminSession(s.handleChatCompletions)))
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
-	s.mux.HandleFunc("/admin/requests/content", s.withAdminSession(s.handleAdminRequestContent))
+	s.mux.HandleFunc("/admin/requests/content", s.withAdminAuth(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/requests/media", s.withAdminSession(s.handleAdminRequestMedia))
 	s.mux.HandleFunc("/admin/update/check", s.withAdminSession(s.handleAdminUpdateCheck))
 	s.mux.HandleFunc("/admin/update/apply", s.withAdminSession(s.handleAdminUpdateApply))
