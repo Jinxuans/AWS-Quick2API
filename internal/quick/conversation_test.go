@@ -1546,3 +1546,69 @@ func TestConversationRejectsUnimportableHistoryBeforeDialing(t *testing.T) {
 		t.Fatalf("dials = %d, want none for a rejected history", gateway.dials)
 	}
 }
+
+// A client that sends a tool-only reply back with a "..." text block in front
+// (omp did, 2026-12-02) must still reach the pooled session: the key is built
+// from what Quick said, not from the placeholder. Before this the follow-up
+// imported its history into a fresh cloud session, which had to preload the
+// client tools all over again.
+func TestConversationReusesSessionWhenClientAddsPlaceholderText(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	alias := toolAlias("read_file")
+
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{
+			"type": "tool_call",
+			"payload": map[string]any{
+				"tool_call_id": "tc1",
+				"tool_name":    alias,
+				"arguments":    map[string]any{"params": map[string]any{"path": "a.go"}},
+			},
+		})
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{
+			"type":    "message_complete",
+			"payload": map[string]any{"text": "Done."},
+		})
+	}
+
+	tools := []chat.Tool{{Name: "read_file", Description: "Read a file", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}}
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL),
+		toolTurn([]chat.Message{userText("please read a.go")}, tools))
+	if err != nil || route.Path != "new" {
+		t.Fatalf("first turn: route=%+v err=%v", route, err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected first turn error: %+v", event)
+		}
+	}
+
+	history := []chat.Message{
+		userText("please read a.go"),
+		{Role: "assistant", Blocks: []chat.Block{
+			{Type: "text", Text: "..."},
+			{Type: "tool_use", ID: "tc1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)},
+		}},
+		{Role: "user", Blocks: []chat.Block{{
+			Type: "tool_result", ToolUseID: "tc1",
+			Content: []chat.Block{{Type: "text", Text: "package main"}},
+		}}},
+	}
+	events, route, err = manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, tools))
+	if err != nil || route.Path != "reuse" || route.Reason != "hit" {
+		t.Fatalf("follow-up route = %+v err=%v, want reuse/hit", route, err)
+	}
+	for _, event := range collectEvents(t, events) {
+		if event.Kind == "error" {
+			t.Fatalf("unexpected follow-up error: %+v", event)
+		}
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if gateway.dials != 1 {
+		t.Fatalf("dials = %d, want the pooled session reused", gateway.dials)
+	}
+}

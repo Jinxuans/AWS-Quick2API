@@ -148,7 +148,9 @@ func (m Message) ResultImages() []Image {
 
 // Normalize makes messages safe for both keying and upstream replay: thinking
 // blocks and cache markers disappear, adjacent text blocks merge, and empty
-// text blocks are dropped. Roles and tool payloads are preserved verbatim.
+// text blocks are dropped. A "..." text block in an assistant reply that calls
+// tools is a client's placeholder, not something Quick said, and is dropped
+// too. Roles and tool payloads are preserved verbatim.
 //
 // Adjacent assistant messages merge into the one reply Quick produced: the
 // Responses API (Codex) sends a reply's text and each tool call as separate
@@ -175,6 +177,29 @@ func Normalize(messages []Message) []Message {
 			continue
 		}
 		out = append(out, Message{Role: message.Role, Blocks: blocks})
+	}
+	for i := range out {
+		if out[i].Role == "assistant" && hasType(out[i].Blocks, "tool_use") {
+			out[i].Blocks = withoutPlaceholderText(out[i].Blocks)
+		}
+	}
+	return out
+}
+
+// placeholderText is the text some clients put before a tool-only reply when
+// they send it back; omp did on 2026-12-02, so the pooled session, keyed
+// without it, never matched and every follow-up imported its history anew.
+const placeholderText = "..."
+
+// withoutPlaceholderText returns blocks without text that is exactly the
+// placeholder. It never edits blocks in place: they may be the caller's.
+func withoutPlaceholderText(blocks []Block) []Block {
+	out := make([]Block, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Type == "text" && block.Text == placeholderText {
+			continue
+		}
+		out = append(out, block)
 	}
 	return out
 }
