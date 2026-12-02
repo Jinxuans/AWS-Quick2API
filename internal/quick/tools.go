@@ -33,10 +33,6 @@ const (
 	// turn that started without the client tools; its next miss fails the
 	// request for good (a retry costs a full history import).
 	preloadRetries = 3
-	// preloadStandDown is how many first turns in a row, across requests, may
-	// start without Quick's confirmation before the check stands down: Quick
-	// has stopped confirming, and failing every request would not help.
-	preloadStandDown = 20
 	// requestMissTTL is how long a request's miss count is kept.
 	requestMissTTL = 15 * time.Minute
 )
@@ -73,14 +69,15 @@ func (m *Manager) noteRequestMiss(id string) int {
 // startPreloadWatch arms the preload check for a session's first turn, the
 // one whose preload_skills Quick acts on: a fresh or imported session that
 // has client tools. Quick confirms with aqe_preload_complete before the model
-// starts. The check is on from the first turn after a start: on 2026-12-01
-// 6 to 15% of fresh and imported sessions started without the tools, and
-// after a restart a check that waited to see a confirmation first let all of
-// them through as text-only answers.
+// starts and sends no confirmation for a session whose preload failed
+// (docs/preload-miss-investigation.md), so a model reply that starts first is
+// a miss. The check never stands down: a reply let through without the tools
+// is a text-only "tools unavailable" answer that clients take as final. On
+// 2026-12-02 the old global stand-down (20 misses in a row, counted per
+// attempt) let 72 of them through as 200s within half an hour.
 func (c *conversation) startPreloadWatch() {
 	c.preloadPending = c.turns == 0 && (c.origin == "new" || c.origin == "import") &&
 		c.registry != nil && !c.registry.empty()
-	c.preloadEnforced = c.preloadPending && c.mgr.preloadMisses.Load() < preloadStandDown
 }
 
 // checkPreload follows a watched first turn's frames. It fails the turn when
@@ -98,7 +95,6 @@ func (c *conversation) checkPreload(event inbound) error {
 		}
 		c.preloadPending = false
 		if ok, _ := event.payload["success"].(bool); ok {
-			c.mgr.preloadMisses.Store(0)
 			return nil
 		}
 		return c.preloadMissed("Quick could not load the client tools for this session", event)
@@ -109,33 +105,23 @@ func (c *conversation) checkPreload(event inbound) error {
 	return nil
 }
 
-// preloadMissed records a first turn without confirmed client tools. The
-// session is marked so it is not pooled. The log line names the frames the
-// turn saw and, for a failed confirmation, Quick's own payload (the reply's
-// text is not logged). While the check is enforced the turn fails: retryably
-// for the first preloadRetries misses of a request, then for good.
+// preloadMissed fails a first turn without confirmed client tools: retryably
+// for the first preloadRetries misses of a request, then for good. The
+// session is not pooled (a failed turn closes it). The log line names the
+// frames the turn saw and, for a failed confirmation, Quick's own payload
+// (the reply's text is not logged).
 func (c *conversation) preloadMissed(message string, event inbound) error {
-	if c.mgr.preloadMisses.Load() < preloadStandDown {
-		c.mgr.preloadMisses.Add(1)
-	}
-	c.toolsUnconfirmed = true
-	misses := 0
-	if c.preloadEnforced {
-		id, _ := c.req.Load().(string)
-		misses = c.mgr.noteRequestMiss(id)
-	}
+	id, _ := c.req.Load().(string)
+	misses := c.mgr.noteRequestMiss(id)
 	detail := event.kind
 	if event.kind == "aqe_preload_complete" {
 		if raw, err := json.Marshal(event.payload); err == nil {
 			detail += " " + truncate(string(raw), 400)
 		}
 	}
-	log.Printf("[quick-ws] client tools not confirmed %s enforced=%t miss=%d frame=%s trail=%s",
-		c.logTag(), c.preloadEnforced, misses, detail, strings.Join(c.trailText(), ","))
-	switch {
-	case !c.preloadEnforced:
-		return nil
-	case misses > preloadRetries:
+	log.Printf("[quick-ws] client tools not confirmed %s miss=%d frame=%s trail=%s",
+		c.logTag(), misses, detail, strings.Join(c.trailText(), ","))
+	if misses > preloadRetries {
 		return skillPreloadGaveUp(message, preloadRetries)
 	}
 	return skillPreloadMissing(message)

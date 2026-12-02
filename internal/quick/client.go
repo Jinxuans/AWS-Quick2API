@@ -132,10 +132,6 @@ type Manager struct {
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64
-	// preloadMisses counts the first turns in a row, across requests, that
-	// began without a confirmed preload; a confirmation resets it. The check
-	// stands down at preloadStandDown (tools.go: startPreloadWatch).
-	preloadMisses atomic.Int32
 	// preloadByReq counts the misses of each request that is retrying after
 	// one, so a request gives up after preloadRetries (tools.go).
 	preloadReqMu sync.Mutex

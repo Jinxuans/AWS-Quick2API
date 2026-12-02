@@ -98,29 +98,46 @@ func TestPreloadConfirmedSessionIsReused(t *testing.T) {
 	}
 }
 
-// When Quick has stopped confirming altogether, failing every request would
-// not help: after preloadStandDown misses in a row across requests the check
-// stands down, and the next confirmation arms it again. The session such a
-// stood-down turn started is not pooled: reusing it would answer every later
-// turn without the client tools.
-func TestPreloadStandsDownWhenQuickStopsConfirming(t *testing.T) {
+// The check never stands down. Quick sends no confirmation for a session whose
+// preload failed, so a reply that starts first is a failure however many came
+// before it: letting it through is a 200 with a "tools unavailable" text that
+// clients take as final (2026-12-02: 72 of them in half an hour, because the
+// old global stand-down counted every attempt of every request).
+func TestPreloadNeverStandsDown(t *testing.T) {
 	h := newPreloadHarness(t)
 	h.confirming(false)
-	for i := range preloadStandDown {
-		h.wantMissing(fmt.Sprintf("q%d", i), "miss", true)
+	// More misses in a row than the old threshold of 20: each request spends
+	// all its retries, 4 attempts apiece.
+	for i := range 8 {
+		id := fmt.Sprintf("q%d", i)
+		for range preloadRetries {
+			h.wantMissing(id, "miss", true)
+		}
+		h.wantMissing(id, "gave up", false)
 	}
-	if _, failure := h.turn("late", userText("let through")); failure != nil {
-		t.Fatalf("after %d misses in a row the check stands down: %+v", preloadStandDown, failure)
-	}
-	if route, _ := h.turn("next", userText("let through"), assistantText("ok"), userText("next")); route.Path == "reuse" {
-		t.Fatalf("a session without a confirmed preload was reused: %+v", route)
-	}
+	h.wantMissing("late", "still a failure, not a text answer", true)
+	h.wantMissing("late", "and it is retried like any other request", true)
+
+	// A confirmation works at once; nothing has to re-arm anything.
 	h.confirming(true)
 	if _, failure := h.turn("back", userText("confirmed again")); failure != nil {
 		t.Fatalf("a confirmed preload must succeed: %+v", failure)
 	}
 	h.confirming(false)
-	h.wantMissing("again", "armed again after a confirmation", true)
+	h.wantMissing("again", "failing again right after a confirmation", true)
+}
+
+// A session whose preload was not confirmed is never reused: the failed turn
+// closes it, so the next turn of the conversation imports into a new one.
+func TestPreloadMissedSessionIsNotReused(t *testing.T) {
+	h := newPreloadHarness(t)
+	h.confirming(false)
+	h.wantMissing("r1", "missed", true)
+	h.confirming(true)
+	route, failure := h.turn("r2", userText("missed"), assistantText("ok"), userText("again"))
+	if failure != nil || route.Path == "reuse" {
+		t.Fatalf("route = %+v failure = %+v, want a fresh session", route, failure)
+	}
 }
 
 // A failed confirmation fails the turn like a missing one, and the log names

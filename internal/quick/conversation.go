@@ -182,13 +182,8 @@ type conversation struct {
 	origin string
 	turns  int
 	// preloadPending watches the first turn until Quick confirms the client
-	// tools' skill; preloadEnforced fails the turn if it does not (tools.go).
-	preloadPending  bool
-	preloadEnforced bool
-	// toolsUnconfirmed marks a first turn whose preload Quick never confirmed
-	// and that the check let through. Such a session is not pooled unless the
-	// reply shows its tools work (a client tool call).
-	toolsUnconfirmed bool
+	// tools' skill; a model reply that starts first fails the turn (tools.go).
+	preloadPending bool
 
 	// Branching (branch.go). thread is the session the next turn goes to;
 	// root is the session the conversation started on once a branch
