@@ -132,15 +132,14 @@ type Manager struct {
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64
-	// preloadSeen records that Quick has confirmed a skill preload with
-	// aqe_preload_complete; only then is a fresh session that starts without
-	// one treated as a failed preload (tools.go: startPreloadWatch). A miss
-	// does not clear it.
-	preloadSeen atomic.Bool
-	// preloadMisses counts the first turns in a row that began without a
-	// confirmed preload; a confirmation resets it. The check stands down once
-	// it reaches preloadGiveUp.
+	// preloadMisses counts the first turns in a row, across requests, that
+	// began without a confirmed preload; a confirmation resets it. The check
+	// stands down at preloadStandDown (tools.go: startPreloadWatch).
 	preloadMisses atomic.Int32
+	// preloadByReq counts the misses of each request that is retrying after
+	// one, so a request gives up after preloadRetries (tools.go).
+	preloadReqMu sync.Mutex
+	preloadByReq map[string]*requestMisses
 	// cleanup tracks background device removal after a conversation closes.
 	cleanup sync.WaitGroup
 

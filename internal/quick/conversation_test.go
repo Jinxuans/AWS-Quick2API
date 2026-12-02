@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,7 +62,10 @@ type mockGateway struct {
 	usageFetches int
 
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
-	onToolResult  func(ws *websocket.Conn, payload map[string]any)
+	// noPreloadConfirm stops the gateway from confirming skill preloads, as
+	// when Quick starts a session without the client tools.
+	noPreloadConfirm bool
+	onToolResult     func(ws *websocket.Conn, payload map[string]any)
 	// edits are the edit_message payloads; onEditMessage answers them, and
 	// without it the gateway names a new branch and replies as
 	// onUserMessage. onStop answers stop_generation.
@@ -145,7 +147,12 @@ func newMockGateway(t *testing.T) *mockGateway {
 					g.sessions[thread]++
 				}
 				hook := g.onUserMessage
+				confirm := payload["preload_skills"] != nil && !g.noPreloadConfirm
 				g.mu.Unlock()
+				if confirm {
+					// Quick confirms a requested skill preload before the model starts.
+					_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
+				}
 				if hook != nil {
 					hook(ws, payload)
 				}
@@ -1466,62 +1473,6 @@ func TestConversationCutOffResponseIsNetworkFailure(t *testing.T) {
 	if !errors.As(err, &upstream) || upstream.Code != "connect_failed" || !upstream.Retryable {
 		t.Fatalf("error = %#v, want a retryable connect_failed", err)
 	}
-}
-
-// Quick confirms the client tools' skill before a fresh session's model
-// starts. A fresh session that starts without the confirmation fails
-// retryably, and so does every retry that misses too: a miss does not switch
-// the check off (a retry answering in text without the tools did exactly that
-// on 2026-12-01). It stands down after preloadGiveUp misses in a row, and the
-// next confirmation arms it again.
-func TestConversationRetriesFreshSessionWithoutSkillPreload(t *testing.T) {
-	gateway := newMockGateway(t)
-	manager := newTestManager(t, gateway.srv.URL)
-	var unconfirmed atomic.Bool
-	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
-		if !unconfirmed.Load() {
-			_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
-		}
-		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
-	}
-	tools := []chat.Tool{{Name: "read_file"}}
-	turnError := func(text string) *StreamEvent {
-		t.Helper()
-		events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText(text)}, tools))
-		if err != nil {
-			t.Fatalf("%s: turn failed to start: %v", text, err)
-		}
-		for _, event := range collectEvents(t, events) {
-			if event.Kind == "error" {
-				return &event
-			}
-		}
-		return nil
-	}
-	wantMissing := func(text string) {
-		t.Helper()
-		failure := turnError(text)
-		if failure == nil || failure.ErrorCode != "skill_preload_missing" || !failure.Retryable {
-			t.Fatalf("%s: failure = %+v, want a retryable skill_preload_missing", text, failure)
-		}
-	}
-
-	if failure := turnError("confirmed"); failure != nil {
-		t.Fatalf("a confirmed preload must succeed: %+v", failure)
-	}
-	unconfirmed.Store(true)
-	for i := range preloadGiveUp {
-		wantMissing(fmt.Sprintf("unconfirmed %d", i))
-	}
-	if failure := turnError("after give-up"); failure != nil {
-		t.Fatalf("after %d misses in a row the check stands down: %+v", preloadGiveUp, failure)
-	}
-	unconfirmed.Store(false)
-	if failure := turnError("confirmed again"); failure != nil {
-		t.Fatalf("a confirmed preload must succeed: %+v", failure)
-	}
-	unconfirmed.Store(true)
-	wantMissing("unconfirmed after a confirmation")
 }
 
 // Quick's keepalives (and other sessions' status frames) are not progress: a

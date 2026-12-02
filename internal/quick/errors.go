@@ -61,6 +61,13 @@ func skillPreloadMissing(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "skill_preload_missing", Msg: message, Retryable: true}
 }
 
+// skillPreloadGaveUp is the miss that follows a request's last retry: it
+// fails the request instead of importing the history once more.
+func skillPreloadGaveUp(message string, retries int) *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "skill_preload_missing",
+		Msg: fmt.Sprintf("%s; gave up after %d retries", message, retries)}
+}
+
 // emptyReply is a turn Quick completed without any reply content; a fresh
 // session usually answers.
 func emptyReply() *UpstreamError {

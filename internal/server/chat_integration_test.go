@@ -26,6 +26,8 @@ type gatewayStub struct {
 	toolAlias   string
 	onUser      func(ws *websocket.Conn, payload map[string]any)
 	onToolReply func(ws *websocket.Conn, payload map[string]any)
+	// noPreloadConfirm stops the stub from confirming skill preloads.
+	noPreloadConfirm bool
 	// userInfoFailures makes that many upcoming user-info calls fail with
 	// userInfoStatus.
 	userInfoFailures int
@@ -61,7 +63,12 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 			case "user_message":
 				stub.mu.Lock()
 				hook := stub.onUser
+				confirm := payload["preload_skills"] != nil && !stub.noPreloadConfirm
 				stub.mu.Unlock()
+				if confirm {
+					// Quick confirms a requested skill preload before the model starts.
+					_ = emitGatewayFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
+				}
 				if hook != nil {
 					hook(ws, payload)
 				}

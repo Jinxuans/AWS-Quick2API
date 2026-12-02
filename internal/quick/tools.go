@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"quick2api/internal/chat"
 	"quick2api/internal/prompts"
@@ -27,30 +28,65 @@ const connectorName = "mcp__quick2api"
 // instead and replies with text (docs/preload-skills-experiment.md).
 var preloadedSkills = []string{strings.TrimPrefix(connectorName, "mcp__")}
 
-// preloadGiveUp is how many first turns in a row may start without Quick's
-// confirmation before the preload check stands down.
-const preloadGiveUp = 5
+const (
+	// preloadRetries is how many times one request is retried after a first
+	// turn that started without the client tools; its next miss fails the
+	// request for good (a retry costs a full history import).
+	preloadRetries = 3
+	// preloadStandDown is how many first turns in a row, across requests, may
+	// start without Quick's confirmation before the check stands down: Quick
+	// has stopped confirming, and failing every request would not help.
+	preloadStandDown = 20
+	// requestMissTTL is how long a request's miss count is kept.
+	requestMissTTL = 15 * time.Minute
+)
+
+// requestMisses is the count of misses of one request.
+type requestMisses struct {
+	n  int
+	at time.Time
+}
+
+// noteRequestMiss counts a miss against the request and returns its total.
+func (m *Manager) noteRequestMiss(id string) int {
+	m.preloadReqMu.Lock()
+	defer m.preloadReqMu.Unlock()
+	now := time.Now()
+	if m.preloadByReq == nil {
+		m.preloadByReq = make(map[string]*requestMisses)
+	}
+	for key, entry := range m.preloadByReq {
+		if now.Sub(entry.at) > requestMissTTL {
+			delete(m.preloadByReq, key)
+		}
+	}
+	entry := m.preloadByReq[id]
+	if entry == nil {
+		entry = &requestMisses{}
+		m.preloadByReq[id] = entry
+	}
+	entry.n++
+	entry.at = now
+	return entry.n
+}
 
 // startPreloadWatch arms the preload check for a session's first turn, the
 // one whose preload_skills Quick acts on: a fresh or imported session that
 // has client tools. Quick confirms with aqe_preload_complete before the model
-// starts. The check is enforced once Quick has been seen confirming, and it
-// stays on after a miss: on 2026-12-01 about 14% of fresh and imported
-// sessions started without the tools (none of the reused ones), and a check
-// that switched itself off after one miss let the retry answer in text
-// without them. It stands down only after preloadGiveUp misses in a row, so a
-// Quick that stopped sending the frame costs a few retries, once.
+// starts. The check is on from the first turn after a start: on 2026-12-01
+// 6 to 15% of fresh and imported sessions started without the tools, and
+// after a restart a check that waited to see a confirmation first let all of
+// them through as text-only answers.
 func (c *conversation) startPreloadWatch() {
 	c.preloadPending = c.turns == 0 && (c.origin == "new" || c.origin == "import") &&
 		c.registry != nil && !c.registry.empty()
-	c.preloadEnforced = c.preloadPending && c.mgr.preloadSeen.Load() &&
-		c.mgr.preloadMisses.Load() < preloadGiveUp
+	c.preloadEnforced = c.preloadPending && c.mgr.preloadMisses.Load() < preloadStandDown
 }
 
-// checkPreload follows a watched first turn's frames. It fails the turn,
-// retryably, when the model starts before Quick confirmed the skill or Quick
-// reports the preload failed: the model would see no client tools, call them
-// as unknown tools and answer in text that it cannot reach them.
+// checkPreload follows a watched first turn's frames. It fails the turn when
+// the model starts before Quick confirmed the skill or Quick reports the
+// preload failed: the model would see no client tools, call them as unknown
+// tools and answer in text that it cannot reach them.
 func (c *conversation) checkPreload(event inbound) error {
 	if !c.preloadPending {
 		return nil
@@ -61,7 +97,6 @@ func (c *conversation) checkPreload(event inbound) error {
 			return nil
 		}
 		c.preloadPending = false
-		c.mgr.preloadSeen.Store(true)
 		if ok, _ := event.payload["success"].(bool); ok {
 			c.mgr.preloadMisses.Store(0)
 			return nil
@@ -75,24 +110,35 @@ func (c *conversation) checkPreload(event inbound) error {
 }
 
 // preloadMissed records a first turn without confirmed client tools. The
-// session is marked so it is not pooled, and Quick's own answer is logged
-// (the reply's text is not). It fails the turn while the check is enforced.
+// session is marked so it is not pooled. The log line names the frames the
+// turn saw and, for a failed confirmation, Quick's own payload (the reply's
+// text is not logged). While the check is enforced the turn fails: retryably
+// for the first preloadRetries misses of a request, then for good.
 func (c *conversation) preloadMissed(message string, event inbound) error {
-	if c.mgr.preloadMisses.Load() < preloadGiveUp {
+	if c.mgr.preloadMisses.Load() < preloadStandDown {
 		c.mgr.preloadMisses.Add(1)
 	}
 	c.toolsUnconfirmed = true
+	misses := 0
+	if c.preloadEnforced {
+		id, _ := c.req.Load().(string)
+		misses = c.mgr.noteRequestMiss(id)
+	}
 	detail := event.kind
 	if event.kind == "aqe_preload_complete" {
 		if raw, err := json.Marshal(event.payload); err == nil {
 			detail += " " + truncate(string(raw), 400)
 		}
 	}
-	log.Printf("[quick-ws] client tools not confirmed %s enforced=%t frame=%s", c.logTag(), c.preloadEnforced, detail)
-	if c.preloadEnforced {
-		return skillPreloadMissing(message)
+	log.Printf("[quick-ws] client tools not confirmed %s enforced=%t miss=%d frame=%s trail=%s",
+		c.logTag(), c.preloadEnforced, misses, detail, strings.Join(c.trailText(), ","))
+	switch {
+	case !c.preloadEnforced:
+		return nil
+	case misses > preloadRetries:
+		return skillPreloadGaveUp(message, preloadRetries)
 	}
-	return nil
+	return skillPreloadMissing(message)
 }
 
 // toolAlias is the stable wire name Quick registers for a caller tool. The
