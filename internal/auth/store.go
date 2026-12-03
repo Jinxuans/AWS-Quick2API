@@ -165,6 +165,10 @@ type AccountStatus struct {
 	// client-tool skill; unset until one is seen or when the statistics
 	// are off (preload_demote_sec).
 	Preload *PreloadInfo `json:"preload,omitempty"`
+	// Outposts is the latest reading of the account's device records in
+	// Quick; unset until the gateway has read them (outpost_cleanup_sec, or
+	// the console's refresh).
+	Outposts *OutpostInfo `json:"outposts,omitempty"`
 }
 
 // PreloadInfo counts an account's recent first turns, aged by the
@@ -173,6 +177,28 @@ type AccountStatus struct {
 type PreloadInfo struct {
 	Samples     float64 `json:"samples"`
 	MissPercent int     `json:"miss_percent"`
+}
+
+// OutpostInfo is what the gateway last read of an account's device records:
+// every conversation leaves one in the Quick account, and accounts holding
+// thousands of them fail to load the client-tool skill far more often
+// (docs/preload-miss-investigation.md, sections 16-18). The kinds are
+// exclusive: Gateway are named "Quick2API ...", Empty are named after their
+// own id and have no tools, Official are Quick's own clients ("device"),
+// Other is the rest. Online counts across the kinds. Removable are the
+// records the cleanup may remove now; Removed counts those it removed since
+// the gateway started. DryRun marks a cleanup that only counts.
+type OutpostInfo struct {
+	CheckedAt int64 `json:"checked_at"`
+	Total     int   `json:"total"`
+	Online    int   `json:"online"`
+	Gateway   int   `json:"gateway"`
+	Empty     int   `json:"empty"`
+	Official  int   `json:"official"`
+	Other     int   `json:"other"`
+	Removable int   `json:"removable"`
+	Removed   int   `json:"removed"`
+	DryRun    bool  `json:"dry_run,omitempty"`
 }
 
 // ReloadResult summarizes what a hot reload of the accounts directory changed.
@@ -209,6 +235,10 @@ type accountRuntime struct {
 	preloadHits   float64
 	preloadMisses float64
 	preloadAt     time.Time
+	// outposts is the latest reading of the account's device records and
+	// outpostsRemoved how many the gateway has removed since it started.
+	outposts        *OutpostInfo
+	outpostsRemoved int
 	// authStreak counts rejections of a freshly refreshed token since the
 	// last clean turn; authAt is when the latest counted one happened.
 	authStreak int
@@ -683,6 +713,10 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 	}
 	if rt != nil {
 		st.Preload = preloadInfo(rt, time.Duration(s.preloadHalfLife.Load()), now)
+		if rt.outposts != nil {
+			info := *rt.outposts
+			st.Outposts = &info
+		}
 	}
 	return st
 }
@@ -1352,6 +1386,24 @@ func (s *Store) SetCloudSkills(id string, info *CloudSkills) (AccountStatus, err
 	}
 	if rt := s.runtime[id]; rt != nil {
 		rt.cloudSkills = info
+	}
+	return s.statusLocked(target, time.Now()), nil
+}
+
+// SetOutposts records a reading of an account's device records. removed is
+// how many records the work that made the reading removed; the status shows
+// the total since the gateway started.
+func (s *Store) SetOutposts(id string, info OutpostInfo, removed int) (AccountStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.findLocked(id)
+	if target == nil {
+		return AccountStatus{}, fmt.Errorf("account %q not found", id)
+	}
+	if rt := s.runtime[id]; rt != nil {
+		rt.outpostsRemoved += removed
+		info.Removed = rt.outpostsRemoved
+		rt.outposts = &info
 	}
 	return s.statusLocked(target, time.Now()), nil
 }

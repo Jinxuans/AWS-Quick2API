@@ -70,6 +70,22 @@ func hasCapabilities(raw json.RawMessage) bool {
 	return true
 }
 
+// outpostKind says what a device record is: "gateway" (one a conversation
+// registered, named "Quick2API ..."), "official" (Quick's own clients,
+// named "device"), "empty" (named after its own id and without tools: what
+// a conversation without tools leaves) or "other".
+func outpostKind(o outpostRecord) string {
+	switch {
+	case strings.HasPrefix(o.Name, gatewayDevicePrefix):
+		return "gateway"
+	case o.Name == "device":
+		return "official"
+	case o.Name == o.ID && !hasCapabilities(o.Capabilities):
+		return "empty"
+	}
+	return "other"
+}
+
 // removableOutpost names why a device record may be removed, or "" when it
 // must stay. Only records that are offline for over an hour and are either
 // a gateway's own device or an empty one qualify: Quick's own clients, every
@@ -81,11 +97,8 @@ func removableOutpost(o outpostRecord, now time.Time) string {
 	if now.UnixMilli()-int64(o.LastSeenAt) <= outpostIdleAfter.Milliseconds() {
 		return ""
 	}
-	switch {
-	case strings.HasPrefix(o.Name, gatewayDevicePrefix):
-		return "gateway"
-	case o.Name == o.ID && !hasCapabilities(o.Capabilities):
-		return "empty"
+	if kind := outpostKind(o); kind == "gateway" || kind == "empty" {
+		return kind
 	}
 	return ""
 }
@@ -185,6 +198,9 @@ func (m *Manager) sweepOutposts(ctx context.Context) {
 			return
 		}
 		report, err := m.cleanOutposts(ctx, acct.ID)
+		if errors.Is(err, ErrOutpostsBusy) {
+			continue
+		}
 		if err != nil {
 			log.Printf("[outposts] account=%s: %v", acct.ID, err)
 			continue
@@ -216,42 +232,140 @@ func (r outpostReport) stoppedNote() string {
 	return ", stopped early: " + r.Stopped
 }
 
-// cleanOutposts removes one account's dead device records. In dry-run mode
-// it only counts them.
+// ErrOutpostsBusy is the answer while another read or cleanup of the same
+// account's device records is running.
+var ErrOutpostsBusy = errors.New("the account's device records are being read or cleaned already")
+
+// lockOutposts claims an account's device records for one reader or cleaner
+// at a time; release gives them back.
+func (m *Manager) lockOutposts(accountID string) (release func(), ok bool) {
+	m.outpostMu.Lock()
+	defer m.outpostMu.Unlock()
+	if m.outpostBusy[accountID] {
+		return nil, false
+	}
+	if m.outpostBusy == nil {
+		m.outpostBusy = make(map[string]bool)
+	}
+	m.outpostBusy[accountID] = true
+	return func() {
+		m.outpostMu.Lock()
+		delete(m.outpostBusy, accountID)
+		m.outpostMu.Unlock()
+	}, true
+}
+
+// outpostTarget is a record the cleanup may remove.
+type outpostTarget struct{ id, kind string }
+
+// outpostCensus is one reading of an account's records: what the console
+// shows, and the records the cleanup may remove.
+type outpostCensus struct {
+	info auth.OutpostInfo
+	todo []outpostTarget
+}
+
+// takeOutpostCensus counts records by kind. A record this gateway still
+// holds is counted but never removable.
+func takeOutpostCensus(records []outpostRecord, held map[string]bool, now time.Time) outpostCensus {
+	census := outpostCensus{info: auth.OutpostInfo{CheckedAt: now.Unix(), Total: len(records)}}
+	for _, record := range records {
+		if record.Status == "ONLINE" {
+			census.info.Online++
+		}
+		kind := outpostKind(record)
+		switch kind {
+		case "gateway":
+			census.info.Gateway++
+		case "empty":
+			census.info.Empty++
+		case "official":
+			census.info.Official++
+		default:
+			census.info.Other++
+		}
+		if !held[record.ID] && removableOutpost(record, now) != "" {
+			census.todo = append(census.todo, outpostTarget{id: record.ID, kind: kind})
+		}
+	}
+	census.info.Removable = len(census.todo)
+	return census
+}
+
+// removed forgets a record of the given kind that the cleanup removed.
+func (c *outpostCensus) removed(kind string) {
+	c.info.Total--
+	c.info.Removable--
+	switch kind {
+	case "gateway":
+		c.info.Gateway--
+	case "empty":
+		c.info.Empty--
+	}
+}
+
+// noteOutposts puts a reading into the account's status, which is what the
+// console shows, and returns the reading as the status holds it.
+func (m *Manager) noteOutposts(accountID string, info auth.OutpostInfo, removed int) auth.OutpostInfo {
+	status, err := m.store.SetOutposts(accountID, info, removed)
+	if err != nil || status.Outposts == nil {
+		return info
+	}
+	return *status.Outposts
+}
+
+// ScanOutposts reads an account's device records for the console. It removes
+// nothing, whatever the cleanup's own setting.
+func (m *Manager) ScanOutposts(ctx context.Context, accountID string) (auth.OutpostInfo, error) {
+	release, ok := m.lockOutposts(accountID)
+	if !ok {
+		return auth.OutpostInfo{}, ErrOutpostsBusy
+	}
+	defer release()
+	records, err := m.listOutposts(ctx, accountID)
+	if err != nil {
+		return auth.OutpostInfo{}, fmt.Errorf("list devices: %w", err)
+	}
+	census := takeOutpostCensus(records, m.heldOutposts(), time.Now())
+	census.info.DryRun = m.outpostDry.Load()
+	return m.noteOutposts(accountID, census.info, 0), nil
+}
+
+// cleanOutposts removes one account's dead device records and leaves the
+// reading of what is left in the account's status. In dry-run mode it only
+// counts them.
 func (m *Manager) cleanOutposts(ctx context.Context, accountID string) (outpostReport, error) {
 	var report outpostReport
+	release, ok := m.lockOutposts(accountID)
+	if !ok {
+		return report, ErrOutpostsBusy
+	}
+	defer release()
 	records, err := m.listOutposts(ctx, accountID)
 	if err != nil {
 		return report, fmt.Errorf("list devices: %w", err)
 	}
 	report.Listed = len(records)
-	held := m.heldOutposts()
-	now := time.Now()
-	var todo []string
-	for _, record := range records {
-		if held[record.ID] {
-			continue
-		}
-		switch removableOutpost(record, now) {
-		case "gateway":
+	census := takeOutpostCensus(records, m.heldOutposts(), time.Now())
+	for _, target := range census.todo {
+		if target.kind == "gateway" {
 			report.Gateway++
-		case "empty":
+		} else {
 			report.Empty++
-		default:
-			continue
 		}
-		todo = append(todo, record.ID)
 	}
-	report.Removable = len(todo)
-	if m.outpostDry.Load() {
+	report.Removable = len(census.todo)
+	census.info.DryRun = m.outpostDry.Load()
+	m.noteOutposts(accountID, census.info, 0)
+	if census.info.DryRun {
 		return report, nil
 	}
 
-	deadline := now.Add(outpostBudget)
+	deadline := time.Now().Add(outpostBudget)
 	backoff := outpostBackoffFirst
 	throttled, failed := 0, 0
 removal:
-	for i := 0; i < len(todo); {
+	for i := 0; i < len(census.todo); {
 		switch {
 		case ctx.Err() != nil:
 			report.Stopped = "cancelled"
@@ -260,11 +374,12 @@ removal:
 			report.Stopped = "budget"
 			break removal
 		}
-		err := m.unregisterOutpost(ctx, accountID, todo[i])
+		err := m.unregisterOutpost(ctx, accountID, census.todo[i].id)
 		var authErr *AuthError
 		switch {
 		case err == nil:
 			report.Removed++
+			census.removed(census.todo[i].kind)
 			i++
 			throttled, failed, backoff = 0, 0, outpostBackoffFirst
 			outpostSleep(ctx, outpostGap)
@@ -288,6 +403,7 @@ removal:
 			outpostSleep(ctx, outpostGap)
 		}
 	}
+	m.noteOutposts(accountID, census.info, report.Removed)
 	return report, nil
 }
 

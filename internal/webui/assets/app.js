@@ -21,6 +21,7 @@
     logSearch: "",
     probeResults: {},
     skillBusy: {},
+    outpostBusy: {},
     statusFetchedAt: 0,
     proxyModalAcctId: "",
     oauthLogin: null,
@@ -767,6 +768,27 @@
         ? `${a.id}${a.tenant_host ? " · " + a.tenant_host : ""}`
         : (a.tenant_host || "-");
 
+      const op = a.outposts;
+      const opBusy = state.outpostBusy[a.id];
+      const opText = opBusy
+        ? opBusy
+        : (op
+          ? `共 ${fmtNum(op.total)} 条 · 可清理 ${fmtNum(op.removable)}${op.removed ? ` · 已清理 ${fmtNum(op.removed)}` : ""}`
+          : "未读取");
+      const opTitle = op
+        ? `读取于 ${fmtClock(op.checked_at)}\n网关设备 ${op.gateway} · 空记录 ${op.empty} · Quick 官方客户端 ${op.official} · 其他 ${op.other}\n在线 ${op.online}\n`
+          + "可清理：离线超过 1 小时的网关设备和空记录（本网关仍在用的除外）\n"
+          + "已清理：本次启动以来网关删除的条数"
+          + (op.dry_run ? "\n自动清理处于 dry-run（outpost_cleanup_dry_run），只统计不删除" : "")
+        : "读取该账号在 Quick 里的设备记录数量（只读，不删除）。网关也会按 outpost_cleanup_sec 定期读取并清理。";
+      const opDis = opBusy ? " disabled" : "";
+      const pl = a.preload;
+      const plText = pl
+        ? `最近首轮 ${fmtNum(Math.round(pl.samples * 10) / 10)} 次 · 没装上 ${pl.miss_percent}%`
+        : "暂无首轮记录";
+      const plTitle = "最近的首轮（新建或导入、带工具的会话）里，Quick 没把客户端工具装上的比例，按 preload_demote_sec 的半衰期衰减。"
+        + "没装上越多，该账号分到的新对话越少，好转后自动恢复。";
+
       return `
         <article class="acct-card${a.disabled ? " is-disabled" : ""}">
           <div class="acct-head">
@@ -798,6 +820,21 @@
                 <button type="button" class="link-btn" data-act="skills-check" data-id="${esc(a.id)}"${skillsDis}>检查</button>
                 <button type="button" class="link-btn" data-act="skills-disable" data-id="${esc(a.id)}"${skillsDis || (cs && cs.enabled.length === 0 ? " disabled" : "")}>全部关闭</button>
                 ${restorable ? `<button type="button" class="link-btn" data-act="skills-restore" data-id="${esc(a.id)}"${skillsDis}>还原 ${restorable}</button>` : ""}
+              </div>
+            </div>
+            <div class="acct-proxy-bar">
+              <div class="acct-proxy-main">
+                <span class="acct-proxy-label">设备记录</span>
+                <span class="acct-proxy-val" title="${esc(opTitle)}">${esc(opText)}</span>
+              </div>
+              <div class="acct-skill-actions">
+                <button type="button" class="link-btn" data-act="outposts-scan" data-id="${esc(a.id)}"${opDis}>${op ? "刷新" : "读取"}</button>
+              </div>
+            </div>
+            <div class="acct-proxy-bar">
+              <div class="acct-proxy-main">
+                <span class="acct-proxy-label">技能装载</span>
+                <span class="acct-proxy-val" title="${esc(plTitle)}">${esc(plText)}</span>
               </div>
             </div>
             <div class="acct-stats-row">
@@ -2085,6 +2122,21 @@
     }
   }
 
+  async function runOutpostsScan(acctId) {
+    state.outpostBusy[acctId] = "读取中…（记录多时约需 1 分钟）";
+    renderAccountsTab();
+    try {
+      const res = await apiFetch("/admin/accounts/outposts", { method: "POST", body: { id: acctId } });
+      const o = res.account && res.account.outposts;
+      toast(o ? `${acctId} 设备记录 ${o.total} 条，可清理 ${o.removable} 条` : `${acctId} 已读取设备记录`);
+    } catch (err) {
+      if (!err.unauthorized) toast("读取设备记录失败: " + err.message, true);
+    } finally {
+      delete state.outpostBusy[acctId];
+      await fetchCore(false);
+    }
+  }
+
   function switchAddAccountMode(mode) {
     state.oauthMode = mode === "import" ? "import" : "oauth";
     $("add-acct-tabs").querySelectorAll(".seg-btn").forEach((b) => {
@@ -2443,6 +2495,7 @@
       else if (act === "skills-check") runCloudSkills(id, "check");
       else if (act === "skills-disable") runCloudSkills(id, "disable");
       else if (act === "skills-restore") runCloudSkills(id, "restore");
+      else if (act === "outposts-scan") runOutpostsScan(id);
       else if (act === "open-oauth") openOAuthModal("oauth");
       else if (act === "fetch-usage") $("btn-fetch-usage").click();
     });
