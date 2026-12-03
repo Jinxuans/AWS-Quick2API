@@ -161,6 +161,18 @@ type AccountStatus struct {
 	// CloudSkillsRestorable counts the skills the gateway can switch back on.
 	CloudSkillsRestorable int  `json:"cloud_skills_restorable,omitempty"`
 	CloudSkillsManual     bool `json:"cloud_skills_manual,omitempty"`
+	// Preload is the account's recent first turns that were watched for the
+	// client-tool skill; unset until one is seen or when the statistics
+	// are off (preload_demote_sec).
+	Preload *PreloadInfo `json:"preload,omitempty"`
+}
+
+// PreloadInfo counts an account's recent first turns, aged by the
+// preload_demote_sec half-life: how many were watched and the percentage of
+// them where Quick did not load the client tools.
+type PreloadInfo struct {
+	Samples     float64 `json:"samples"`
+	MissPercent int     `json:"miss_percent"`
 }
 
 // ReloadResult summarizes what a hot reload of the accounts directory changed.
@@ -192,6 +204,11 @@ type accountRuntime struct {
 	// connection, as of failedAt.
 	failures float64
 	failedAt time.Time
+	// preloadHits and preloadMisses are decaying counts of first turns whose
+	// client-tool skill Quick did or did not load, as of preloadAt.
+	preloadHits   float64
+	preloadMisses float64
+	preloadAt     time.Time
 	// authStreak counts rejections of a freshly refreshed token since the
 	// last clean turn; authAt is when the latest counted one happened.
 	authStreak int
@@ -223,6 +240,9 @@ type Store struct {
 	// quotaStopPercent (0 = off) cools an account down at this session or
 	// monthly usage percentage, before Quick itself starts refusing turns.
 	quotaStopPercent atomic.Int32
+	// preloadHalfLife (a time.Duration; 0 = off) is how fast first-turn
+	// misses are forgiven: SetPreloadHalfLife.
+	preloadHalfLife atomic.Int64
 }
 
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
@@ -661,6 +681,9 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 	if r := a.CloudSkillsRestore; r != nil {
 		st.CloudSkillsRestorable = len(r.Skills) + len(r.Integrations)
 	}
+	if rt != nil {
+		st.Preload = preloadInfo(rt, time.Duration(s.preloadHalfLife.Load()), now)
+	}
 	return st
 }
 
@@ -775,6 +798,7 @@ func (s *Store) weightLocked(id string, now time.Time) float64 {
 			quotaLeft(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent)
 	}
 	weight /= 1 + decayedFailures(rt.failures, rt.failedAt, now)
+	weight *= preloadFactor(decayedPreload(rt, time.Duration(s.preloadHalfLife.Load()), now))
 	return max(weight, minPickWeight)
 }
 
@@ -818,6 +842,81 @@ func (s *Store) NoteFailure(id string) {
 		rt.failures = decayedFailures(rt.failures, rt.failedAt, now) + 1
 		rt.failedAt = now
 	}
+}
+
+const (
+	// preloadPrior is the number of confirmed first turns every account is
+	// assumed to have already, so a lone miss costs little.
+	preloadPrior = 4.0
+	// minPreloadFactor keeps a demoted account drawable: it still gets the
+	// traffic that shows whether it has recovered.
+	minPreloadFactor = 0.05
+)
+
+// preloadFactor scales an account's weight by the square of the share of its
+// recent first turns that did not miss (with preloadPrior confirmed turns
+// counted in). Squared, so that an account that mostly misses, whose new
+// conversations mostly fail and are retried, gets clearly less than its
+// quota alone would give it.
+func preloadFactor(hits, misses float64) float64 {
+	share := (hits + preloadPrior) / (hits + misses + preloadPrior)
+	return max(share*share, minPreloadFactor)
+}
+
+// decayedPreload ages an account's first-turn counts to now; both are zero
+// when the statistics are off (halfLife <= 0).
+func decayedPreload(rt *accountRuntime, halfLife time.Duration, now time.Time) (hits, misses float64) {
+	if halfLife <= 0 || rt.preloadAt.IsZero() {
+		return 0, 0
+	}
+	elapsed := max(now.Sub(rt.preloadAt), 0)
+	keep := math.Exp2(-elapsed.Seconds() / halfLife.Seconds())
+	return rt.preloadHits * keep, rt.preloadMisses * keep
+}
+
+func preloadInfo(rt *accountRuntime, halfLife time.Duration, now time.Time) *PreloadInfo {
+	hits, misses := decayedPreload(rt, halfLife, now)
+	samples := hits + misses
+	if samples < 0.05 {
+		return nil
+	}
+	return &PreloadInfo{
+		Samples:     math.Round(samples*10) / 10,
+		MissPercent: int(math.Round(misses / samples * 100)),
+	}
+}
+
+// SetPreloadHalfLife sets how long a first turn counts for or against an
+// account: the half-life of its recorded outcomes. <= 0 turns the statistics
+// off, which also stops them from weighing on account selection.
+func (s *Store) SetPreloadHalfLife(d time.Duration) {
+	s.preloadHalfLife.Store(int64(max(d, 0)))
+}
+
+// NotePreload records a watched first turn: confirmed when Quick loaded the
+// client-tool skill before the model started, a miss when it did not.
+// Accounts that keep missing get fewer new conversations until the misses
+// decay (docs/preload-miss-investigation.md, sections 16-17: on such
+// accounts nearly every first turn missed).
+func (s *Store) NotePreload(id string, confirmed bool) {
+	halfLife := time.Duration(s.preloadHalfLife.Load())
+	if halfLife <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rt, ok := s.runtime[id]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	rt.preloadHits, rt.preloadMisses = decayedPreload(rt, halfLife, now)
+	if confirmed {
+		rt.preloadHits++
+	} else {
+		rt.preloadMisses++
+	}
+	rt.preloadAt = now
 }
 
 // QuotaDue lists enabled accounts whose quota snapshot is missing, older

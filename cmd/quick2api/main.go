@@ -127,6 +127,7 @@ func main() {
 		log.Fatalf("[quick2api] init account store: %v", err)
 	}
 	store.SetQuotaStopPercent(cfg.QuotaStopPercent)
+	store.SetPreloadHalfLife(cfg.PreloadDemoteHalfLife())
 	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsDir)
 
 	manager, err := quick.NewManager(store, cfg.DefaultSurface, cfg.ShouldDeleteSession(), cfg.ProxyURL, cfg.Debug)
@@ -151,6 +152,7 @@ func main() {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	store.StartBackgroundRefresher(bgCtx)
 	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
+	manager.StartOutpostJanitor(bgCtx, cfg.OutpostCleanupInterval(), cfg.OutpostCleanupDryRun)
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
 	go func() {
 		select {

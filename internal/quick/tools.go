@@ -95,6 +95,7 @@ func (c *conversation) checkPreload(event inbound) error {
 		}
 		c.preloadPending = false
 		if ok, _ := event.payload["success"].(bool); ok {
+			c.mgr.store.NotePreload(c.acct.ID, true)
 			return nil
 		}
 		return c.preloadMissed("Quick could not load the client tools for this session", event)
@@ -113,6 +114,7 @@ func (c *conversation) checkPreload(event inbound) error {
 func (c *conversation) preloadMissed(message string, event inbound) error {
 	id, _ := c.req.Load().(string)
 	misses := c.mgr.noteRequestMiss(id)
+	c.mgr.store.NotePreload(c.acct.ID, false)
 	detail := event.kind
 	if event.kind == "aqe_preload_complete" {
 		if raw, err := json.Marshal(event.payload); err == nil {

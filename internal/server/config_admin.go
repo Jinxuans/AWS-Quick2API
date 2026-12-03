@@ -179,6 +179,12 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.store.SetQuotaStopPercent(next.QuotaStopPercent)
 		case "quota_refresh_sec":
 			s.manager.SetQuotaRefreshInterval(next.QuotaRefreshInterval())
+		case "preload_demote_sec":
+			s.store.SetPreloadHalfLife(next.PreloadDemoteHalfLife())
+		case "outpost_cleanup_sec":
+			s.manager.SetOutpostCleanupInterval(next.OutpostCleanupInterval())
+		case "outpost_cleanup_dry_run":
+			s.manager.SetOutpostCleanupDryRun(next.OutpostCleanupDryRun)
 		case "refresh_lead_sec":
 			s.store.SetRefreshLead(next.RefreshLead())
 		case "debug":

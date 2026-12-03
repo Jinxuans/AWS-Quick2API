@@ -1,0 +1,409 @@
+package quick
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"quick2api/internal/auth"
+	"quick2api/internal/netproxy"
+)
+
+// Every conversation, with or without tools, leaves a device record in its
+// Quick account, and Quick keeps it after the session ends. Accounts that
+// carry thousands of these fail to load the client-tool skill far more often
+// (docs/preload-miss-investigation.md, sections 16-18). The janitor removes
+// the records that are certainly dead.
+
+const (
+	// outpostFirstRun delays the first sweep after start, so it does not
+	// compete with the requests that arrive first.
+	outpostFirstRun = 5 * time.Minute
+	outpostTick     = time.Minute
+	// outpostIdleAfter is how long a record must have been offline before it
+	// may go: a session another client holds, or one that is still being
+	// reattached, is seen more recently than that.
+	outpostIdleAfter = time.Hour
+	outpostPageSize  = 100
+	outpostMaxPages  = 300
+	// outpostBudget bounds one account's sweep; a larger backlog is worked
+	// off over several sweeps.
+	outpostBudget      = 10 * time.Minute
+	outpostCallTimeout = 45 * time.Second
+	// outpostMaxThrottled consecutive throttled calls end a sweep.
+	outpostMaxThrottled = 12
+	// outpostMaxFailed consecutive failed removals end a sweep.
+	outpostMaxFailed = 10
+
+	gatewayDevicePrefix = "Quick2API "
+)
+
+// The device API throttles per account. One removal a second, backing off
+// from 30 seconds on a 429, ran 3800 removals without a single throttle.
+// Variables so tests need not wait.
+var (
+	outpostGap          = time.Second
+	outpostBackoffFirst = 30 * time.Second
+	outpostBackoffMax   = 5 * time.Minute
+)
+
+// outpostRecord is one device in listOutposts' answer.
+type outpostRecord struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Status       string          `json:"status"`
+	LastSeenAt   float64         `json:"lastSeenAt"` // Unix milliseconds
+	Capabilities json.RawMessage `json:"capabilities"`
+}
+
+func hasCapabilities(raw json.RawMessage) bool {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "[]", "{}":
+		return false
+	}
+	return true
+}
+
+// removableOutpost names why a device record may be removed, or "" when it
+// must stay. Only records that are offline for over an hour and are either
+// a gateway's own device or an empty one qualify: Quick's own clients, every
+// online device and anything unrecognized stay.
+func removableOutpost(o outpostRecord, now time.Time) string {
+	if o.ID == "" || o.Status != "OFFLINE" || o.LastSeenAt <= 0 {
+		return ""
+	}
+	if now.UnixMilli()-int64(o.LastSeenAt) <= outpostIdleAfter.Milliseconds() {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(o.Name, gatewayDevicePrefix):
+		return "gateway"
+	case o.Name == o.ID && !hasCapabilities(o.Capabilities):
+		return "empty"
+	}
+	return ""
+}
+
+// qbsEvent calls one Quick operation over the REST event gateway.
+func (m *Manager) qbsEvent(ctx context.Context, acct auth.Account, kind string, body any) (json.RawMessage, error) {
+	proxy := m.effectiveProxy(acct)
+	client, err := m.httpClientForProxy(proxy)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"eventType": kind,
+		"eventBody": map[string]any{kind: body},
+	})
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(acct.TenantURL, "/") + "/integration/quick-work/qbs-event"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(encoded)))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+acct.AccessToken)
+	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, networkFailure(netproxy.SanitizeError(err, proxy))
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
+	}
+	var outer map[string]any
+	if err := decodeResponse(ctx, io.LimitReader(response.Body, maxAPIResponseBytes), proxy, "qbs-event "+kind, &outer); err != nil {
+		return nil, err
+	}
+	if message, _ := outer["errorMessage"].(string); message != "" {
+		return nil, errors.New(message)
+	}
+	responseBody, ok := outer["eventResponse"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("qbs-event %s returned no response", kind)
+	}
+	inner, ok := responseBody[kind+"Response"]
+	if !ok || inner == nil {
+		return nil, fmt.Errorf("qbs-event %s returned no result", kind)
+	}
+	if value, ok := inner.(string); ok {
+		return json.RawMessage(value), nil
+	}
+	encoded, err = json.Marshal(inner)
+	return json.RawMessage(encoded), err
+}
+
+// SetOutpostCleanupInterval sets how often every account's dead device
+// records are removed; <= 0 pauses the janitor.
+func (m *Manager) SetOutpostCleanupInterval(interval time.Duration) {
+	m.outpostEvery.Store(int64(interval))
+}
+
+// SetOutpostCleanupDryRun makes the janitor only log what it would remove.
+func (m *Manager) SetOutpostCleanupDryRun(on bool) { m.outpostDry.Store(on) }
+
+// StartOutpostJanitor removes dead device records from every usable account,
+// one account at a time, every interval (see SetOutpostCleanupInterval).
+func (m *Manager) StartOutpostJanitor(ctx context.Context, interval time.Duration, dryRun bool) {
+	m.SetOutpostCleanupInterval(interval)
+	m.SetOutpostCleanupDryRun(dryRun)
+	go func() {
+		next := time.Now().Add(outpostFirstRun)
+		timer := time.NewTimer(outpostTick)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if every := time.Duration(m.outpostEvery.Load()); every > 0 && !time.Now().Before(next) {
+				m.sweepOutposts(ctx)
+				next = time.Now().Add(every)
+			}
+			timer.Reset(outpostTick)
+		}
+	}()
+}
+
+// sweepOutposts cleans every usable account once.
+func (m *Manager) sweepOutposts(ctx context.Context) {
+	for _, acct := range m.store.AccountsSnapshot() {
+		if acct.Disabled || acct.AuthState != "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		report, err := m.cleanOutposts(ctx, acct.ID)
+		if err != nil {
+			log.Printf("[outposts] account=%s: %v", acct.ID, err)
+			continue
+		}
+		if report.Removable == 0 && report.Failed == 0 {
+			continue
+		}
+		verb := "removed"
+		if m.outpostDry.Load() {
+			verb = "would remove"
+		}
+		log.Printf("[outposts] account=%s %s %d of %d removable (%d gateway, %d empty), %d failed, %d records in all%s",
+			acct.ID, verb, report.Removed, report.Removable, report.Gateway, report.Empty, report.Failed, report.Listed, report.stoppedNote())
+	}
+}
+
+// outpostReport is what one account's sweep did.
+type outpostReport struct {
+	Listed, Removable, Gateway, Empty, Removed, Failed int
+	// Stopped is why the sweep ended before removing everything: "budget",
+	// "throttled", "failing", "auth" or "cancelled".
+	Stopped string
+}
+
+func (r outpostReport) stoppedNote() string {
+	if r.Stopped == "" {
+		return ""
+	}
+	return ", stopped early: " + r.Stopped
+}
+
+// cleanOutposts removes one account's dead device records. In dry-run mode
+// it only counts them.
+func (m *Manager) cleanOutposts(ctx context.Context, accountID string) (outpostReport, error) {
+	var report outpostReport
+	records, err := m.listOutposts(ctx, accountID)
+	if err != nil {
+		return report, fmt.Errorf("list devices: %w", err)
+	}
+	report.Listed = len(records)
+	held := m.heldOutposts()
+	now := time.Now()
+	var todo []string
+	for _, record := range records {
+		if held[record.ID] {
+			continue
+		}
+		switch removableOutpost(record, now) {
+		case "gateway":
+			report.Gateway++
+		case "empty":
+			report.Empty++
+		default:
+			continue
+		}
+		todo = append(todo, record.ID)
+	}
+	report.Removable = len(todo)
+	if m.outpostDry.Load() {
+		return report, nil
+	}
+
+	deadline := now.Add(outpostBudget)
+	backoff := outpostBackoffFirst
+	throttled, failed := 0, 0
+removal:
+	for i := 0; i < len(todo); {
+		switch {
+		case ctx.Err() != nil:
+			report.Stopped = "cancelled"
+			break removal
+		case time.Now().After(deadline):
+			report.Stopped = "budget"
+			break removal
+		}
+		err := m.unregisterOutpost(ctx, accountID, todo[i])
+		var authErr *AuthError
+		switch {
+		case err == nil:
+			report.Removed++
+			i++
+			throttled, failed, backoff = 0, 0, outpostBackoffFirst
+			outpostSleep(ctx, outpostGap)
+		case errors.As(err, &authErr):
+			report.Stopped = "auth"
+			break removal
+		case isThrottled(err):
+			if throttled++; throttled >= outpostMaxThrottled {
+				report.Stopped = "throttled"
+				break removal
+			}
+			outpostSleep(ctx, backoff)
+			backoff = min(backoff*2, outpostBackoffMax)
+		default:
+			report.Failed++
+			i++
+			if failed++; failed >= outpostMaxFailed {
+				report.Stopped = "failing"
+				break removal
+			}
+			outpostSleep(ctx, outpostGap)
+		}
+	}
+	return report, nil
+}
+
+// heldOutposts is every device this gateway still uses or may reattach.
+func (m *Manager) heldOutposts() map[string]bool {
+	held := make(map[string]bool)
+	m.liveMu.Lock()
+	for c := range m.live {
+		held[c.outpost] = true
+	}
+	m.liveMu.Unlock()
+	m.sessionsMu.Lock()
+	for _, entry := range m.sessions {
+		if entry.conv != nil {
+			held[entry.conv.outpost] = true
+		}
+	}
+	m.sessionsMu.Unlock()
+	m.dormantMu.Lock()
+	for _, rec := range m.dormant {
+		held[rec.outpost] = true
+	}
+	m.dormantMu.Unlock()
+	m.warm.mu.Lock()
+	for _, spare := range m.warm.spares {
+		held[spare.conv.outpost] = true
+	}
+	m.warm.mu.Unlock()
+	return held
+}
+
+// outpostCall refreshes the account's token if needed, then calls kind.
+func (m *Manager) outpostCall(ctx context.Context, accountID, kind string, body any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, outpostCallTimeout)
+	defer cancel()
+	acct, err := m.store.EnsureFresh(ctx, accountID, false)
+	if err != nil {
+		return nil, err
+	}
+	return m.qbsEvent(ctx, acct, kind, body)
+}
+
+// listOutposts reads every device record of an account.
+func (m *Manager) listOutposts(ctx context.Context, accountID string) ([]outpostRecord, error) {
+	var records []outpostRecord
+	seen := make(map[string]bool)
+	token := ""
+	for range outpostMaxPages {
+		body := map[string]any{"maxResults": outpostPageSize}
+		if token != "" {
+			body["nextToken"] = token
+		}
+		raw, err := m.outpostCall(ctx, accountID, "listOutposts", body)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Items     []outpostRecord `json:"items"`
+			NextToken string          `json:"nextToken"`
+		}
+		if err := json.Unmarshal(unquoteJSON(raw), &page); err != nil {
+			return nil, fmt.Errorf("unreadable device list: %w", err)
+		}
+		fresh := 0
+		for _, item := range page.Items {
+			if !seen[item.ID] {
+				seen[item.ID] = true
+				records = append(records, item)
+				fresh++
+			}
+		}
+		if fresh == 0 || page.NextToken == "" {
+			return records, nil
+		}
+		token = page.NextToken
+		if !outpostSleep(ctx, outpostGap) {
+			return nil, ctx.Err()
+		}
+	}
+	return records, nil
+}
+
+// unregisterOutpost removes one device record.
+func (m *Manager) unregisterOutpost(ctx context.Context, accountID, outpostID string) error {
+	raw, err := m.outpostCall(ctx, accountID, "unregisterOutpost", map[string]any{"outpostId": outpostID})
+	if err != nil {
+		return err
+	}
+	var answer map[string]any
+	if json.Unmarshal(unquoteJSON(raw), &answer) == nil {
+		if status, ok := answer["status"].(string); ok && status != "ok" {
+			return fmt.Errorf("unregisterOutpost answered %q", status)
+		}
+	}
+	return nil
+}
+
+func isThrottled(err error) bool {
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) && upstream.Code == "rate_limited" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "throttl")
+}
+
+// outpostSleep waits d; false when ctx ended first.
+func outpostSleep(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

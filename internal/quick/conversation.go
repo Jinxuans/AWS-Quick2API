@@ -861,60 +861,7 @@ func (c *conversation) currentStickKey() string {
 
 // api calls one Quick operation over the REST event gateway.
 func (c *conversation) api(ctx context.Context, kind string, body any) (json.RawMessage, error) {
-	envelope := map[string]any{
-		"eventType": kind,
-		"eventBody": map[string]any{kind: body},
-	}
-	return c.postEvent(ctx, envelope, kind)
-}
-
-func (c *conversation) postEvent(ctx context.Context, envelope map[string]any, kind string) (json.RawMessage, error) {
-	client, err := c.mgr.httpClientForProxy(c.mgr.effectiveProxy(c.acct))
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(envelope)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := strings.TrimRight(c.acct.TenantURL, "/") + "/integration/quick-work/qbs-event"
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(encoded)))
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+c.acct.AccessToken)
-	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, networkFailure(netproxy.SanitizeError(err, c.mgr.effectiveProxy(c.acct)))
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
-	}
-	var outer map[string]any
-	if err := decodeResponse(ctx, response.Body, c.mgr.effectiveProxy(c.acct), "qbs-event "+kind, &outer); err != nil {
-		return nil, err
-	}
-	if message, _ := outer["errorMessage"].(string); message != "" {
-		return nil, errors.New(message)
-	}
-	responseBody, ok := outer["eventResponse"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("qbs-event %s returned no response", kind)
-	}
-	inner, ok := responseBody[kind+"Response"]
-	if !ok || inner == nil {
-		return nil, fmt.Errorf("qbs-event %s returned no result", kind)
-	}
-	switch value := inner.(type) {
-	case string:
-		return json.RawMessage(value), nil
-	default:
-		encoded, err := json.Marshal(value)
-		return json.RawMessage(encoded), err
-	}
+	return c.mgr.qbsEvent(ctx, c.acct, kind, body)
 }
 
 // decodeResponse reads a Quick HTTP response body into v. A body that stops

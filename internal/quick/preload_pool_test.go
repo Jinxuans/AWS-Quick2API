@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -161,5 +162,27 @@ func TestPreloadMissLogNamesTheTrail(t *testing.T) {
 	c.noteInbound("thinking_delta")
 	if got := strings.Join(c.trailText(), ","); !strings.Contains(got, "status@") || !strings.Contains(got, "thinking_delta×2@") {
 		t.Fatalf("trail = %q", got)
+	}
+}
+
+// Every watched first turn counts for or against its account, which is what
+// lets the pool draw fewer new conversations onto an account that keeps
+// missing. A turn after the first is not watched and counts for nothing.
+func TestPreloadOutcomesAreNotedPerAccount(t *testing.T) {
+	h := newPreloadHarness(t)
+	h.manager.store.SetPreloadHalfLife(time.Hour)
+	h.confirming(false)
+	h.wantMissing("r1", "first miss", true)
+	h.wantMissing("r1", "second miss", true)
+	h.confirming(true)
+	if _, failure := h.turn("r2", userText("confirmed")); failure != nil {
+		t.Fatalf("a confirmed preload must succeed: %+v", failure)
+	}
+	if _, failure := h.turn("r3", userText("confirmed"), assistantText("ok"), userText("second turn")); failure != nil {
+		t.Fatalf("second turn: %+v", failure)
+	}
+	got := h.manager.store.Statuses()[0].Preload
+	if got == nil || got.Samples < 2.99 || got.Samples > 3.01 || got.MissPercent != 67 {
+		t.Fatalf("preload status = %+v, want 3 first turns, 67%% of them missed", got)
 	}
 }

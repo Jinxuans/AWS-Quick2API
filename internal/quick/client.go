@@ -113,8 +113,11 @@ type Manager struct {
 	proxyURL      atomic.Value // string
 	debug         atomic.Bool
 	quotaEvery    atomic.Int64 // time.Duration
-	idleTimeout   time.Duration
-	baseTr        *http.Transport
+	// outpostEvery and outpostDry steer the device-record janitor (outposts.go).
+	outpostEvery atomic.Int64 // time.Duration
+	outpostDry   atomic.Bool
+	idleTimeout  time.Duration
+	baseTr       *http.Transport
 
 	clientMu    sync.Mutex
 	httpClients map[string]*http.Client // keyed by effective resolved proxy URL

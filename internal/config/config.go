@@ -83,7 +83,18 @@ type Config struct {
 	QuotaStopPercent int `yaml:"quota_stop_percent"`
 	// QuotaRefreshSec is how often each account's quota is re-measured in
 	// the background for account selection; < 0 disables it.
-	QuotaRefreshSec  int    `yaml:"quota_refresh_sec"`
+	QuotaRefreshSec int `yaml:"quota_refresh_sec"`
+	// OutpostCleanupSec is how often every account's dead device records
+	// are removed in the background; < 0 disables it.
+	OutpostCleanupSec int `yaml:"outpost_cleanup_sec"`
+	// OutpostCleanupDryRun logs what the cleanup would remove and removes
+	// nothing.
+	OutpostCleanupDryRun bool `yaml:"outpost_cleanup_dry_run"`
+	// PreloadDemoteSec is how long a first turn whose client-tool skill Quick
+	// did not load counts against its account: the half-life of the miss
+	// statistics that lower the account's share of new conversations. < 0
+	// turns the weighting off.
+	PreloadDemoteSec int    `yaml:"preload_demote_sec"`
 	RequestLog       *bool  `yaml:"request_log"`
 	RequestLogDir    string `yaml:"request_log_dir"`
 	LogRetentionDays int    `yaml:"log_retention_days"`
@@ -164,6 +175,8 @@ func Default() Config {
 		MaxSessionsPerAccount:    4,
 		MaxConnectionsPerAccount: 5,
 		QuotaRefreshSec:          600,
+		OutpostCleanupSec:        3600,
+		PreloadDemoteSec:         3600,
 		DormantTTLSec:            1800,
 		QueueWaitSec:             60,
 		RequestLog:               boolPtr(true),
@@ -282,6 +295,18 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.QuotaRefreshSec > 0 && cfg.QuotaRefreshSec < 60 {
 		return cfg, fmt.Errorf("quota_refresh_sec must be at least 60, or < 0 to disable the quota refresh, got %d", cfg.QuotaRefreshSec)
+	}
+	if cfg.OutpostCleanupSec == 0 {
+		cfg.OutpostCleanupSec = 3600
+	}
+	if cfg.OutpostCleanupSec > 0 && cfg.OutpostCleanupSec < 300 {
+		return cfg, fmt.Errorf("outpost_cleanup_sec must be at least 300, or < 0 to disable the device cleanup, got %d", cfg.OutpostCleanupSec)
+	}
+	if cfg.PreloadDemoteSec == 0 {
+		cfg.PreloadDemoteSec = 3600
+	}
+	if cfg.PreloadDemoteSec > 0 && cfg.PreloadDemoteSec < 60 {
+		return cfg, fmt.Errorf("preload_demote_sec must be at least 60, or < 0 to turn off the first-turn miss weighting, got %d", cfg.PreloadDemoteSec)
 	}
 	if cfg.QuotaStopPercent < 0 || cfg.QuotaStopPercent > 100 {
 		return cfg, fmt.Errorf("quota_stop_percent must be between 0 (off) and 100, got %d", cfg.QuotaStopPercent)
@@ -430,6 +455,24 @@ func (c Config) QuotaRefreshInterval() time.Duration {
 		return 0
 	}
 	return time.Duration(c.QuotaRefreshSec) * time.Second
+}
+
+// OutpostCleanupInterval is how often every account's dead device records
+// are removed in the background; 0 disables it.
+func (c Config) OutpostCleanupInterval() time.Duration {
+	if c.OutpostCleanupSec < 0 {
+		return 0
+	}
+	return time.Duration(c.OutpostCleanupSec) * time.Second
+}
+
+// PreloadDemoteHalfLife is how long a first turn that missed its client-tool
+// skill counts against its account; 0 turns the weighting off.
+func (c Config) PreloadDemoteHalfLife() time.Duration {
+	if c.PreloadDemoteSec < 0 {
+		return 0
+	}
+	return time.Duration(c.PreloadDemoteSec) * time.Second
 }
 
 // DormantTTL is how long a retired idle session stays reattachable; 0

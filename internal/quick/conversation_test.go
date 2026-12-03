@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +57,13 @@ type mockGateway struct {
 	failUnregisters int
 	// cutPuts: next putOutpost responses whose body stops partway.
 	cutPuts int
+
+	// devices are the account's device records as listOutposts answers
+	// them; unregisterOutpost removes one and notes its id in
+	// removedDevices. throttleRemovals: next removals answered HTTP 429.
+	devices          []map[string]any
+	removedDevices   []string
+	throttleRemovals int
 
 	// usage answers profile/usage; usageFetches counts the requests.
 	usage        map[string]any
@@ -239,6 +247,7 @@ func newMockGateway(t *testing.T) *mockGateway {
 		g.mu.Lock()
 		response := map[string]any{"status": 200, "body": "{}"}
 		lost := false
+		throttled := false
 		switch envelope.EventType {
 		case "putOutpost":
 			g.puts = append(g.puts, envelope.EventBody["putOutpost"].(map[string]any))
@@ -255,10 +264,39 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		case "unregisterOutpost":
 			g.unregisters++
-			if g.failUnregisters > 0 {
+			removal, _ := envelope.EventBody["unregisterOutpost"].(map[string]any)
+			id, _ := removal["outpostId"].(string)
+			switch {
+			case g.failUnregisters > 0:
 				g.failUnregisters--
 				lost = true
+			case g.throttleRemovals > 0:
+				g.throttleRemovals--
+				throttled = true
+			default:
+				for i, device := range g.devices {
+					if device["id"] == id {
+						g.devices = append(g.devices[:i:i], g.devices[i+1:]...)
+						g.removedDevices = append(g.removedDevices, id)
+						break
+					}
+				}
+				response = map[string]any{"status": "ok"}
 			}
+		case "listOutposts":
+			listing, _ := envelope.EventBody["listOutposts"].(map[string]any)
+			size, _ := listing["maxResults"].(float64)
+			if size <= 0 {
+				size = 100
+			}
+			token, _ := listing["nextToken"].(string)
+			start, _ := strconv.Atoi(token)
+			end := min(start+int(size), len(g.devices))
+			next := ""
+			if end < len(g.devices) {
+				next = strconv.Itoa(end)
+			}
+			response = map[string]any{"items": append([]map[string]any(nil), g.devices[start:end]...), "nextToken": next}
 		case "invokeAgent":
 			invoke := envelope.EventBody["invokeAgent"].(map[string]any)
 			path, _ := invoke["path"].(string)
@@ -303,6 +341,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		}
 		g.mu.Unlock()
+		if throttled {
+			http.Error(w, "throttled", http.StatusTooManyRequests)
+			return
+		}
 		if lost {
 			http.Error(w, "response lost", http.StatusInternalServerError)
 			return

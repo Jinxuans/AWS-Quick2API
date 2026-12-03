@@ -151,6 +151,51 @@ func TestLoadQuotaRefresh(t *testing.T) {
 	}
 }
 
+func TestLoadOutpostCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"# unset\n", time.Hour},
+		{"outpost_cleanup_sec: 600\n", 10 * time.Minute},
+		{"outpost_cleanup_sec: -1\n", 0},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.OutpostCleanupInterval() != tc.want {
+			t.Fatalf("%q: interval = %v, err %v; want %v", tc.yaml, cfg.OutpostCleanupInterval(), err, tc.want)
+		}
+		if cfg.OutpostCleanupDryRun {
+			t.Fatalf("%q: dry-run must be off unless asked for", tc.yaml)
+		}
+	}
+	if _, err := Load(writeConfig(t, "outpost_cleanup_sec: 60\n")); err == nil || !strings.Contains(err.Error(), "outpost_cleanup_sec") {
+		t.Fatalf("an interval under five minutes must be rejected, got %v", err)
+	}
+	cfg, err := Load(writeConfig(t, "outpost_cleanup_dry_run: true\n"))
+	if err != nil || !cfg.OutpostCleanupDryRun {
+		t.Fatalf("outpost_cleanup_dry_run: true loaded as %v, err %v", cfg.OutpostCleanupDryRun, err)
+	}
+}
+
+func TestLoadPreloadDemote(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"# unset\n", time.Hour},
+		{"preload_demote_sec: 600\n", 10 * time.Minute},
+		{"preload_demote_sec: -1\n", 0},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.PreloadDemoteHalfLife() != tc.want {
+			t.Fatalf("%q: half-life = %v, err %v; want %v", tc.yaml, cfg.PreloadDemoteHalfLife(), err, tc.want)
+		}
+	}
+	if _, err := Load(writeConfig(t, "preload_demote_sec: 30\n")); err == nil || !strings.Contains(err.Error(), "preload_demote_sec") {
+		t.Fatalf("a half-life under a minute must be rejected, got %v", err)
+	}
+}
+
 func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 	path := writeConfig(t, "# everything commented out\n")
 	cfg, err := Load(path)
