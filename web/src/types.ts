@@ -1,0 +1,300 @@
+// Shapes of the /admin/* API the console reads. Fields are the server's.
+
+export type AccountState =
+  | "available"
+  | "rate_limited"
+  | "session_quota"
+  | "monthly_quota"
+  | "subscription_expired"
+  | "auth"
+  | "disabled";
+
+export interface QuotaInfo {
+  monthly_used: number;
+  monthly_limit: number;
+  monthly_percent: number;
+  monthly_resets_at?: number;
+  session_used: number;
+  session_limit: number;
+  session_percent: number;
+  session_resets_at?: number;
+  session_resume_in_minutes?: number;
+  subscription_type?: string;
+  trial_status?: string;
+  updated_at: number;
+}
+
+export interface CloudSkills {
+  enabled: string[];
+  total: number;
+  checked_at: number;
+}
+
+export interface OutpostInfo {
+  checked_at: number;
+  total: number;
+  online: number;
+  gateway: number;
+  empty: number;
+  official: number;
+  other: number;
+  removable: number;
+  removed: number;
+  dry_run?: boolean;
+}
+
+export interface Account {
+  id: string;
+  email?: string;
+  display_name?: string;
+  disabled: boolean;
+  region: string;
+  tenant_host?: string;
+  proxy?: string;
+  access_expires_in_sec: number;
+  refresh_expires_in_sec?: number;
+  cooldown_remaining_sec: number;
+  cooldown_kind?: string;
+  cooldown_until?: string;
+  last_error?: string;
+  auth_state?: string;
+  has_refresh_token: boolean;
+  quota?: QuotaInfo;
+  cloud_skills?: CloudSkills;
+  cloud_skills_restorable?: number;
+  cloud_skills_manual?: boolean;
+  preload?: { samples: number; miss_percent: number };
+  outposts?: OutpostInfo;
+  state: AccountState;
+}
+
+export interface PoolAlert {
+  id: string;
+  level: "critical" | "warning" | "info";
+  title: string;
+  detail?: string;
+  count: number;
+  state?: AccountState;
+}
+
+export interface UpstreamHealth {
+  window_sec: number;
+  requests: number;
+  server_errors: number;
+  throttled: number;
+  error_rate: number;
+  ttft_p50_ms: number;
+  ttft_p95_ms: number;
+  status: "ok" | "degraded" | "idle";
+}
+
+export interface PoolSummary {
+  total: number;
+  states: Record<AccountState, number>;
+  quota: {
+    monthly_used: number;
+    monthly_limit: number;
+    session_used: number;
+    session_limit: number;
+    accounts_with_quota: number;
+  };
+  regions: Record<string, number>;
+  next_reset_at?: number;
+  next_retry_at?: number;
+  refresh_expiring_soon: number;
+  alerts: PoolAlert[];
+  generated_at: number;
+  active_connections?: number;
+  active_sessions?: number;
+  upstream?: UpstreamHealth;
+}
+
+export interface AccountList {
+  total: number;
+  matched: number;
+  page: number;
+  page_size: number;
+  pages: number;
+  items: Account[];
+  summary: PoolSummary;
+}
+
+export interface AccountQuery {
+  q: string;
+  state: AccountState[];
+  region: string;
+  sort: string;
+  order: "asc" | "desc";
+  page: number;
+  page_size: number;
+}
+
+export interface BulkResult {
+  status: string;
+  action: string;
+  requested: number;
+  succeeded: number;
+  changed: number;
+  skipped: number;
+  failed: { id: string; error: string }[];
+  failed_total?: number;
+}
+
+export interface RequestRecord {
+  id: string;
+  timestamp: number;
+  model: string;
+  served_model?: string;
+  account_id?: string;
+  stream: boolean;
+  tool_calls?: number;
+  status: string;
+  http_status: number;
+  latency_ms: number;
+  ttft_ms?: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cost_usd?: number;
+  session_id?: string;
+  session_new?: boolean;
+  cached?: boolean;
+  warm?: boolean;
+}
+
+export interface Totals {
+  requests: number;
+  success: number;
+  errors: number;
+  rate_limited: number;
+  stream_requests: number;
+  tool_call_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cache_hit_rate_percent: number;
+  success_rate_percent: number;
+  avg_latency_ms: number;
+  cost_usd: number;
+  reply_cache_hits: number;
+  warm_spare_hits: number;
+}
+
+export interface ModelStats {
+  model: string;
+  requests: number;
+  success: number;
+  errors: number;
+  stream_requests: number;
+  tool_call_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cache_hit_rate_percent: number;
+  avg_latency_ms: number;
+  cost_usd: number;
+  last_used_at: number;
+}
+
+export interface AccountUsage {
+  account_id: string;
+  requests: number;
+  success: number;
+  errors: number;
+  rate_limited: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  avg_latency_ms: number;
+  last_used_at: number;
+}
+
+export interface HourlyBucket {
+  hour_unix: number;
+  label: string;
+  requests: number;
+  errors: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+}
+
+export interface Metrics {
+  started_at: number;
+  uptime_sec: number;
+  active_turns: number;
+  totals: Totals;
+  by_model: ModelStats[];
+  by_account: AccountUsage[];
+  hourly: HourlyBucket[];
+  recent: RequestRecord[];
+}
+
+export interface StatusInfo {
+  version: string;
+  commit?: string;
+  active_connections: number;
+  active_sessions: number;
+  request_log: boolean;
+  request_log_content: "off" | "errors" | "all";
+  request_log_content_days?: number;
+  admin_session: boolean;
+  cloud_skills_auto_disable: boolean;
+  upstream?: UpstreamHealth;
+}
+
+export interface LogEntry {
+  seq: number;
+  time: string;
+  level: string;
+  tag: string;
+  message: string;
+}
+
+export interface LogPage {
+  entries: LogEntry[];
+  latest_seq: number;
+  total_buffered: number;
+  tags: string[];
+}
+
+export interface SearchHit {
+  req: string;
+  sid: string;
+  t: number;
+  role: string;
+  reply: boolean;
+  partial?: boolean;
+  /** Position of the message within its request; matches the request's message events. */
+  message: number;
+  block: number;
+  block_type: string;
+  name?: string;
+  before: string;
+  match: string;
+  after: string;
+  count: number;
+  /** The request's metadata is still logged, so its detail can be opened. */
+  detail: boolean;
+}
+
+export interface SearchResponse {
+  q: string;
+  hits: SearchHit[];
+  scanned_files: number;
+  total_files: number;
+  scanned_bytes: number;
+  truncated: "" | "hits" | "files" | "bytes" | "timeout";
+  mode: "errors" | "all";
+  content_days: number;
+  elapsed_ms: number;
+}

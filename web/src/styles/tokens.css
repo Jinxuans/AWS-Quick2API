@@ -1,0 +1,129 @@
+/* Design tokens. Palette follows the Cli-Proxy-API Management Center the owner
+   pinned: paper ground, Prussian-blue accent, ink dark theme. */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces, darkest to lightest: sidebar < page < card < floating */
+  --bg: #efece5;
+  --card: #fbfaf6;
+  --card-2: #f5f3ee;
+  --sidebar: #e8e5dd;
+  --hover: #e3dfd6;
+  --muted-bg: #e9e6de;
+  --floating: #ffffff;
+  --scrim: rgb(22 22 26 / 0.38);
+
+  --text: #16161a;
+  --text-2: #4d4c52;
+  --text-3: #5f5e66;
+  --text-4: #a09ea4;
+
+  --border: #e0dcd2;
+  --border-2: #cdc8bc;
+  --border-3: #bdb7aa;
+
+  /* Accent: --primary for text, rings and selection, --solid for fills */
+  --primary: #0e3f66;
+  --primary-hover: #15507f;
+  --primary-active: #0a3051;
+  --solid: #0e3f66;
+  --solid-hover: #15507f;
+  --on-solid: #ffffff;
+  --primary-8: color-mix(in srgb, var(--primary) 8%, transparent);
+  --primary-12: color-mix(in srgb, var(--primary) 12%, transparent);
+  --primary-30: color-mix(in srgb, var(--primary) 30%, transparent);
+
+  --success: #1b7d52;
+  --success-bg: rgb(27 125 82 / 0.1);
+  --success-text: #165f3f;
+  --warning: #b45309;
+  --warning-bg: rgb(180 83 9 / 0.1);
+  --warning-text: #8a4005;
+  --danger: #c43a2c;
+  --danger-bg: rgb(196 58 44 / 0.1);
+  --danger-text: #9e2e22;
+  --info-bg: color-mix(in srgb, var(--primary) 10%, transparent);
+
+  /* Account states. Every use also carries a text label. */
+  --st-available: #1b7d52;
+  --st-rate_limited: #d97706;
+  --st-session_quota: #d7a414;
+  --st-monthly_quota: #6f86a6;
+  --st-subscription_expired: #8f5f8c;
+  --st-auth: #c43a2c;
+  --st-disabled: #a8a59d;
+
+  --viz-ok: #0f7a56;
+  --viz-err: #c65746;
+  --viz-cache: #6f86a6;
+  --cache-text: #46607f;
+
+  --shadow-float: 0 12px 28px rgb(22 22 26 / 0.14), 0 2px 6px rgb(22 22 26 / 0.06);
+
+  --radius: 8px;
+  --radius-lg: 12px;
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-fast: 140ms;
+  --dur: 200ms;
+
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --sidebar-w: 232px;
+  --header-h: 56px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #151412;
+  --card: #16171b;
+  --card-2: #121317;
+  --sidebar: #0a0b0d;
+  --hover: #26272e;
+  --muted-bg: #1f2025;
+  --floating: #1f2026;
+  --scrim: rgb(0 0 0 / 0.6);
+
+  --text: #eeeef2;
+  --text-2: #adaeb8;
+  --text-3: #8e909c;
+  --text-4: #565865;
+
+  --border: #2a2b32;
+  --border-2: #383a44;
+  --border-3: #4a4d59;
+
+  --primary: #5fa8de;
+  --primary-hover: #7bbbe8;
+  --primary-active: #9ccbee;
+  --solid: #1d5f8f;
+  --solid-hover: #246ea4;
+  --on-solid: #f1f7fc;
+
+  --success: #3fb67f;
+  --success-bg: rgb(63 182 127 / 0.14);
+  --success-text: #73d0a4;
+  --warning: #eda93a;
+  --warning-bg: rgb(237 169 58 / 0.14);
+  --warning-text: #f4c473;
+  --danger: #ee6a58;
+  --danger-bg: rgb(238 106 88 / 0.16);
+  --danger-text: #f59a8c;
+
+  --st-available: #3fb67f;
+  --st-rate_limited: #f59e0b;
+  --st-session_quota: #ffd862;
+  --st-monthly_quota: #7f98b8;
+  --st-subscription_expired: #b384b0;
+  --st-auth: #ee6a58;
+  --st-disabled: #565865;
+
+  --viz-ok: #0fae78;
+  --viz-err: #cf4b3a;
+  --viz-cache: #7f98b8;
+  --cache-text: #93abcb;
+
+  --shadow-float: 0 14px 32px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.3);
+}

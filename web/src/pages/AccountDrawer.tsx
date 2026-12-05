@@ -1,0 +1,227 @@
+import { useEffect, useRef, useState } from "react";
+import { api, errMessage } from "../api";
+import { useApp, usePoll } from "../store";
+import type { Account, Metrics } from "../types";
+import {
+  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtNum, formatPlan, pct, shortAccountId,
+} from "../format";
+import { Drawer } from "../components/Modal";
+import { Button, ErrorLine, IconButton, Meter, StateBadge, useNow } from "../components/ui";
+import { ProxyDialog } from "./ProxyDialog";
+
+type Probe = { ok: boolean; ip?: string; latency?: number; error?: string };
+
+export function AccountDrawer({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
+  return (
+    <Drawer open={!!id} onClose={onClose} label="账号详情">
+      {id && <Body id={id} onClose={onClose} onChanged={onChanged} />}
+    </Drawer>
+  );
+}
+
+function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
+  const { toast, confirm } = useApp();
+  const detail = usePoll((signal) => api<{ account: Account }>("/admin/accounts/detail?id=" + encodeURIComponent(id), { signal }).then((r) => r.account), [id]);
+  const usage = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
+  const [probe, setProbe] = useState<Probe | null>(null);
+  const [busy, setBusy] = useState("");
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const fetchedAt = useRef(Date.now());
+  const now = useNow(1000);
+
+  const a = detail.data;
+  // The cooldown counts down from the moment this reading arrived.
+  useEffect(() => { fetchedAt.current = Date.now(); }, [detail.data]);
+
+  const run = async (key: string, fn: () => Promise<void>, ok?: string) => {
+    setBusy(key);
+    try {
+      await fn();
+      if (ok) toast(ok);
+      detail.reload();
+      onChanged();
+    } catch (e) {
+      toast(errMessage(e), "err");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  if (!a) {
+    return (
+      <>
+        <div className="drawer-head">
+          <h2 className="t-section">账号详情</h2>
+          <IconButton icon="x" label="关闭" onClick={onClose} />
+        </div>
+        <div className="drawer-body">
+          {detail.error ? <ErrorLine onRetry={detail.reload}>{detail.error}</ErrorLine> : <div className="skeleton" style={{ height: 160 }} />}
+        </div>
+      </>
+    );
+  }
+
+  const q = a.quota;
+  const cooldown = Math.max(0, a.cooldown_remaining_sec - Math.floor((now - fetchedAt.current) / 1000));
+  const mine = usage.data?.by_account.find((u) => u.account_id === a.id);
+  const plan = formatPlan(q);
+  const cs = a.cloud_skills;
+  const op = a.outposts;
+  const globalProxy = !!a.proxy?.endsWith("(global)");
+
+  return (
+    <>
+      <div className="drawer-head">
+        <div className="min0">
+          <h2 className="t-section truncate" title={accountName(a)}>{accountName(a)}</h2>
+          <p className="cell-sub truncate" title={a.id}>{a.display_name && a.email ? `${a.display_name} · ` : ""}{shortAccountId(a.id)}</p>
+        </div>
+        <IconButton icon="x" label="关闭" onClick={onClose} />
+      </div>
+
+      <div className="drawer-body">
+        <section>
+          <div className="row-between">
+            <StateBadge state={a.state} />
+            {plan && <span className="tag">{plan}</span>}
+          </div>
+          <p className="field-hint" style={{ marginTop: 6 }}>{STATE_HINT[a.state]}</p>
+          {cooldown > 0 && (
+            <p className="detail-line">
+              冷却剩余 <strong className="mono">{fmtDuration(cooldown)}</strong>
+              {a.cooldown_kind && <span className="t-muted">（{COOLDOWN_LABEL[a.cooldown_kind] ?? a.cooldown_kind}）</span>}
+              {a.cooldown_until && <span className="t-muted"> · 至 {fmtFullDateTime(Date.parse(a.cooldown_until) / 1000)}</span>}
+            </p>
+          )}
+          {a.auth_state && <p className="detail-line">授权状态：<strong>{a.auth_state === "suspended" ? "账号被封" : "令牌被撤销"}</strong>，需要重新登录，或在确认无误后手动启用。</p>}
+          {a.last_error && <pre className="errbox">{a.last_error}</pre>}
+        </section>
+
+        <section>
+          <h3 className="section-title">配额</h3>
+          {q ? (
+            <div className="quota-pair">
+              <QuotaRow label="月度" used={q.monthly_used} limit={q.monthly_limit} foot={q.monthly_resets_at ? `重置 ${fmtFullDateTime(q.monthly_resets_at)}` : "本月已用"} />
+              <QuotaRow label="会话" used={q.session_used} limit={q.session_limit} foot={q.session_resume_in_minutes ? `${q.session_resume_in_minutes} 分钟后恢复` : q.session_resets_at ? `重置 ${fmtClock(q.session_resets_at)}` : "当前窗口"} />
+              <p className="field-hint">配额同步于 {fmtClock(q.updated_at)}</p>
+            </div>
+          ) : (
+            <p className="field-hint">尚未拉取配额快照。</p>
+          )}
+          <Button size="sm" icon="refresh" loading={busy === "usage"} style={{ marginTop: 8 }} disabled={a.disabled}
+            onClick={() => void run("usage", async () => { await api("/admin/accounts/bulk", { body: { action: "refresh-usage", ids: [a.id] } }); }, "已刷新配额")}>
+            立即拉取配额
+          </Button>
+        </section>
+
+        <section>
+          <h3 className="section-title">连接</h3>
+          <dl className="kv">
+            <dt>区域</dt><dd className="mono">{a.region || "us-east-1"}</dd>
+            <dt>租户</dt><dd className="mono">{a.tenant_host || "-"}</dd>
+            <dt>出口代理</dt><dd className="mono">{a.proxy || "直连（未配置代理）"}</dd>
+            <dt>Access Token</dt><dd>{a.access_expires_in_sec > 0 ? `${fmtDuration(a.access_expires_in_sec)}后过期` : "待自动刷新"}</dd>
+            <dt>Refresh Token</dt><dd>{a.has_refresh_token ? (a.refresh_expires_in_sec ? `${fmtDuration(a.refresh_expires_in_sec)}后过期` : "有") : "没有"}</dd>
+          </dl>
+          {probe && (
+            <p className={`detail-line ${probe.ok ? "" : "t-err"}`}>
+              {probe.ok ? <>出口 IP <strong className="mono">{probe.ip}</strong> · {probe.latency}ms</> : <>探测失败：{probe.error}</>}
+            </p>
+          )}
+        </section>
+
+        <section>
+          <h3 className="section-title">调度</h3>
+          <dl className="kv">
+            <dt>技能装载</dt>
+            <dd title="最近的首轮里，Quick 没把客户端工具装上的比例；越高，分到的新对话越少，好转后自动恢复。">
+              {a.preload ? `最近首轮 ${fmtNum(Math.round(a.preload.samples * 10) / 10)} 次 · 没装上 ${a.preload.miss_percent}%` : "暂无首轮记录"}
+            </dd>
+            <dt>本次启动以来</dt>
+            <dd>{mine ? `${fmtNum(mine.requests)} 次 · ${fmtCompact(mine.total_tokens)} tok · 平均 ${fmtLatency(mine.avg_latency_ms)}${mine.errors ? ` · 失败 ${mine.errors}` : ""}` : "没有请求"}</dd>
+          </dl>
+        </section>
+
+        <section>
+          <h3 className="section-title">内置技能</h3>
+          <p className="detail-line">
+            {busy.startsWith("skills") ? "处理中，约需 1 分钟…" : cs ? (cs.enabled.length === 0 ? `已全部关闭 · 共 ${cs.total} 个` : `开启 ${cs.enabled.length} / ${cs.total}：${cs.enabled.join("、")}`) : "未检查"}
+            {a.cloud_skills_manual && <span className="t-muted"> · 手动</span>}
+          </p>
+          <div className="btn-row">
+            {(["check", "disable"] as const).map((act) => (
+              <Button key={act} size="sm" disabled={!!busy} loading={busy === "skills:" + act}
+                onClick={() => void run("skills:" + act, async () => { await api("/admin/accounts/cloud-skills", { body: { id: a.id, action: act } }); }, act === "check" ? "已检查" : "已全部关闭")}>
+                {act === "check" ? "检查" : "全部关闭"}
+              </Button>
+            ))}
+            {(a.cloud_skills_restorable ?? 0) > 0 && (
+              <Button size="sm" disabled={!!busy} loading={busy === "skills:restore"} onClick={() => void run("skills:restore", async () => { await api("/admin/accounts/cloud-skills", { body: { id: a.id, action: "restore" } }); }, "已还原")}>
+                还原 {a.cloud_skills_restorable}
+              </Button>
+            )}
+          </div>
+        </section>
+
+        <section>
+          <h3 className="section-title">设备记录</h3>
+          <p className="detail-line">
+            {busy === "outposts" ? "读取中，记录多时约需 1 分钟…" : op ? `共 ${fmtNum(op.total)} 条 · 可清理 ${fmtNum(op.removable)}${op.removed ? ` · 已清理 ${fmtNum(op.removed)}` : ""}` : "未读取"}
+          </p>
+          {op && !busy && <p className="field-hint">网关设备 {fmtNum(op.gateway)} · 空记录 {fmtNum(op.empty)} · 官方客户端 {fmtNum(op.official)} · 其他 {fmtNum(op.other)} · 在线 {fmtNum(op.online)}{op.dry_run ? " · 自动清理为 dry-run，只统计不删除" : ""}</p>}
+          <div className="btn-row">
+            <Button size="sm" disabled={!!busy} loading={busy === "outposts"} onClick={() => void run("outposts", async () => { await api("/admin/accounts/outposts", { body: { id: a.id } }); }, "已读取设备记录")}>{op ? "刷新" : "读取"}</Button>
+          </div>
+        </section>
+      </div>
+
+      <div className="drawer-foot">
+        <Button size="sm" onClick={() => setProxyOpen(true)}>设置代理</Button>
+        <Button size="sm" loading={busy === "probe"} onClick={() => void run("probe", async () => {
+          try {
+            const r = await api<{ egress_ip: string; latency_ms: number }>("/admin/accounts/probe-proxy", { body: { id: a.id } });
+            setProbe({ ok: true, ip: r.egress_ip, latency: r.latency_ms });
+          } catch (e) {
+            setProbe({ ok: false, error: errMessage(e) });
+          }
+        })}>探测出口</Button>
+        <Button size="sm" disabled={cooldown <= 0 && !a.last_error} onClick={() => void run("reset", async () => { await api("/admin/accounts/reset-cooldown", { body: { id: a.id } }); }, "已清除冷却")}>清除冷却</Button>
+        <span className="grow" />
+        <Button size="sm" variant="ghost" onClick={() => void run("toggle", async () => { await api("/admin/accounts/toggle", { body: { id: a.id, disabled: !a.disabled } }); }, a.disabled ? "已启用" : "已禁用")}>{a.disabled ? "启用" : "禁用"}</Button>
+        <Button size="sm" variant="danger-ghost" onClick={async () => {
+          if (!(await confirm({ title: "删除账号", body: <>将永久删除 <strong>{accountName(a)}</strong>，凭证文件一并移除，无法恢复。</>, confirmLabel: "删除", danger: true }))) return;
+          await run("delete", async () => { await api("/admin/accounts/delete", { body: { id: a.id } }); }, "已删除");
+          onClose();
+        }}>删除</Button>
+      </div>
+
+      <ProxyDialog
+        open={proxyOpen}
+        title="设置出口代理"
+        scope={accountName(a)}
+        initial={globalProxy ? "" : a.proxy}
+        onClose={() => setProxyOpen(false)}
+        onSubmit={async (v: string) => {
+          await api("/admin/accounts/proxy", { body: { id: a.id, proxy_url: v } });
+          toast("出口代理已更新");
+          detail.reload();
+          onChanged();
+        }}
+      />
+    </>
+  );
+}
+
+function QuotaRow({ label, used, limit, foot }: { label: string; used: number; limit: number; foot: string }) {
+  const p = pct(used, limit);
+  return (
+    <div className="quota-row">
+      <div className="row-between">
+        <span className="quota-label">{label}配额</span>
+        <span className="mono">{fmtNum(used)}<span className="t-muted"> / {fmtNum(limit)}</span></span>
+      </div>
+      <Meter value={p} label={`${label}配额已用`} />
+      <div className="row-between t-caption"><span className="mono">{p}%</span><span>{foot}</span></div>
+    </div>
+  );
+}

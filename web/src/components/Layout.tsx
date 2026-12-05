@@ -1,0 +1,172 @@
+import { useEffect, useMemo, useState } from "react";
+import { NavLink, Outlet, useLocation, useSearchParams } from "react-router-dom";
+import { useApp } from "../store";
+import { Icon, type IconName } from "../components/Icon";
+import { IconButton, Pill } from "../components/ui";
+import { RequestDrawer } from "../pages/RequestDrawer";
+import { fmtNum } from "../format";
+import { RequestLinkContext, type RequestOpenOptions } from "../requestLink";
+
+interface NavItem {
+  to: string;
+  label: string;
+  icon: IconName;
+  end?: boolean;
+  badge?: string;
+  badgeTone?: "warn" | "err";
+}
+
+const TITLES: Record<string, string> = {
+  "/": "概览",
+  "/accounts": "账号池",
+  "/requests": "请求记录",
+  "/usage": "用量统计",
+  "/logs": "运行日志",
+  "/playground": "调试",
+  "/settings": "设置",
+};
+
+function Logo({ size = 28 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="var(--solid)" />
+      <path d="M9 16.5 14 21.5 23.5 10.5" fill="none" stroke="var(--on-solid)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function Layout() {
+  const app = useApp();
+  const { summary, summaryError, info } = app;
+  const loc = useLocation();
+  const [params, setParams] = useSearchParams();
+  const [navOpen, setNavOpen] = useState(false);
+
+  useEffect(() => setNavOpen(false), [loc.pathname]);
+
+  const reqId = params.get("req") ?? "";
+  const requestLink = useMemo(
+    () => ({
+      open: (id: string, options?: RequestOpenOptions) =>
+        setParams((p) => {
+          const n = new URLSearchParams(p);
+          n.set("req", id);
+          // Opening a request never inherits the previous one's hit.
+          n.delete("msg");
+          n.delete("hl");
+          if (options?.message !== undefined) n.set("msg", String(options.message));
+          if (options?.highlight) n.set("hl", options.highlight);
+          return n;
+        }),
+      enabled: !!info?.request_log,
+    }),
+    [setParams, info?.request_log],
+  );
+  const closeRequest = () =>
+    setParams((p) => {
+      const n = new URLSearchParams(p);
+      n.delete("req");
+      n.delete("msg");
+      n.delete("hl");
+      return n;
+    });
+
+  const needAttention = summary ? summary.states.auth + summary.states.subscription_expired : 0;
+  const nav: NavItem[] = [
+    { to: "/", label: "概览", icon: "dashboard", end: true },
+    {
+      to: "/accounts",
+      label: "账号池",
+      icon: "users",
+      badge: summary ? fmtNum(summary.total) : undefined,
+      badgeTone: needAttention > 0 ? "err" : undefined,
+    },
+    { to: "/requests", label: "请求记录", icon: "list" },
+    { to: "/usage", label: "用量统计", icon: "chart" },
+    { to: "/logs", label: "运行日志", icon: "terminal" },
+    { to: "/playground", label: "调试", icon: "flask" },
+    { to: "/settings", label: "设置", icon: "sliders" },
+  ];
+
+  const health = (() => {
+    if (summaryError && !summary) return { tone: "err" as const, text: "连接异常" };
+    if (!summary) return { tone: "muted" as const, text: "连接中" };
+    const live = summary.total - summary.states.disabled;
+    const avail = summary.states.available;
+    if (summary.total === 0) return { tone: "warn" as const, text: "未配置账号" };
+    if (avail === 0) return { tone: "err" as const, text: "无可用账号" };
+    if (summary.upstream?.status === "degraded") return { tone: "warn" as const, text: `上游异常 · 5xx ${Math.round(summary.upstream.error_rate * 100)}%` };
+    return { tone: "ok" as const, text: `运行中 · ${fmtNum(avail)}/${fmtNum(live)}` };
+  })();
+
+  const title = TITLES[loc.pathname] ?? "";
+
+  return (
+    <RequestLinkContext.Provider value={requestLink}>
+      <div className="shell">
+        <aside className={`sidebar${navOpen ? " open" : ""}`} aria-label="主导航">
+          <div className="brand">
+            <Logo />
+            <div className="brand-text">
+              <span className="brand-name">quick2api</span>
+              <span className="brand-sub">{info?.version ? `v${info.version.replace(/^v/, "")}` : "控制台"}</span>
+            </div>
+          </div>
+          <nav className="nav">
+            {nav.map((n) => (
+              <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => `nav-link${isActive ? " active" : ""}`}>
+                <Icon name={n.icon} size={18} />
+                <span className="nav-label">{n.label}</span>
+                {n.badge && <span className={`nav-badge${n.badgeTone ? " " + n.badgeTone : ""}`}>{n.badge}</span>}
+              </NavLink>
+            ))}
+          </nav>
+          <div className="sidebar-foot">
+            <div className="theme-switch" role="group" aria-label="主题">
+              {(
+                [
+                  ["auto", "monitor", "跟随系统"],
+                  ["light", "sun", "浅色"],
+                  ["dark", "moon", "深色"],
+                ] as const
+              ).map(([v, icon, label]) => (
+                <button key={v} type="button" className={app.theme === v ? "active" : ""} aria-pressed={app.theme === v} title={label} aria-label={label} onClick={() => app.setTheme(v)}>
+                  <Icon name={icon} size={15} />
+                </button>
+              ))}
+            </div>
+            <button type="button" className="nav-link signout" onClick={() => void app.signOut()}>
+              <Icon name="logout" size={18} />
+              <span className="nav-label">退出登录</span>
+            </button>
+          </div>
+        </aside>
+        {navOpen && <div className="nav-scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />}
+
+        <div className="main">
+          <header className="topbar">
+            <IconButton icon="menu" label="打开导航" className="menu-btn" onClick={() => setNavOpen(true)} />
+            <h1 className="topbar-title">{title}</h1>
+            <div className="topbar-spacer" />
+            <Pill tone={health.tone} dot>{health.text}</Pill>
+            <button
+              type="button"
+              className={`auto-toggle${app.autoRefresh ? " on" : ""}`}
+              aria-pressed={app.autoRefresh}
+              title={app.autoRefresh ? "每 5 秒自动刷新，点击暂停" : "自动刷新已暂停，点击开启"}
+              onClick={() => app.setAutoRefresh(!app.autoRefresh)}
+            >
+              <span className="live-dot" />
+              <span className="auto-label">{app.autoRefresh ? "自动 5s" : "已暂停"}</span>
+            </button>
+            <IconButton icon="refresh" label="立即刷新" onClick={app.refresh} />
+          </header>
+          <main className="content" id="content">
+            <Outlet />
+          </main>
+        </div>
+      </div>
+      <RequestDrawer id={reqId} onClose={closeRequest} />
+    </RequestLinkContext.Provider>
+  );
+}

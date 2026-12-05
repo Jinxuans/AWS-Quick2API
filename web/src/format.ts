@@ -1,0 +1,216 @@
+import type { Account, AccountState, QuotaInfo } from "./types";
+
+export function fmtNum(n: number | undefined | null): string {
+  return (Number(n) || 0).toLocaleString("en-US");
+}
+
+export function fmtCompact(n: number | undefined | null): string {
+  const x = Number(n) || 0;
+  if (x >= 1e9) return (x / 1e9).toFixed(2) + "B";
+  if (x >= 1e6) return (x / 1e6).toFixed(2) + "M";
+  if (x >= 1e3) return (x / 1e3).toFixed(1) + "K";
+  return String(Math.round(x));
+}
+
+export function fmtDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}分${s % 60 ? ` ${s % 60}秒` : ""}`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}小时${m % 60 ? ` ${m % 60}分` : ""}`;
+  const d = Math.floor(h / 24);
+  return `${d}天${h % 24 ? ` ${h % 24}小时` : ""}`;
+}
+
+/** Short form for table cells: the two most significant units, no spaces. */
+export function fmtShortDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h${m % 60 ? String(m % 60).padStart(2, "0") + "m" : ""}`;
+  return `${Math.floor(h / 24)}d${h % 24}h`;
+}
+
+export function fmtLatency(ms: number | undefined | null): string {
+  const v = Number(ms) || 0;
+  if (v <= 0) return "--";
+  if (v >= 1000) return (v / 1000).toFixed(2) + "s";
+  return Math.round(v) + "ms";
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+export function fmtClock(unixSec: number | undefined): string {
+  if (!unixSec) return "--";
+  const d = new Date(unixSec * 1000);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function fmtDateTime(unixSec: number | undefined): string {
+  if (!unixSec) return "--";
+  const d = new Date(unixSec * 1000);
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fmtFullDateTime(unixSec: number | undefined): string {
+  if (!unixSec) return "--";
+  const d = new Date(unixSec * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fmtISOClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function fmtBytes(n: number): string {
+  const x = Number(n) || 0;
+  if (x >= 1048576) return (x / 1048576).toFixed(1) + " MB";
+  if (x >= 1024) return (x / 1024).toFixed(1) + " KB";
+  return x + " B";
+}
+
+export function shortRef(id: string): string {
+  const s = String(id || "");
+  return s.length > 14 ? s.slice(0, 6) + "…" + s.slice(-6) : s;
+}
+
+export function pct(n: number, d: number): number {
+  if (!d) return 0;
+  return Math.max(0, Math.min(100, Math.round((n / d) * 100)));
+}
+
+export const STATE_ORDER: AccountState[] = [
+  "available",
+  "rate_limited",
+  "session_quota",
+  "monthly_quota",
+  "subscription_expired",
+  "auth",
+  "disabled",
+];
+
+export const STATE_LABEL: Record<AccountState, string> = {
+  available: "可用",
+  rate_limited: "限流退避",
+  session_quota: "会话配额冷却",
+  monthly_quota: "月度配额用尽",
+  subscription_expired: "订阅过期",
+  auth: "需重新登录",
+  disabled: "已禁用",
+};
+
+export const STATE_SHORT: Record<AccountState, string> = {
+  available: "可用",
+  rate_limited: "限流",
+  session_quota: "会话冷却",
+  monthly_quota: "月配额",
+  subscription_expired: "已过期",
+  auth: "需登录",
+  disabled: "禁用",
+};
+
+/** What an account's state means for the operator, one line. */
+export const STATE_HINT: Record<AccountState, string> = {
+  available: "可以接收新请求",
+  rate_limited: "被上游限流，稍后自动重试",
+  session_quota: "会话配额用尽，窗口重置后恢复",
+  monthly_quota: "月度配额用尽，下月重置后恢复",
+  subscription_expired: "试用或订阅已过期，需要换号",
+  auth: "令牌被撤销、账号被封或认证连续失败，需要重新登录",
+  disabled: "已被手动禁用，不参与调度",
+};
+
+export function accountName(a: Pick<Account, "email" | "display_name" | "id">): string {
+  return a.email || a.display_name || shortAccountId(a.id);
+}
+
+/** Account ids are ARNs ending in the sign-in email; show that part. */
+export function shortAccountId(id: string): string {
+  if (!id) return "-";
+  const tail = id.split("/").pop() || id;
+  return tail;
+}
+
+export function formatPlan(q: QuotaInfo | undefined): string {
+  if (!q || !q.subscription_type) return "";
+  const plan = q.subscription_type
+    .replace(/^QUICK_/i, "")
+    .replace(/_FREE$/i, "")
+    .replace(/_TRIAL$/i, "")
+    .replace(/_/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/\b\w/g, (c: string) => c.toUpperCase());
+  const t = (q.trial_status || "").toUpperCase();
+  const trial = t === "ACTIVE" ? "试用中" : t === "EXPIRED" ? "试用已过期" : t === "ELIGIBLE" ? "可试用" : "";
+  return [plan, trial].filter(Boolean).join(" · ");
+}
+
+export const COOLDOWN_LABEL: Record<string, string> = {
+  rate_limited: "限流退避",
+  session_quota: "会话配额冷却",
+  monthly_quota: "月度配额用尽",
+  subscription_expired: "试用/订阅过期",
+  auth_failed: "认证失败冷却",
+};
+
+export const PATH_LABEL: Record<string, string> = {
+  reuse: "复用云端会话",
+  reattach: "接回休眠会话",
+  branch: "分支接续",
+  recap: "原生回顾",
+  import: "新建会话并导入历史",
+  new: "新建会话",
+};
+export const REASON_LABEL: Record<string, string> = {
+  hit: "命中复用",
+  dormant: "休眠后接回",
+  new: "新对话",
+  unknown_parent: "历史前缀未见过",
+  account_changed: "换了账号",
+  in_use: "会话正被占用",
+  forked: "历史分叉",
+  expired: "空闲超时",
+  evicted: "容量淘汰",
+  invalidated: "账号已失效",
+  missed: "未命中",
+  closed: "会话已关闭",
+  reattach_failed: "休眠会话不可用",
+  directive: "工具结果轮带请求选项",
+  stopped: "回复被中断",
+};
+export const RETRY_LABEL: Record<string, string> = {
+  rotate_account: "换号重试",
+  stale_conn: "新会话重试",
+  auth_refresh: "刷新 Token 后重试",
+  retry: "原账号重试",
+};
+export const STOP_LABEL: Record<string, string> = {
+  stop: "正常结束",
+  tool_calls: "调用工具",
+  stop_sequence: "命中停止词",
+  content_filter: "内容过滤",
+};
+export const CLOSE_LABEL: Record<string, string> = {
+  pooled: "放回会话池",
+  closed: "会话未入池",
+  client_gone: "客户端断开",
+  turn_failed: "会话已关闭",
+  stop_sequence: "命中停止词后关闭",
+  reply_cache: "回复缓存命中，未开会话",
+};
+
+// FNV-1a over the whole id, so sessions sharing a suffix still differ in colour.
+export function sessionHue(id: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % 360;
+}

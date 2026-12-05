@@ -34,3 +34,6 @@ quick2api-*
 Thumbs.db
 .idea/
 .vscode/
+
+# Console frontend: dependencies stay local; the built bundle in internal/webui/assets is committed
+/web/node_modules/
