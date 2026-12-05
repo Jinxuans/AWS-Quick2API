@@ -42,3 +42,28 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -count=1 ./...
+
+  web:
+    name: console frontend (type-check, build, bundle is current)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Type-check and build
+        run: npm run build
+      # The Go binary embeds internal/webui/assets, which is committed: a
+      # source change that was not rebuilt would ship the old console.
+      - name: Bundle matches the source
+        working-directory: .
+        run: |
+          if ! git diff --exit-code --stat -- internal/webui/assets; then
+            echo "internal/webui/assets is stale: run 'npm run build' in web/ and commit the result"
+            exit 1
+          fi
