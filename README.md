@@ -395,7 +395,7 @@ data/logs/
 
 每个 Amazon Quick 账号绑定专属的后端单元域名（`tenant_url`，**没有通用地址**）和 Identity Center 实例。控制台使用与官方桌面端相同的流程，这些信息都从登录回调中读取，不需要手动填写：
 
-1. 登录 Web 控制台（`/admin/`），进入 **账号池** 页面，点击右上角 **`+ OAuth 登录`**。
+1. 登录 Web 控制台（`/admin/`），进入 **账号池** 页面，点击右上角 **「添加账号」**，选择「OAuth 登录」。
 2. 可选填写账号 ID 和单账号出口代理（OIDC 注册与换取 Token 均经该代理出站，默认作用域为官方 `quicksight:read_write`），点击 **`登录新账号`**，浏览器打开 `quick.aws.com` 登录页。
 3. 登录要添加的账号，再在 AWS 授权页点 **「允许」**。后端换取 Token 后原子写入该账号的文件、触发热重载并立即拉取初始配额，控制台自动显示结果。
 
@@ -465,11 +465,15 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 
 访问 `http://<host>:18082/admin/`（或反向代理后的 `https://quick.example.com/admin/`），使用用户名 `root` 与配置的管理密码登录：
 
-- **概览**：实时展示可用账号数、活跃会话 WebSocket 连接（复用中与进行中的会话）、累计请求、成功率、Token 与缓存命中率、平均延迟、24 小时按小时柱状趋势图（请求量/Token 双视图）、模型分布及最近请求明细（仅记录元数据，不落盘也不展示对话正文）。
-- **账号池**：
-  - 直观呈现每个账号的**月度配额 / 会话配额**进度条与重置时间、订阅状态、出口代理、Token 剩余有效期及实时冷却倒计时。
-  - 支持在线 **OAuth 回调登录 / JSON 导入**、**拉取实时配额**、**修改单账号代理**、**一键探测出口 IP 与延迟**、**清除冷却**、**启用/禁用**、**删除账号** 以及 **热重载账号**。
-- **模型统计**：按模型汇总、按账号分摊及最新 50 条请求明细（支持按模型与状态筛选、支持重置内存统计）。
+- **概览**：账号池状态条（每个状态一段，宽度即真实数量，点击直接跳到该状态的账号列表）、池提醒（可用账号偏低、月度配额批量耗尽、需要重新登录、刷新令牌即将到期、上游异常）、池内月度配额与下次重置时间、累计请求/Token/缓存命中/平均延迟、24 小时流量图（请求/Token 双视图）、模型分布及最近请求（仅记录元数据，点击一行查看处理过程）。
+- **账号池**：为几百个账号设计，不再是一账号一张卡片。
+  - 状态条 + 图例按状态筛选；搜索（邮箱、名称、ID、代理、错误）、区域筛选、按状态/配额用量/冷却剩余/Token 剩余/技能装载落空率排序；服务端分页（25/50/100/200 条），列表只带摘要，轮询开销与账号总数无关。
+  - 勾选本页或「选择全部 N 个匹配账号」后做批量操作：启用、禁用、清除冷却、设置代理、刷新配额、删除；每个操作先写明作用范围（例如「全部 292 个匹配账号（当前筛选：月度配额用尽）」）再执行，删除必须带筛选条件。
+  - 点击一行打开详情抽屉：月度/会话配额与重置时间、冷却与最近错误、令牌有效期、出口代理与一键探测、技能装载落空率、内置技能（检查/全部关闭/还原）、设备记录、本次启动以来的用量。
+  - 在线 **OAuth 回调登录 / JSON 导入**、**热重载账号**，以及按当前筛选 **导出 CSV / JSON**（不含任何令牌，CSV 单元格做了公式注入防护）。
+- **请求记录**：最新 50 条请求（内存，重启后清空），可按模型、状态筛选，也可搜请求 ID、账号、会话；点击一行打开请求详情抽屉（处理过程、记录下来的对话正文、所在会话的全部请求），点击会话标签只看该会话。
+  - **搜索对话内容**：在已记录的对话正文里搜索（不区分大小写、按字面匹配，不搜系统提示词），可限定只搜输入或只搜回复，以及最近 1 小时 / 24 小时 / 3 天 / 7 天。结果给出命中处前后的文字，点击后打开对应请求并定位到那条消息，正文里的匹配处会标出。需要 `request_log_content` 为 `errors`（只能搜到失败请求）或 `all`，只能搜到仍在保留期内的正文（`request_log_content_days`，默认 3 天）。一次搜索最多返回 200 处（默认 50）、最多扫 2000 个会话文件和 512 MB、8 秒超时；碰到任何一个上限，结果会明确说明搜到了哪里。
+- **用量统计**：按模型汇总、按账号分摊及最新 50 条请求明细（支持按模型与状态筛选、支持重置内存统计）。请求详情在右侧抽屉打开，链接形如 `#/?req=<请求 ID>`，可以分享给同一台控制台的其他管理员。
 - **运行日志**：内存环形缓冲（最近 1000 条），支持按级别（`INFO`/`WARN`/`ERROR`）、模块标签与关键字实时过滤、暂停跟踪与一键复制；所有日志在入缓冲前自动对 `Bearer`、`aoa_`/`aor_` Token 及代理账密进行脱敏。
 - **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
   - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
@@ -732,6 +736,12 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/auth/logout` | 退出登录并吊销当前会话 |
 | `GET /admin/auth/me` | 查询当前登录状态 |
 | `GET /admin/status` | 获取账号池实时状态与配额快照（附加 `?usage=1` 立即向远端拉取最新配额） |
+| `GET /admin/info` | 控制台用的常量：版本、提交、`request_log`、`request_log_content`、`request_log_content_days`、是否管理员会话；不含账号列表，几乎没有开销 |
+| `GET /admin/accounts` | 账号列表，服务端筛选/排序/分页：`q`（邮箱、名称、ID、代理、区域、错误的子串）、`state`（逗号分隔：`available` `rate_limited` `session_quota` `monthly_quota` `subscription_expired` `auth` `disabled`）、`region`、`sort`（`email` `state` `monthly_percent` `session_percent` `cooldown` `access_expires` `preload_miss`）、`order`、`page`、`page_size`（默认 50，最大 500）。每项带派生的 `state`，不含租户、内置技能、设备记录（用 `/detail` 取）；同时返回全池 `summary` |
+| `GET /admin/accounts/detail?id=` | 单个账号的完整状态，含租户、内置技能、设备记录 |
+| `GET /admin/accounts/summary` | 全池摘要：各状态数量、配额合计、区域分布、下次配额重置时间、刷新令牌即将到期数、提醒列表（`pool_empty` `pool_low` `quota_exhausted` `auth_attention` `subscription_expired` `refresh_expiring` `preload_misses` `upstream_degraded`），以及活跃连接/会话与上游健康；轮询用它代替 `/admin/status` |
+| `POST /admin/accounts/bulk` | 批量操作（`{"action":"enable" \| "disable" \| "delete" \| "reset-cooldown" \| "set-proxy" \| "refresh-usage","ids":[…]}` 或 `"filter":{"q","state","region"}`，二选一；`set-proxy` 另带 `proxy_url`）。一次最多 1000 个 id；`delete` 按筛选时筛选不能为空；`refresh-usage` 一次最多 100 个。部分失败也返回 200，失败项在 `failed`（最多 50 条，总数见 `failed_total`） |
+| `GET /admin/accounts/export` | 按与列表相同的筛选导出账号清单：`format=csv`（默认，带 UTF-8 BOM）或 `json`；不含令牌与密钥 |
 | `GET /admin/metrics` / `POST /admin/metrics/reset` | 查询或重置内存中的 24h 趋势、模型与账号用量统计 |
 | `GET /admin/logs` / `POST /admin/logs/clear` | 查询（支持 `since`/`level`/`tag`/`q`/`limit`）或清空脱敏运行日志 |
 | `POST /admin/reload` | 零停机热重载账号目录；返回中的 `skipped` 列出无法读取的文件及原因 |
@@ -754,6 +764,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/outposts` | 只读：读取账号在 Quick 里的全部设备记录并按类型计数（`{"id"}`），结果放进账号状态的 `outposts` 字段，控制台「账号池」的「设备记录」一行用它；不删除任何记录，同一账号同时只运行一个读取或清理，记录多时约需 1 分钟 |
 | `GET /admin/requests/detail?id=` | 查看单个请求的日志元数据：该请求的全部事件行与所在会话最近 200 轮概览，不含对话正文（需开启 `request_log`；只能查本次启动以来最近 4096 个请求，日志过期后查不到） |
 | `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（管理员会话或管理 Key，需开启 `request_log_content`） |
+| `GET /admin/requests/search?q=` | 在已记录的对话正文里搜索（管理员会话或管理 Key，需开启 `request_log_content`）：`q`（必填，最长 200 字，不区分大小写的子串）、`scope`（空 / `input` / `reply`）、`since`（Unix 秒，只搜这之后写入的正文）、`limit`（默认 50，最大 200）。返回 `hits`（每处命中：`req`、`sid`、`t`、`role`、`reply`、`message`（在请求里的位置，与 `/requests/detail` 的消息事件一一对应）、`block`、`block_type`、`before` / `match` / `after`、`count`、`detail`）、`scanned_files`、`total_files`、`truncated`（空，或 `hits` / `files` / `bytes` / `timeout`，说明为什么没搜完）、`mode`、`content_days`、`elapsed_ms`。最多同时 2 个搜索，超出返回 `429 search_busy`。每个命中都会登记到请求索引，重启之前的请求也能用 `/requests/detail` 打开 |
 
 ---
 
