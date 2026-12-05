@@ -80,6 +80,12 @@ func connectionLimit(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "connection_limit", Msg: message, Retryable: true}
 }
 
+// PoolSaturated is the failure of a pick that found every account able to
+// serve full: no dial was made, so nothing was learned about any account.
+func PoolSaturated() *UpstreamError {
+	return connectionLimit("all Quick connections of every available account are in use")
+}
+
 // IsConnectionLimit reports a session setup that failed because the account
 // had no free Quick connection.
 func IsConnectionLimit(err error) bool {

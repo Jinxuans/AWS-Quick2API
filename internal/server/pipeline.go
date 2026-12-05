@@ -431,6 +431,17 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, rl)
 		if err != nil {
 			cancel()
+			if reqCtx.Err() != nil {
+				// The client left, so the failure says nothing about the
+				// account: no rotation, no failure counted against it.
+				s.recordChatMetrics(chatMetrics{
+					id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+					status: "client_gone", httpStatus: 499,
+					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+				})
+				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply"})
+				return
+			}
 			if acct.ID != "" && rotatable(err) {
 				if accountFault(upstreamCode(err)) {
 					s.store.NoteFailure(acct.ID)

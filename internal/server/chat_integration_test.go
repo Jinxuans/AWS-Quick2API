@@ -32,6 +32,10 @@ type gatewayStub struct {
 	// userInfoStatus.
 	userInfoFailures int
 	userInfoStatus   int
+	// userInfoCalls counts user-info requests that reached the stub;
+	// userInfoDelay holds each one open unless its client leaves first.
+	userInfoCalls int
+	userInfoDelay time.Duration
 }
 
 func newGatewayStub(t *testing.T) *gatewayStub {
@@ -83,6 +87,17 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 		}
 	})
 	mux.HandleFunc("/integration/quick-work/user-info", func(w http.ResponseWriter, r *http.Request) {
+		stub.mu.Lock()
+		stub.userInfoCalls++
+		delay := stub.userInfoDelay
+		stub.mu.Unlock()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		stub.mu.Lock()
 		failing := stub.userInfoFailures > 0
 		if failing {

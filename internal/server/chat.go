@@ -110,7 +110,12 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	}
 	acct, err := s.store.PickAccountExcluding(ctx, busy, s.manager.ConnectionLoad)
 	if err != nil && len(busy) > len(exclude) {
-		acct, err = s.store.PickAccountExcluding(ctx, exclude, s.manager.ConnectionLoad)
+		// Only saturated accounts are left. Dialing one costs a user-info
+		// round trip and ends in the same connection limit, so the request
+		// queues for a free connection instead of trying each account.
+		if _, err = s.store.PickAccountExcluding(ctx, exclude, s.manager.ConnectionLoad); err == nil {
+			return auth.Account{}, nil, quick.PoolSaturated()
+		}
 	}
 	if err != nil {
 		return auth.Account{}, nil, err
