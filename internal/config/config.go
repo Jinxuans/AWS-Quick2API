@@ -149,6 +149,9 @@ type Config struct {
 	// derives a name in DataDir from the first listen address, so instances
 	// on different ports sharing a data directory never share a file.
 	SessionStateFile string `yaml:"session_state_file"`
+	// UsageStateFile keeps the console's usage statistics across a restart.
+	// Empty derives a name in DataDir the same way.
+	UsageStateFile string `yaml:"usage_state_file"`
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -391,6 +394,9 @@ func (c *Config) resolvePaths(configPath string) {
 	if strings.TrimSpace(c.SessionStateFile) != "" {
 		c.SessionStateFile = in(c.SessionStateFile)
 	}
+	if strings.TrimSpace(c.UsageStateFile) != "" {
+		c.UsageStateFile = in(c.UsageStateFile)
+	}
 }
 
 // RequestLogEnabled reports whether per-conversation request logs are written.
@@ -433,10 +439,23 @@ func (c Config) SessionTTL() time.Duration {
 // SessionStatePath is the session state file: session_state_file, or one in
 // DataDir named after the first listen address.
 func (c Config) SessionStatePath() string {
-	if path := strings.TrimSpace(c.SessionStateFile); path != "" {
+	return c.statePath(c.SessionStateFile, "session_state")
+}
+
+// UsageStatePath is the usage statistics file: usage_state_file, or one in
+// DataDir named after the first listen address.
+func (c Config) UsageStatePath() string {
+	return c.statePath(c.UsageStateFile, "usage_state")
+}
+
+// statePath is explicit when set, else prefix_<first listen address>.json in
+// DataDir, so instances on different ports sharing a data directory never
+// share a file.
+func (c Config) statePath(explicit, prefix string) string {
+	if path := strings.TrimSpace(explicit); path != "" {
 		return path
 	}
-	name := "session_state"
+	name := prefix
 	if len(c.ListenAddrs) > 0 {
 		name += "_" + strings.Map(func(r rune) rune {
 			if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '.' || r == '-' {

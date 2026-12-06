@@ -53,6 +53,9 @@ type Server struct {
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
+	// usagePath is the file the statistics are saved to (usagestate.go);
+	// empty until EnableUsageState.
+	usagePath string
 	// update is the console's self-update state (update.go).
 	update updateState
 	// replies answers repeated short requests from memory (replycache.go).

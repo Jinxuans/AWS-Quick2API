@@ -30,7 +30,7 @@ const (
 
 var restartFields = map[string]bool{
 	"listen_addrs": true, "data_dir": true, "accounts_dir": true, "api_key_file": true, "api_key_policy_file": true, "admin_password": true,
-	"request_log": true, "request_log_dir": true, "session_state_file": true,
+	"request_log": true, "request_log_dir": true, "session_state_file": true, "usage_state_file": true,
 }
 
 var newSessionFields = map[string]bool{"user_locale": true, "user_timezone": true, "default_surface": true}

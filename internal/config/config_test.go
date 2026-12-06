@@ -62,7 +62,7 @@ func TestDataPathsResolveAgainstDataDir(t *testing.T) {
 	t.Setenv("QUICK2API_ACCOUNTS_DIR", "")
 	elsewhere := t.TempDir()
 	keyFile := filepath.Join(elsewhere, "key.txt")
-	path := writeConfig(t, "data_dir: state\nrequest_log_dir: logs\napi_key_file: "+filepath.ToSlash(keyFile)+"\nsession_state_file: sessions.json\n")
+	path := writeConfig(t, "data_dir: state\nrequest_log_dir: logs\napi_key_file: "+filepath.ToSlash(keyFile)+"\nsession_state_file: sessions.json\nusage_state_file: usage.json\n")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +75,7 @@ func TestDataPathsResolveAgainstDataDir(t *testing.T) {
 		"api_key_policy_file": {cfg.APIKeyPolicyFile, filepath.Join(data, "api_key_policies.json")},
 		"api_key_file":        {cfg.APIKeyFile, keyFile},
 		"session_state_file":  {cfg.SessionStatePath(), filepath.Join(data, "sessions.json")},
+		"usage_state_file":    {cfg.UsageStatePath(), filepath.Join(data, "usage.json")},
 	} {
 		if got[0] != got[1] {
 			t.Errorf("%s = %q, want %q", name, got[0], got[1])
@@ -90,6 +91,9 @@ func TestDataPathsResolveAgainstDataDir(t *testing.T) {
 	}
 	if want := filepath.Join(elsewhere, "env-data", "session_state_127.0.0.1_18082.json"); bare.SessionStatePath() != want {
 		t.Fatalf("session state = %q, want %q", bare.SessionStatePath(), want)
+	}
+	if want := filepath.Join(elsewhere, "env-data", "usage_state_127.0.0.1_18082.json"); bare.UsageStatePath() != want {
+		t.Fatalf("usage state = %q, want %q", bare.UsageStatePath(), want)
 	}
 	t.Setenv("QUICK2API_DATA_DIR", "")
 	if bare, err = Load(""); err != nil || bare.AccountsDir != filepath.Join("data", "accounts") {

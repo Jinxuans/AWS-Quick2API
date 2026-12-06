@@ -117,14 +117,18 @@ type HourlyBucket struct {
 
 // MetricsSnapshot is the JSON payload returned by GET /admin/metrics.
 type MetricsSnapshot struct {
-	StartedAt   int64               `json:"started_at"`
-	UptimeSec   int64               `json:"uptime_sec"`
-	ActiveTurns int64               `json:"active_turns"`
-	Totals      TotalsSnapshot      `json:"totals"`
-	ByModel     []ModelStats        `json:"by_model"`
-	ByAccount   []AccountUsageStats `json:"by_account"`
-	Hourly      []HourlyBucket      `json:"hourly"`
-	Recent      []RequestRecord     `json:"recent"`
+	StartedAt int64 `json:"started_at"`
+	// CountingSince is when the statistics began: the first start, or the
+	// last reset. They survive restarts (persist.go), so it can be earlier
+	// than StartedAt.
+	CountingSince int64               `json:"counting_since"`
+	UptimeSec     int64               `json:"uptime_sec"`
+	ActiveTurns   int64               `json:"active_turns"`
+	Totals        TotalsSnapshot      `json:"totals"`
+	ByModel       []ModelStats        `json:"by_model"`
+	ByAccount     []AccountUsageStats `json:"by_account"`
+	Hourly        []HourlyBucket      `json:"hourly"`
+	Recent        []RequestRecord     `json:"recent"`
 }
 
 type modelAgg struct {
@@ -167,9 +171,11 @@ type hourAgg struct {
 	outputTokens     int64
 }
 
-// Metrics collects in-memory gateway, model, account, and hourly traffic telemetry.
+// Metrics collects gateway, model, account, and hourly traffic telemetry in
+// memory. Save and Load (persist.go) keep it across a restart.
 type Metrics struct {
 	startedAt   time.Time
+	since       time.Time
 	activeTurns atomic.Int64
 
 	mu           sync.RWMutex
@@ -180,12 +186,16 @@ type Metrics struct {
 	hourly       map[int64]*hourAgg
 	recent       []RequestRecord
 	recentMaxCap int
+	// dirty marks changes not yet saved; saveMu serializes saves.
+	dirty  bool
+	saveMu sync.Mutex
 }
 
 // NewMetrics creates a new in-memory telemetry collector.
 func NewMetrics() *Metrics {
 	return &Metrics{
 		startedAt:    time.Now(),
+		since:        time.Now(),
 		byModel:      make(map[string]*modelAgg),
 		byAccount:    make(map[string]*accountAgg),
 		hourly:       make(map[int64]*hourAgg),
@@ -237,6 +247,7 @@ func (m *Metrics) Record(rec RequestRecord) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.dirty = true
 
 	applyModel := func(dst *modelAgg) {
 		dst.requests++
@@ -443,14 +454,15 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	}
 
 	return MetricsSnapshot{
-		StartedAt:   m.startedAt.Unix(),
-		UptimeSec:   int64(time.Since(m.startedAt).Seconds()),
-		ActiveTurns: m.activeTurns.Load(),
-		Totals:      totals,
-		ByModel:     models,
-		ByAccount:   accounts,
-		Hourly:      hourly,
-		Recent:      recent,
+		StartedAt:     m.startedAt.Unix(),
+		CountingSince: m.since.Unix(),
+		UptimeSec:     int64(time.Since(m.startedAt).Seconds()),
+		ActiveTurns:   m.activeTurns.Load(),
+		Totals:        totals,
+		ByModel:       models,
+		ByAccount:     accounts,
+		Hourly:        hourly,
+		Recent:        recent,
 	}
 }
 
@@ -458,6 +470,8 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 func (m *Metrics) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.dirty = true
+	m.since = time.Now()
 	m.total = modelAgg{}
 	m.totalRL = 0
 	m.byModel = make(map[string]*modelAgg)
