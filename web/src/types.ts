@@ -65,6 +65,8 @@ export interface Account {
   cloud_skills_manual?: boolean;
   preload?: { samples: number; miss_percent: number };
   outposts?: OutpostInfo;
+  /** True while the gateway reads or cleans this account's device records. */
+  outposts_busy?: boolean;
   state: AccountState;
 }
 

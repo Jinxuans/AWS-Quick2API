@@ -47,6 +47,26 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
     }
   };
 
+  // "Clean now" runs in the background on the gateway. While anything holds
+  // the account's device records, poll faster so the numbers move, and say
+  // how a cleanup went once it ends.
+  const working = !!a?.outposts_busy;
+  const removedNow = a?.outposts?.removed ?? 0;
+  const cleanFrom = useRef<number | null>(null);
+  const cleanSeen = useRef(false);
+  const reload = detail.reload;
+  useEffect(() => {
+    if (!working) return;
+    const timer = setInterval(reload, 2000);
+    return () => clearInterval(timer);
+  }, [working, reload]);
+  useEffect(() => {
+    if (working || !cleanSeen.current || cleanFrom.current === null) return;
+    toast(`设备记录清理结束，已清理 ${fmtNum(removedNow - cleanFrom.current)} 条`);
+    cleanFrom.current = null;
+    cleanSeen.current = false;
+  }, [working, removedNow, toast]);
+
   if (!a) {
     return (
       <>
@@ -68,6 +88,21 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const cs = a.cloud_skills;
   const op = a.outposts;
   const globalProxy = !!a.proxy?.endsWith("(global)");
+
+  const cleanNow = async () => {
+    const ok = await confirm({
+      title: "清理设备记录",
+      body: `${op ? `上次读取时有 ${fmtNum(op.removable)} 条可清理。` : "还没读取过，会先读取再清理。"}会删除这个账号里离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。每条约 1 秒，在后台进行，关掉本页也会继续。${op?.dry_run ? "自动清理现在是 dry-run，只统计不删除，但这里的手动清理会真的删除。" : ""}`,
+      confirmLabel: "开始清理",
+      danger: true,
+    });
+    if (!ok) return;
+    cleanFrom.current = op?.removed ?? 0;
+    await run("outposts-clean", async () => {
+      await api("/admin/accounts/outposts/clean", { body: { id: a.id } });
+      cleanSeen.current = true;
+    }, "已开始清理，在后台进行");
+  };
 
   return (
     <>
@@ -168,9 +203,13 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
           <p className="detail-line">
             {busy === "outposts" ? "读取中，记录多时约需 1 分钟…" : op ? `共 ${fmtNum(op.total)} 条 · 可清理 ${fmtNum(op.removable)}${op.removed ? ` · 已清理 ${fmtNum(op.removed)}` : ""}` : "未读取"}
           </p>
-          {op && !busy && <p className="field-hint">网关设备 {fmtNum(op.gateway)} · 空记录 {fmtNum(op.empty)} · 官方客户端 {fmtNum(op.official)} · 其他 {fmtNum(op.other)} · 在线 {fmtNum(op.online)}{op.dry_run ? " · 自动清理为 dry-run，只统计不删除" : ""}</p>}
+          {working && busy !== "outposts" && <p className="field-hint">后台正在读取或清理设备记录，数字随进度更新；可以先关掉本页。</p>}
+          {op && !busy && !working && <p className="field-hint">网关设备 {fmtNum(op.gateway)} · 空记录 {fmtNum(op.empty)} · 官方客户端 {fmtNum(op.official)} · 其他 {fmtNum(op.other)} · 在线 {fmtNum(op.online)}{op.dry_run ? " · 自动清理为 dry-run，只统计不删除" : ""}</p>}
           <div className="btn-row">
-            <Button size="sm" disabled={!!busy} loading={busy === "outposts"} onClick={() => void run("outposts", async () => { await api("/admin/accounts/outposts", { body: { id: a.id } }); }, "已读取设备记录")}>{op ? "刷新" : "读取"}</Button>
+            <Button size="sm" disabled={!!busy || working} loading={busy === "outposts"} onClick={() => void run("outposts", async () => { await api("/admin/accounts/outposts", { body: { id: a.id } }); }, "已读取设备记录")}>{op ? "刷新" : "读取"}</Button>
+            <Button size="sm" variant="danger-ghost" disabled={!!busy || working || op?.removable === 0} loading={busy === "outposts-clean"} onClick={() => void cleanNow()}>
+              立即清理{op && op.removable > 0 ? `（${fmtNum(op.removable)} 条）` : ""}
+            </Button>
           </div>
         </section>
       </div>

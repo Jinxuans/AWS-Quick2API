@@ -221,6 +221,22 @@ const configFields = [
   { key: "self_update", type: "bool", value: true, apply: "hot", in_file: true, locked_by: "", comment: "允许在控制台一键更新。" },
 ];
 
+// A cleanup the console started: it removes 40 records a second here, so the
+// drawer's progress can be seen without waiting for a real gateway.
+const outpostJobs = new Map();
+function outpostJob(id) {
+  const job = outpostJobs.get(id);
+  if (!job) return null;
+  const removed = Math.min(job.total, Math.floor(((Date.now() - job.t0) / 1000) * 40));
+  return { removed, left: job.total - removed, busy: removed < job.total };
+}
+function withOutpostJob(account) {
+  const job = outpostJob(account.id);
+  if (!job) return account;
+  const base = { checked_at: now(), online: 3, official: 20, other: 10, empty: 0 };
+  return { ...account, outposts_busy: job.busy, outposts: { ...base, total: 4210 - job.removed, gateway: 3900 - job.removed + 280, removable: job.left, removed: job.removed } };
+}
+
 function json(res, code, body, extra = {}) {
   res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra });
   res.end(JSON.stringify(body));
@@ -282,7 +298,7 @@ const server = http.createServer(async (req, res) => {
     const a = accounts.find((x) => x.id === url.searchParams.get("id"));
     if (!a) return fail(res, 404, "account_not_found", "Account not found.");
     const { _used, ...rest } = a;
-    return json(res, 200, { account: rest });
+    return json(res, 200, { account: withOutpostJob(rest) });
   }
   if (p === "/admin/accounts/export") {
     const rows = filtered(url.searchParams) || [];
@@ -328,7 +344,20 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === "/admin/accounts/outposts") {
     const b = await readBody(req);
-    return json(res, 200, { status: "ok", account: { ...accounts.find((x) => x.id === b.id), outposts: { checked_at: now(), total: 4210, online: 3, gateway: 3900, empty: 280, official: 20, other: 10, removable: 3980, removed: 0 } } });
+    if (outpostJob(b.id)?.busy) return fail(res, 409, "busy", "The account's device records are being read or cleaned already.");
+    const a = accounts.find((x) => x.id === b.id);
+    if (!a) return fail(res, 404, "account_not_found", "Account not found.");
+    outpostJobs.delete(b.id);
+    a.outposts = { checked_at: now(), total: 4210, online: 3, gateway: 3900, empty: 280, official: 20, other: 10, removable: 3980, removed: 0 };
+    return json(res, 200, { status: "ok", account: a });
+  }
+  if (p === "/admin/accounts/outposts/clean") {
+    const b = await readBody(req);
+    const a = accounts.find((x) => x.id === b.id);
+    if (!a) return fail(res, 404, "account_not_found", "Account not found.");
+    if (outpostJob(b.id)?.busy) return fail(res, 409, "busy", "The account's device records are being read or cleaned already.");
+    outpostJobs.set(b.id, { t0: Date.now(), total: 3980 });
+    return json(res, 202, { status: "started", account: withOutpostJob(a) });
   }
   if (p === "/admin/reload") return json(res, 200, { status: "ok", reload: { total: accounts.length, enabled: accounts.length - 2 } });
   if (p === "/admin/metrics") return json(res, 200, metrics());
