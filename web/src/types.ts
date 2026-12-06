@@ -230,6 +230,8 @@ export interface HourlyBucket {
 
 export interface Metrics {
   started_at: number;
+  /** When the statistics began: first start or last reset; they survive restarts. */
+  counting_since: number;
   uptime_sec: number;
   active_turns: number;
   totals: Totals;

@@ -160,7 +160,7 @@ function metrics() {
   const sum = (k) => by_model.reduce((s, m) => s + m[k], 0);
   const requests = sum("requests");
   return {
-    started_at: now() - 3600 * 29, uptime_sec: 3600 * 29, active_turns: 2,
+    started_at: now() - 3600 * 29, counting_since: now() - 86400 * 9, uptime_sec: 3600 * 29, active_turns: 2,
     totals: { requests, success: requests - 40, errors: 40, rate_limited: 3, stream_requests: sum("stream_requests"), tool_call_requests: sum("tool_call_requests"), input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_read_tokens: sum("cache_read_tokens"), cache_write_tokens: sum("cache_write_tokens"), total_tokens: sum("total_tokens"), cache_hit_rate_percent: 83.9, success_rate_percent: ((requests - 40) / requests) * 100, avg_latency_ms: 5120, cost_usd: 0, reply_cache_hits: 12, warm_spare_hits: 233 },
     by_model, by_account, hourly, recent,
   };

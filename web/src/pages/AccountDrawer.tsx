@@ -137,7 +137,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
             <dd title="最近的首轮里，Quick 没把客户端工具装上的比例；越高，分到的新对话越少，好转后自动恢复。">
               {a.preload ? `最近首轮 ${fmtNum(Math.round(a.preload.samples * 10) / 10)} 次 · 没装上 ${a.preload.miss_percent}%` : "暂无首轮记录"}
             </dd>
-            <dt>本次启动以来</dt>
+            <dt>统计以来</dt>
             <dd>{mine ? `${fmtNum(mine.requests)} 次 · ${fmtCompact(mine.total_tokens)} tok · 平均 ${fmtLatency(mine.avg_latency_ms)}${mine.errors ? ` · 失败 ${mine.errors}` : ""}` : "没有请求"}</dd>
           </dl>
         </section>

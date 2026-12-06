@@ -13,7 +13,7 @@ export function Usage() {
   const [allAccounts, setAllAccounts] = useState(false);
 
   const reset = async () => {
-    const ok = await confirm({ title: "重置统计", body: "清空内存中的请求数、Token、模型与账号用量统计和趋势图。不影响账号与配置。", confirmLabel: "重置", danger: true });
+    const ok = await confirm({ title: "重置统计", body: "清空请求数、Token、模型与账号用量统计、趋势图和最近请求，并从现在重新计。不影响账号与配置。", confirmLabel: "重置", danger: true });
     if (!ok) return;
     try {
       await api("/admin/metrics/reset", { method: "POST" });
@@ -32,7 +32,7 @@ export function Usage() {
   return (
     <>
       <div className="page-head">
-        <p className="page-sub">自 {fmtDateTime(m.started_at)} 启动以来的内存统计 · 运行 {fmtDuration(m.uptime_sec)} · 重启后清零</p>
+        <p className="page-sub">自 {fmtDateTime(m.counting_since)} 起的统计（重启后保留，重置后重新计）· 本次已运行 {fmtDuration(m.uptime_sec)}</p>
         <div className="btn-row">
           <Link className="btn btn-secondary btn-md" to="/requests">查看请求记录</Link>
           <Button variant="danger-ghost" icon="trash" onClick={() => void reset()}>重置统计</Button>

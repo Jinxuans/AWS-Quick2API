@@ -27,7 +27,7 @@ export function Overview() {
     <>
       <div className="page-head">
         <p className="page-sub">
-          {m ? `自 ${fmtDateTime(m.started_at)} 启动以来的实时统计 · 运行 ${fmtDuration(m.uptime_sec)}` : "\u00a0"}
+          {m ? `自 ${fmtDateTime(m.counting_since)} 起的统计 · 本次已运行 ${fmtDuration(m.uptime_sec)}` : "\u00a0"}
         </p>
         <Button variant="primary" icon="plus" onClick={() => setAdding(true)}>添加账号</Button>
       </div>
