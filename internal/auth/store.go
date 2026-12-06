@@ -169,6 +169,9 @@ type AccountStatus struct {
 	// Quick; unset until the gateway has read them (outpost_cleanup_sec, or
 	// the console's refresh).
 	Outposts *OutpostInfo `json:"outposts,omitempty"`
+	// OutpostsBusy is set while the account's device records are being read
+	// or cleaned, by the console or by the background cleanup.
+	OutpostsBusy bool `json:"outposts_busy,omitempty"`
 }
 
 // PreloadInfo counts an account's recent first turns, aged by the
@@ -248,6 +251,9 @@ type accountRuntime struct {
 	// edited outside the gateway.
 	dirty     bool
 	skipNoted bool
+	// outpostsBusy marks an account whose device records are being read or
+	// cleaned (Manager.lockOutposts); it is not persisted.
+	outpostsBusy bool
 }
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
@@ -735,6 +741,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 			info := *rt.outposts
 			st.Outposts = &info
 		}
+		st.OutpostsBusy = rt.outpostsBusy
 	}
 	return st
 }
@@ -1433,6 +1440,17 @@ func (s *Store) SetOutposts(id string, info OutpostInfo, removed int) (AccountSt
 		rt.outposts = &info
 	}
 	return s.statusLocked(target, time.Now()), nil
+}
+
+// SetOutpostsBusy marks whether an account's device records are being read
+// or cleaned right now, which the status shows so the console can wait for
+// the work to end. It is not persisted.
+func (s *Store) SetOutpostsBusy(id string, busy bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rt := s.runtime[id]; rt != nil {
+		rt.outpostsBusy = busy
+	}
 }
 
 // SetCloudSkillsState persists what the gateway may switch back on for an

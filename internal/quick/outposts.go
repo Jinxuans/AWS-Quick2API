@@ -212,8 +212,7 @@ func (m *Manager) sweepOutposts(ctx context.Context) {
 		if m.outpostDry.Load() {
 			verb = "would remove"
 		}
-		log.Printf("[outposts] account=%s %s %d of %d removable (%d gateway, %d empty), %d failed, %d records in all%s",
-			acct.ID, verb, report.Removed, report.Removable, report.Gateway, report.Empty, report.Failed, report.Listed, report.stoppedNote())
+		logOutpostReport(acct.ID, "", verb, report)
 	}
 }
 
@@ -232,12 +231,20 @@ func (r outpostReport) stoppedNote() string {
 	return ", stopped early: " + r.Stopped
 }
 
+// logOutpostReport writes what one account's cleanup did; how says who ran it.
+func logOutpostReport(accountID, how, verb string, r outpostReport) {
+	log.Printf("[outposts] account=%s%s %s %d of %d removable (%d gateway, %d empty), %d failed, %d records in all%s",
+		accountID, how, verb, r.Removed, r.Removable, r.Gateway, r.Empty, r.Failed, r.Listed, r.stoppedNote())
+}
+
 // ErrOutpostsBusy is the answer while another read or cleanup of the same
 // account's device records is running.
 var ErrOutpostsBusy = errors.New("the account's device records are being read or cleaned already")
 
 // lockOutposts claims an account's device records for one reader or cleaner
-// at a time; release gives them back.
+// at a time; release gives them back. The account's status says so while
+// it holds them. The status flag changes under outpostMu, so a release
+// never clears the flag of the claim that follows it.
 func (m *Manager) lockOutposts(accountID string) (release func(), ok bool) {
 	m.outpostMu.Lock()
 	defer m.outpostMu.Unlock()
@@ -248,9 +255,11 @@ func (m *Manager) lockOutposts(accountID string) (release func(), ok bool) {
 		m.outpostBusy = make(map[string]bool)
 	}
 	m.outpostBusy[accountID] = true
+	m.store.SetOutpostsBusy(accountID, true)
 	return func() {
 		m.outpostMu.Lock()
 		delete(m.outpostBusy, accountID)
+		m.store.SetOutpostsBusy(accountID, false)
 		m.outpostMu.Unlock()
 	}, true
 }
@@ -335,12 +344,60 @@ func (m *Manager) ScanOutposts(ctx context.Context, accountID string) (auth.Outp
 // reading of what is left in the account's status. In dry-run mode it only
 // counts them.
 func (m *Manager) cleanOutposts(ctx context.Context, accountID string) (outpostReport, error) {
-	var report outpostReport
 	release, ok := m.lockOutposts(accountID)
 	if !ok {
-		return report, ErrOutpostsBusy
+		return outpostReport{}, ErrOutpostsBusy
 	}
 	defer release()
+	return m.cleanLocked(ctx, accountID, m.outpostDry.Load(), outpostBudget)
+}
+
+// outpostManualBudget bounds a cleanup an admin started: nothing else waits
+// for its turn, and a backlog of thousands takes about an hour.
+const outpostManualBudget = 2 * time.Hour
+
+// outpostNoteEvery is how often a running cleanup updates the reading in
+// the account's status. A variable so tests need not wait.
+var outpostNoteEvery = 2 * time.Second
+
+// StartOutpostCleanup removes an account's dead device records now, in the
+// background, and returns at once: a backlog takes minutes, a removal a
+// second. Progress shows in the account's status (the reading, and
+// OutpostsBusy until the work ends). The same records qualify as in the
+// periodic cleanup, but this one removes even while outpost_cleanup_dry_run
+// is on: an admin asked for it by name. It ends early when the manager
+// closes. ErrOutpostsBusy when the account's records are being read or
+// cleaned already.
+func (m *Manager) StartOutpostCleanup(accountID string) error {
+	release, ok := m.lockOutposts(accountID)
+	if !ok {
+		return ErrOutpostsBusy
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-m.janitorStop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	go func() {
+		defer release()
+		defer cancel()
+		report, err := m.cleanLocked(ctx, accountID, false, outpostManualBudget)
+		if err != nil {
+			log.Printf("[outposts] account=%s manual cleanup: %v", accountID, err)
+			return
+		}
+		logOutpostReport(accountID, " (manual)", "removed", report)
+	}()
+	return nil
+}
+
+// cleanLocked cleans one account whose device records the caller holds with
+// lockOutposts. dry only counts; budget bounds the time spent removing.
+func (m *Manager) cleanLocked(ctx context.Context, accountID string, dry bool, budget time.Duration) (outpostReport, error) {
+	var report outpostReport
 	records, err := m.listOutposts(ctx, accountID)
 	if err != nil {
 		return report, fmt.Errorf("list devices: %w", err)
@@ -355,15 +412,22 @@ func (m *Manager) cleanOutposts(ctx context.Context, accountID string) (outpostR
 		}
 	}
 	report.Removable = len(census.todo)
-	census.info.DryRun = m.outpostDry.Load()
+	census.info.DryRun = dry
 	m.noteOutposts(accountID, census.info, 0)
-	if census.info.DryRun {
+	if dry {
 		return report, nil
 	}
 
-	deadline := time.Now().Add(outpostBudget)
+	deadline := time.Now().Add(budget)
 	backoff := outpostBackoffFirst
 	throttled, failed := 0, 0
+	// The reading in the account's status follows the removals, so the
+	// console shows a long cleanup shrinking.
+	noted, lastNote := 0, time.Now()
+	note := func() {
+		m.noteOutposts(accountID, census.info, report.Removed-noted)
+		noted, lastNote = report.Removed, time.Now()
+	}
 removal:
 	for i := 0; i < len(census.todo); {
 		switch {
@@ -382,6 +446,9 @@ removal:
 			census.removed(census.todo[i].kind)
 			i++
 			throttled, failed, backoff = 0, 0, outpostBackoffFirst
+			if time.Since(lastNote) >= outpostNoteEvery {
+				note()
+			}
 			outpostSleep(ctx, outpostGap)
 		case errors.As(err, &authErr):
 			report.Stopped = "auth"
@@ -403,7 +470,7 @@ removal:
 			outpostSleep(ctx, outpostGap)
 		}
 	}
-	m.noteOutposts(accountID, census.info, report.Removed)
+	note()
 	return report, nil
 }
 

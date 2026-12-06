@@ -134,6 +134,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/accounts/delete", s.withAdminAuth(s.handleAdminAccountDelete))
 	s.mux.HandleFunc("/admin/accounts/cloud-skills", s.withAdminAuth(s.handleAdminCloudSkills))
 	s.mux.HandleFunc("/admin/accounts/outposts", s.withAdminAuth(s.handleAdminOutposts))
+	s.mux.HandleFunc("/admin/accounts/outposts/clean", s.withAdminAuth(s.handleAdminOutpostsClean))
 	s.mux.HandleFunc("/admin/accounts", s.withAdminAuth(s.handleAdminAccountList))
 	s.mux.HandleFunc("/admin/accounts/detail", s.withAdminAuth(s.handleAdminAccountDetail))
 	s.mux.HandleFunc("/admin/info", s.withAdminAuth(s.handleAdminInfo))
