@@ -266,8 +266,9 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `quota_stop_percent` | `int` | `0` | 会话或月度用量达到该百分比（`0`–`100`）时提前冷却账号，冷却类型与时长同配额耗尽；`0` 关闭（仅在 100% 耗尽时冷却）。依赖后台配额刷新得到的最新用量。 |
 | `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
 | `preload_demote_sec` | `int` | `3600` | 首轮没装上客户端工具（`skill_preload_missing`）的会话，对所在账号的不利影响按这个半衰期（秒，最小 `60`）衰减，可热更新。账号分到新对话的权重乘以「首轮没落空的比例」的平方（计入 4 次已确认的先验，所以偶尔一次落空影响很小），最低保留 5%：失败率高的账号会少分到新对话，但仍会被抽到，好转后自动恢复，不需要人工干预。例如 1 次落空约降到 64%，连续 10 次落空约降到 8%。控制台「账号池」每张账号卡的「技能装载」一行显示最近的首轮次数和落空百分比（`/admin/status` 的 `preload` 字段）。设为 `< 0` 关闭。只在网关为新对话选账号时起作用：按前文已匹配到粘性账号的对话不会被挪走，没有前文的新对话（包括它失败后的重试）会重新按权重抽账号。统计只在内存里，重启后清零。 |
-| `outpost_cleanup_sec` | `int` | `3600` | 后台定期删除每个账号里已确认无用的设备记录的间隔秒数（最小 `300`），可热更新。只删同时满足以下条件的记录：状态 `OFFLINE` 且超过 1 小时没出现过；名字以 `Quick2API ` 开头，或名字等于自己的 ID 且没有任何能力。名为 `device` 的 Quick 官方客户端、在线的、其他名字的记录一律保留；本网关仍持有的会话（使用中、池里、休眠待接回、备用连接）的设备也不删。每删一条间隔 1 秒，遇限流退避，每个账号每轮最多运行 10 分钟，积压多的账号分几轮清完。设为 `< 0` 关闭。背景见 `docs/preload-miss-investigation.md` 第 16–18 节：设备记录越多，新会话装不上客户端工具的比例越高，但机制没有证实。 |
+| `outpost_cleanup_sec` | `int` | `1800` | 后台定期删除每个账号里已确认无用的设备记录的间隔秒数（最小 `300`），可热更新。只删同时满足以下条件的记录：状态 `OFFLINE` 且超过 1 小时没出现过；名字以 `Quick2API ` 开头，或名字等于自己的 ID 且没有任何能力。名为 `device` 的 Quick 官方客户端、在线的、其他名字的记录一律保留；本网关仍持有的会话（使用中、池里、休眠待接回、备用连接）的设备也不删。每删一条间隔 1 秒，遇限流退避，每个账号每轮最多运行 10 分钟，积压多的账号分几轮清完。设为 `< 0` 关闭。背景见 `docs/preload-miss-investigation.md` 第 16–18 节：设备记录越多，新会话装不上客户端工具的比例越高，但机制没有证实。 |
 | `outpost_cleanup_dry_run` | `bool` | `false` | 只在日志里记录每个账号会删除多少条设备记录（`[outposts] ... would remove ...`），不实际删除，可热更新。控制台账号详情里的「立即清理」不受它影响，会真的删除。第一次启用清理时建议先开着它看一轮日志。 |
+| `outpost_cleanup_parallel` | `int` | `4` | 同时清理几个账号的设备记录（`1`–`16`），可热更新。删除接口按账号限流，不同账号互不影响，所以账号多时并行能成倍缩短一轮的时间；单个账号仍是每条约 2 秒（调用约 1.2 秒加 1 秒间隔），不会变快。后台定期清理和控制台「清理设备记录」批量操作共用这个值，两者同时运行时各自占用一份。是否真的不互相拖慢取决于 Quick 的限流，若日志里出现 `stopped early: throttled`，把它调小。 |
 | `cloud_skills_auto_disable` | `bool` | `true` | 在后台自动关闭所有账号的 Quick 内置技能：启动时、新增或重新启用账号时、之后每天一次；在控制台手动还原过的账号除外。见「一键关闭内置技能」。开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会受影响；池里有自己日常使用的账号时设为 `false`。 |
 | `claude_identity` | `bool` | `true` | 每轮提示词里附加一段身份说明：被问到“你是谁 / 哪个模型 / 哪家公司”时回答自己是 Anthropic 的 Claude，并且不提及、不暗示承载对话的平台、其厂商、内置技能，以及账号持有人的姓名、邮箱和账号 ID；客户端 system 里自己设定的角色优先。只影响发给 Quick 的提示词，不改写模型输出，也不改变会话键；仍可能偶尔漏出（`quick-fast` 档遵从度较低），网关自身的错误文案不在此列。`false` 时原样转发客户端的提示词。 |
 | `self_update` | `bool` | `false` | 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 `SHA256SUMS`，替换程序文件后原地重启，见下文「在控制台更新」。检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭。 |
@@ -470,7 +471,7 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 - **概览**：账号池状态条（每个状态一段，宽度即真实数量，点击直接跳到该状态的账号列表）、池提醒（可用账号偏低、月度配额批量耗尽、需要重新登录、刷新令牌即将到期、上游异常）、池内月度配额与下次重置时间、累计请求/Token/缓存命中/平均延迟、24 小时流量图（请求/Token 双视图）、模型分布及最近请求（仅记录元数据，点击一行查看处理过程）。
 - **账号池**：为几百个账号设计，不再是一账号一张卡片。
   - 状态条 + 图例按状态筛选；搜索（邮箱、名称、ID、代理、错误）、区域筛选、按状态/配额用量/冷却剩余/Token 剩余/技能装载落空率排序；服务端分页（25/50/100/200 条），列表只带摘要，轮询开销与账号总数无关。
-  - 勾选本页或「选择全部 N 个匹配账号」后做批量操作：启用、禁用、清除冷却、设置代理、刷新配额、删除；每个操作先写明作用范围（例如「全部 292 个匹配账号（当前筛选：月度配额用尽）」）再执行，删除必须带筛选条件。
+  - 勾选本页或「选择全部 N 个匹配账号」后做批量操作：启用、禁用、清除冷却、设置代理、刷新配额、清理设备记录、删除；每个操作先写明作用范围（例如「全部 292 个匹配账号（当前筛选：月度配额用尽）」）再执行，删除必须带筛选条件。
   - 点击一行打开详情抽屉：月度/会话配额与重置时间、冷却与最近错误、令牌有效期、出口代理与一键探测、技能装载落空率、内置技能（检查/全部关闭/还原）、设备记录（读取、立即清理，清理在后台进行，数字随进度更新）、统计以来的用量。
   - 在线 **OAuth 回调登录 / JSON 导入**、**热重载账号**，以及按当前筛选 **导出 CSV / JSON**（不含任何令牌，CSV 单元格做了公式注入防护）。
 - **请求记录**：最新 50 条请求（重启后保留，重置统计后清空），可按模型、状态筛选，也可搜请求 ID、账号、会话；点击一行打开请求详情抽屉（处理过程、记录下来的对话正文、所在会话的全部请求），点击会话标签只看该会话。
@@ -742,7 +743,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `GET /admin/accounts` | 账号列表，服务端筛选/排序/分页：`q`（邮箱、名称、ID、代理、区域、错误的子串）、`state`（逗号分隔：`available` `rate_limited` `session_quota` `monthly_quota` `subscription_expired` `auth` `disabled`）、`region`、`sort`（`email` `state` `monthly_percent` `session_percent` `cooldown` `access_expires` `preload_miss`）、`order`、`page`、`page_size`（默认 50，最大 500）。每项带派生的 `state`，不含租户、内置技能、设备记录（用 `/detail` 取）；同时返回全池 `summary` |
 | `GET /admin/accounts/detail?id=` | 单个账号的完整状态，含租户、内置技能、设备记录 |
 | `GET /admin/accounts/summary` | 全池摘要：各状态数量、配额合计、区域分布、下次配额重置时间、刷新令牌即将到期数、提醒列表（`pool_empty` `pool_low` `quota_exhausted` `auth_attention` `subscription_expired` `refresh_expiring` `preload_misses` `upstream_degraded`），以及活跃连接/会话与上游健康；轮询用它代替 `/admin/status` |
-| `POST /admin/accounts/bulk` | 批量操作（`{"action":"enable" \| "disable" \| "delete" \| "reset-cooldown" \| "set-proxy" \| "refresh-usage","ids":[…]}` 或 `"filter":{"q","state","region"}`，二选一；`set-proxy` 另带 `proxy_url`）。一次最多 1000 个 id；`delete` 按筛选时筛选不能为空；`refresh-usage` 一次最多 100 个。部分失败也返回 200，失败项在 `failed`（最多 50 条，总数见 `failed_total`） |
+| `POST /admin/accounts/bulk` | 批量操作（`{"action":"enable" \| "disable" \| "delete" \| "reset-cooldown" \| "set-proxy" \| "refresh-usage" \| "clean-outposts","ids":[…]}` 或 `"filter":{"q","state","region"}`，二选一；`set-proxy` 另带 `proxy_url`）。一次最多 1000 个 id；`delete` 按筛选时筛选不能为空；`refresh-usage` 一次最多 100 个。`clean-outposts` 在后台清理这些账号的设备记录，规则与后台定期清理相同，同时清理几个账号由 `outpost_cleanup_parallel` 决定；马上返回 `202`，`succeeded` 是已排队的账号数，`skipped` 是跳过的（`busy` 正在读取或清理、`unusable` 不存在、已禁用或需重新登录），进度看账号状态里的 `outposts_busy` 和 `/admin/accounts/summary` 的 `outposts_busy`（正在读取或清理的账号数）。部分失败也返回 200，失败项在 `failed`（最多 50 条，总数见 `failed_total`） |
 | `GET /admin/accounts/export` | 按与列表相同的筛选导出账号清单：`format=csv`（默认，带 UTF-8 BOM）或 `json`；不含令牌与密钥 |
 | `GET /admin/metrics` / `POST /admin/metrics/reset` | 查询或重置 24h 趋势、模型与账号用量统计（重启后保留，见 `usage_state_file`） |
 | `GET /admin/logs` / `POST /admin/logs/clear` | 查询（支持 `since`/`level`/`tag`/`q`/`limit`）或清空脱敏运行日志 |
