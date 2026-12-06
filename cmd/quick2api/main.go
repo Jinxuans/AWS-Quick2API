@@ -151,6 +151,8 @@ func main() {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	store.StartBackgroundRefresher(bgCtx)
+	// Cooldowns, quota readings and failure counts go into the account files.
+	store.StartStateFlusher(bgCtx, 30*time.Second)
 	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
 	manager.StartOutpostJanitor(bgCtx, cfg.OutpostCleanupInterval(), cfg.OutpostCleanupDryRun)
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
@@ -187,6 +189,13 @@ func main() {
 		handler.SetExecutable(exe)
 	}
 	handler.StartCloudSkillsSweeper(bgCtx)
+	usagePath := cfg.UsageStatePath()
+	if restored, err := handler.EnableUsageState(usagePath); err != nil {
+		log.Printf("[quick2api] WARNING: usage statistics start empty: %v", err)
+	} else {
+		log.Printf("[quick2api] usage state: %s (restored: %t)", usagePath, restored)
+	}
+	handler.StartUsageSaver(bgCtx, time.Minute)
 	keyPolicies, err := apikeys.Open(cfg.APIKeyPolicyFile)
 	if err != nil {
 		log.Fatalf("[quick2api] %v", err)
@@ -246,6 +255,7 @@ func main() {
 	// Save first: draining requests can outlast the time Windows gives a
 	// closing console window.
 	manager.SaveSessionState()
+	flushRuntimeState(store, handler)
 	bgCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -257,6 +267,8 @@ func main() {
 	if err := handler.FlushKeyPolicies(); err != nil {
 		log.Printf("[quick2api] WARNING: %v", err)
 	}
+	// Again after the servers drained: the last requests changed state too.
+	flushRuntimeState(store, handler)
 	manager.Close()
 	wg.Wait()
 	log.Printf("[quick2api] shutdown complete")
@@ -282,5 +294,17 @@ func restartProgram(exe string) {
 	}
 	if err := update.Restart(exe, os.Args); err != nil {
 		log.Fatalf("[quick2api] update: starting the previous version failed too: %v", err)
+	}
+}
+
+// flushRuntimeState writes what the gateway keeps only in memory between
+// saves: the accounts' cooldowns, quota readings and failure counts, and the
+// console's usage statistics.
+func flushRuntimeState(store *auth.Store, handler *server.Server) {
+	if _, err := store.FlushState(); err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
+	}
+	if err := handler.SaveUsageState(); err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
 	}
 }
