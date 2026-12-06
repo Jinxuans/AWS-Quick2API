@@ -154,6 +154,7 @@ func configSummary(cfg config.Config, cfgPath string) map[string]any {
 		"preload_demote_sec":          cfg.PreloadDemoteSec,
 		"outpost_cleanup_sec":         cfg.OutpostCleanupSec,
 		"outpost_cleanup_dry_run":     cfg.OutpostCleanupDryRun,
+		"outpost_cleanup_parallel":    cfg.OutpostCleanupParallel,
 		"request_timeout_sec":         cfg.RequestTimeoutSec,
 		"stream_idle_timeout_sec":     cfg.StreamIdleTimeoutSec,
 		"request_log":                 cfg.RequestLogEnabled(),

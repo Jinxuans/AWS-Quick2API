@@ -90,6 +90,10 @@ type Config struct {
 	// OutpostCleanupDryRun logs what the cleanup would remove and removes
 	// nothing.
 	OutpostCleanupDryRun bool `yaml:"outpost_cleanup_dry_run"`
+	// OutpostCleanupParallel is how many accounts the cleanup works on at
+	// once (1-16): the device API limits each account separately, so
+	// accounts do not wait for each other.
+	OutpostCleanupParallel int `yaml:"outpost_cleanup_parallel"`
 	// PreloadDemoteSec is how long a first turn whose client-tool skill Quick
 	// did not load counts against its account: the half-life of the miss
 	// statistics that lower the account's share of new conversations. < 0
@@ -178,7 +182,8 @@ func Default() Config {
 		MaxSessionsPerAccount:    4,
 		MaxConnectionsPerAccount: 5,
 		QuotaRefreshSec:          600,
-		OutpostCleanupSec:        3600,
+		OutpostCleanupSec:        1800,
+		OutpostCleanupParallel:   4,
 		PreloadDemoteSec:         3600,
 		DormantTTLSec:            1800,
 		QueueWaitSec:             60,
@@ -300,10 +305,16 @@ func Parse(data []byte, name string) (Config, error) {
 		return cfg, fmt.Errorf("quota_refresh_sec must be at least 60, or < 0 to disable the quota refresh, got %d", cfg.QuotaRefreshSec)
 	}
 	if cfg.OutpostCleanupSec == 0 {
-		cfg.OutpostCleanupSec = 3600
+		cfg.OutpostCleanupSec = 1800
 	}
 	if cfg.OutpostCleanupSec > 0 && cfg.OutpostCleanupSec < 300 {
 		return cfg, fmt.Errorf("outpost_cleanup_sec must be at least 300, or < 0 to disable the device cleanup, got %d", cfg.OutpostCleanupSec)
+	}
+	if cfg.OutpostCleanupParallel == 0 {
+		cfg.OutpostCleanupParallel = 4
+	}
+	if cfg.OutpostCleanupParallel < 1 || cfg.OutpostCleanupParallel > maxOutpostCleanupParallel {
+		return cfg, fmt.Errorf("outpost_cleanup_parallel must be between 1 and %d, got %d", maxOutpostCleanupParallel, cfg.OutpostCleanupParallel)
 	}
 	if cfg.PreloadDemoteSec == 0 {
 		cfg.PreloadDemoteSec = 3600
@@ -484,6 +495,16 @@ func (c Config) OutpostCleanupInterval() time.Duration {
 	}
 	return time.Duration(c.OutpostCleanupSec) * time.Second
 }
+
+// OutpostCleanupWorkers is how many accounts the device-record cleanup
+// works on at the same time, in the background sweep and in a bulk cleanup
+// from the console.
+func (c Config) OutpostCleanupWorkers() int {
+	return min(max(c.OutpostCleanupParallel, 1), maxOutpostCleanupParallel)
+}
+
+// maxOutpostCleanupParallel bounds outpost_cleanup_parallel.
+const maxOutpostCleanupParallel = 16
 
 // PreloadDemoteHalfLife is how long a first turn that missed its client-tool
 // skill counts against its account; 0 turns the weighting off.

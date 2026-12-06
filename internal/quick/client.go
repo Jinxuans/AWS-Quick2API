@@ -116,6 +116,7 @@ type Manager struct {
 	// outpostEvery and outpostDry steer the device-record janitor (outposts.go).
 	outpostEvery atomic.Int64 // time.Duration
 	outpostDry   atomic.Bool
+	outpostPar   atomic.Int64 // accounts cleaned at once; 0 reads as 1
 	// outpostMu guards outpostBusy: the accounts whose device records are
 	// being read or cleaned.
 	outpostMu   sync.Mutex

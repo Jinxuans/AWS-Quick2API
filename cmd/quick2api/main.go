@@ -154,6 +154,7 @@ func main() {
 	// Cooldowns, quota readings and failure counts go into the account files.
 	store.StartStateFlusher(bgCtx, 30*time.Second)
 	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
+	manager.SetOutpostCleanupWorkers(cfg.OutpostCleanupWorkers())
 	manager.StartOutpostJanitor(bgCtx, cfg.OutpostCleanupInterval(), cfg.OutpostCleanupDryRun)
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
 	go func() {

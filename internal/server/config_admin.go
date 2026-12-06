@@ -185,6 +185,8 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.manager.SetOutpostCleanupInterval(next.OutpostCleanupInterval())
 		case "outpost_cleanup_dry_run":
 			s.manager.SetOutpostCleanupDryRun(next.OutpostCleanupDryRun)
+		case "outpost_cleanup_parallel":
+			s.manager.SetOutpostCleanupWorkers(next.OutpostCleanupWorkers())
 		case "refresh_lead_sec":
 			s.store.SetRefreshLead(next.RefreshLead())
 		case "debug":

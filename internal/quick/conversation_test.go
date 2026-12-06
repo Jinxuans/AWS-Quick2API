@@ -64,6 +64,9 @@ type mockGateway struct {
 	devices          []map[string]any
 	removedDevices   []string
 	throttleRemovals int
+	// onUnregister runs at the start of every unregisterOutpost call, with
+	// the gateway locked, so it may sleep to make a removal take time.
+	onUnregister func()
 
 	// usage answers profile/usage; usageFetches counts the requests.
 	usage        map[string]any
@@ -264,6 +267,9 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		case "unregisterOutpost":
 			g.unregisters++
+			if g.onUnregister != nil {
+				g.onUnregister()
+			}
 			removal, _ := envelope.EventBody["unregisterOutpost"].(map[string]any)
 			id, _ := removal["outpostId"].(string)
 			switch {

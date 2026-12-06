@@ -160,7 +160,7 @@ func TestLoadOutpostCleanup(t *testing.T) {
 		yaml string
 		want time.Duration
 	}{
-		{"# unset\n", time.Hour},
+		{"# unset\n", 30 * time.Minute},
 		{"outpost_cleanup_sec: 600\n", 10 * time.Minute},
 		{"outpost_cleanup_sec: -1\n", 0},
 	} {
@@ -178,6 +178,27 @@ func TestLoadOutpostCleanup(t *testing.T) {
 	cfg, err := Load(writeConfig(t, "outpost_cleanup_dry_run: true\n"))
 	if err != nil || !cfg.OutpostCleanupDryRun {
 		t.Fatalf("outpost_cleanup_dry_run: true loaded as %v, err %v", cfg.OutpostCleanupDryRun, err)
+	}
+}
+
+func TestLoadOutpostCleanupParallel(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want int
+	}{
+		{"# unset\n", 4},
+		{"outpost_cleanup_parallel: 1\n", 1},
+		{"outpost_cleanup_parallel: 16\n", 16},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.OutpostCleanupWorkers() != tc.want {
+			t.Fatalf("%q: workers = %d, err %v; want %d", tc.yaml, cfg.OutpostCleanupWorkers(), err, tc.want)
+		}
+	}
+	for _, bad := range []string{"outpost_cleanup_parallel: 17\n", "outpost_cleanup_parallel: -1\n"} {
+		if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "outpost_cleanup_parallel") {
+			t.Fatalf("%q must be rejected naming the key, got %v", bad, err)
+		}
 	}
 }
 
