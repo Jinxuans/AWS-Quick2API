@@ -184,11 +184,16 @@ export function Accounts() {
         done += "ids" in t ? t.ids.length : 0;
       }
       const failedN = total.failed.length;
-      const parts = [`成功 ${fmtNum(total.succeeded)}`];
-      if (total.changed !== total.succeeded) parts.push(`实际变更 ${fmtNum(total.changed)}`);
-      if (total.skipped) parts.push(`跳过 ${fmtNum(total.skipped)}`);
-      if (failedN) parts.push(`失败 ${fmtNum(failedN)}`);
-      toast(`${verb}：${parts.join("，")}${failedN ? `（${total.failed[0].error}）` : ""}`, failedN ? "err" : "ok");
+      if (action === "clean-outposts") {
+        const skip = total.skipped ? `；跳过 ${fmtNum(total.skipped)} 个（正在清理、已禁用或需重新登录）` : "";
+        toast(total.succeeded ? `已开始清理 ${fmtNum(total.succeeded)} 个账号的设备记录，在后台进行${skip}` : `没有可清理的账号${skip}`, total.succeeded ? "ok" : "err");
+      } else {
+        const parts = [`成功 ${fmtNum(total.succeeded)}`];
+        if (total.changed !== total.succeeded) parts.push(`实际变更 ${fmtNum(total.changed)}`);
+        if (total.skipped) parts.push(`跳过 ${fmtNum(total.skipped)}`);
+        if (failedN) parts.push(`失败 ${fmtNum(failedN)}`);
+        toast(`${verb}：${parts.join("，")}${failedN ? `（${total.failed[0].error}）` : ""}`, failedN ? "err" : "ok");
+      }
       clearSelection();
       refreshAll();
     } catch (e) {
@@ -209,6 +214,22 @@ export function Accounts() {
       danger,
     });
     if (ok) await bulk(action, verb);
+  };
+
+  const cleanOutposts = async () => {
+    const ok = await confirm({
+      title: "清理设备记录",
+      body: (
+        <>
+          <p>清理 <strong>{scopeText()}</strong> 里已确认无用的设备记录。</p>
+          <p>只删离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。已禁用、需重新登录和正在清理的账号会跳过。</p>
+          <p>多个账号同时进行（同时几个由 outpost_cleanup_parallel 决定），单个账号每条约 2 秒；在后台进行，关掉页面也会继续。即使自动清理是 dry-run，这里也会真的删除。</p>
+        </>
+      ),
+      confirmLabel: "开始清理",
+      danger: true,
+    });
+    if (ok) await bulk("clean-outposts", "清理设备记录");
   };
 
   /* single-row actions */
@@ -270,7 +291,7 @@ export function Accounts() {
     <>
       <div className="page-head">
         <p className="page-sub">
-          {summary ? `${fmtNum(summary.total)} 个账号 · ${fmtNum(summary.states.available)} 个可用` : "\u00a0"}
+          {summary ? `${fmtNum(summary.total)} 个账号 · ${fmtNum(summary.states.available)} 个可用${summary.outposts_busy ? ` · 设备记录清理中 ${fmtNum(summary.outposts_busy)} 个` : ""}` : "\u00a0"}
         </p>
         <div className="btn-row">
           <Button icon="refresh" loading={busy === "reload"} onClick={() => void reloadAccounts()} title="重新读取账号目录，不中断请求">热重载</Button>
@@ -423,6 +444,7 @@ export function Accounts() {
           <Button size="sm" disabled={!!busy} loading={busy === "reset-cooldown"} onClick={() => void askBulk("reset-cooldown", "清除冷却", "清除冷却")}>清除冷却</Button>
           <Button size="sm" disabled={!!busy} onClick={() => setBulkProxy(true)}>设置代理</Button>
           <Button size="sm" disabled={!!busy} loading={busy === "refresh-usage"} onClick={() => void bulk("refresh-usage", "刷新配额")}>{busy === "refresh-usage" && progress ? progress : "刷新配额"}</Button>
+          <Button size="sm" disabled={!!busy} loading={busy === "clean-outposts"} onClick={() => void cleanOutposts()}>清理设备记录</Button>
           <Button size="sm" variant="danger-ghost" disabled={!!busy} loading={busy === "delete"} onClick={() => void askBulk("delete", "删除", "删除账号", true)}>删除</Button>
           <IconButton icon="x" label="取消选择" onClick={clearSelection} />
         </div>

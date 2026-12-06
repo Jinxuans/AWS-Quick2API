@@ -92,7 +92,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const cleanNow = async () => {
     const ok = await confirm({
       title: "清理设备记录",
-      body: `${op ? `上次读取时有 ${fmtNum(op.removable)} 条可清理。` : "还没读取过，会先读取再清理。"}会删除这个账号里离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。每条约 1 秒，在后台进行，关掉本页也会继续。${op?.dry_run ? "自动清理现在是 dry-run，只统计不删除，但这里的手动清理会真的删除。" : ""}`,
+      body: `${op ? `上次读取时有 ${fmtNum(op.removable)} 条可清理。` : "还没读取过，会先读取再清理。"}会删除这个账号里离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。每条约 2 秒，在后台进行，关掉本页也会继续。${op?.dry_run ? "自动清理现在是 dry-run，只统计不删除，但这里的手动清理会真的删除。" : ""}`,
       confirmLabel: "开始清理",
       danger: true,
     });

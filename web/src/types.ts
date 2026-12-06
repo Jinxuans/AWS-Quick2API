@@ -104,6 +104,8 @@ export interface PoolSummary {
   next_reset_at?: number;
   next_retry_at?: number;
   refresh_expiring_soon: number;
+  /** Accounts whose device records are being read or cleaned right now. */
+  outposts_busy?: number;
   alerts: PoolAlert[];
   generated_at: number;
   active_connections?: number;
@@ -140,6 +142,9 @@ export interface BulkResult {
   skipped: number;
   failed: { id: string; error: string }[];
   failed_total?: number;
+  /** clean-outposts only: accounts skipped because their records were in use, or they are disabled or signed out. */
+  busy?: number;
+  unusable?: number;
 }
 
 export interface RequestRecord {

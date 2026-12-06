@@ -130,7 +130,8 @@ function summary() {
   if (refreshSoon) alerts.push({ id: "refresh_expiring", level: "info", title: `${refreshSoon} 个账号的刷新令牌 72 小时内到期`, count: refreshSoon });
   const rank = { critical: 0, warning: 1, info: 2 };
   alerts.sort((a, b) => rank[a.level] - rank[b.level]);
-  return { total, states, quota, regions, next_reset_at: Date.UTC(2027, 0, 1) / 1000, refresh_expiring_soon: refreshSoon, alerts, generated_at: now() };
+  const outposts_busy = [...outpostJobs.keys()].filter((id) => outpostJob(id)?.busy).length;
+  return { total, states, quota, regions, next_reset_at: Date.UTC(2027, 0, 1) / 1000, refresh_expiring_soon: refreshSoon, outposts_busy, alerts, generated_at: now() };
 }
 
 function metrics() {
@@ -316,6 +317,15 @@ const server = http.createServer(async (req, res) => {
       const q = new URLSearchParams({ q: b.filter.q || "", state: b.filter.state || "", region: b.filter.region || "" });
       targets = filtered(q);
     } else return fail(res, 400, "invalid_request", "ids or filter is required");
+    if (b.action === "clean-outposts") {
+      let started = 0, busy = 0, unusable = 0;
+      for (const a of targets) {
+        if (a.disabled || a.state === "auth") unusable++;
+        else if (outpostJob(a.id)?.busy) busy++;
+        else { outpostJobs.set(a.id, { t0: Date.now(), total: 3980 }); started++; }
+      }
+      return json(res, 202, { status: "started", action: b.action, requested: targets.length, succeeded: started, changed: started, skipped: busy + unusable, busy, unusable, failed: [] });
+    }
     await new Promise((r) => setTimeout(r, 400));
     let changed = 0;
     for (const a of targets) {
