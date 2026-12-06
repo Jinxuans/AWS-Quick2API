@@ -180,3 +180,47 @@ func TestAdminOutpostsCleanStartsInBackground(t *testing.T) {
 		t.Fatalf("reading after the cleanup = %+v, want 2 removed and 2 left", last.Outposts)
 	}
 }
+
+// The accounts list's bulk action starts the cleanup for every account it
+// can, in the background, and says how many it could not: unknown accounts
+// and accounts already being cleaned.
+func TestAdminBulkCleanOutposts(t *testing.T) {
+	_, _, removals, call := newOutpostsServer(t)
+
+	bulk := func(body string) (int, map[string]any) {
+		w := call(http.MethodPost, "/admin/accounts/bulk", body)
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	if code, _ := bulk(`{"action":"clean-outposts"}`); code != http.StatusBadRequest {
+		t.Fatalf("no ids or filter: %d, want 400", code)
+	}
+
+	code, out := bulk(`{"action":"clean-outposts","ids":["a","nobody"]}`)
+	if code != http.StatusAccepted || out["status"] != "started" || out["requested"] != float64(2) ||
+		out["succeeded"] != float64(1) || out["unusable"] != float64(1) || out["skipped"] != float64(1) {
+		t.Fatalf("start: %d %v, want 202, 1 started and 1 unusable", code, out)
+	}
+	code, out = bulk(`{"action":"clean-outposts","ids":["a"]}`)
+	if code != http.StatusAccepted || out["succeeded"] != float64(0) || out["busy"] != float64(1) {
+		t.Fatalf("second start: %d %v, want nothing started and 1 busy", code, out)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		var detail struct {
+			Account auth.AccountStatus `json:"account"`
+		}
+		if err := json.Unmarshal(call(http.MethodGet, "/admin/accounts/detail?id=a", "").Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if !detail.Account.OutpostsBusy {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := removals.Load(); n != 2 {
+		t.Fatalf("removed %d records, want the 2 dead ones", n)
+	}
+}

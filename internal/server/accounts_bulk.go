@@ -44,6 +44,10 @@ type bulkResult struct {
 	Skipped     int           `json:"skipped"`
 	Failed      []bulkFailure `json:"failed"`
 	FailedTotal int           `json:"failed_total,omitempty"`
+	// Busy and Unusable say why accounts were skipped by clean-outposts:
+	// their device records were in use, or they are disabled or signed out.
+	Busy     int `json:"busy,omitempty"`
+	Unusable int `json:"unusable,omitempty"`
 }
 
 // bulkOutcome is what one account's action did.
@@ -100,7 +104,7 @@ func (s *Server) handleAdminAccountsBulk(w http.ResponseWriter, r *http.Request)
 		writeBadRequest(w, err)
 		return
 	}
-	if !slices.Contains([]string{"enable", "disable", "delete", "reset-cooldown", "set-proxy", "refresh-usage"}, req.Action) {
+	if !slices.Contains([]string{"enable", "disable", "delete", "reset-cooldown", "set-proxy", "refresh-usage", "clean-outposts"}, req.Action) {
 		writeBadRequest(w, badRequest("unknown action "+req.Action))
 		return
 	}
@@ -128,6 +132,20 @@ func (s *Server) handleAdminAccountsBulk(w http.ResponseWriter, r *http.Request)
 	if req.Action == "refresh-usage" && len(ids) > bulkMaxRefresh {
 		writeOpenAIError(w, http.StatusBadRequest, "too_many", "invalid_request_error",
 			fmt.Sprintf("refresh-usage takes at most %d accounts per call.", bulkMaxRefresh))
+		return
+	}
+	// Cleaning device records takes minutes per account, so it starts in the
+	// background and answers at once; the console follows it in the accounts'
+	// status (`outposts_busy` and the shrinking `outposts` reading).
+	if req.Action == "clean-outposts" {
+		start := s.manager.StartOutpostCleanups(ids)
+		log.Printf("[admin] bulk clean-outposts requested=%d started=%d busy=%d unusable=%d",
+			len(ids), start.Started, start.Busy, start.Unusable)
+		writeJSON(w, http.StatusAccepted, bulkResult{
+			Status: "started", Action: req.Action, Requested: len(ids),
+			Succeeded: start.Started, Changed: start.Started, Skipped: start.Busy + start.Unusable,
+			Busy: start.Busy, Unusable: start.Unusable, Failed: []bulkFailure{},
+		})
 		return
 	}
 

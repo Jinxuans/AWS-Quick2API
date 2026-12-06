@@ -263,8 +263,11 @@ type accountsSummary struct {
 	NextResetAt         int64          `json:"next_reset_at,omitempty"`
 	NextRetryAt         int64          `json:"next_retry_at,omitempty"`
 	RefreshExpiringSoon int            `json:"refresh_expiring_soon"`
-	Alerts              []poolAlert    `json:"alerts"`
-	GeneratedAt         int64          `json:"generated_at"`
+	// OutpostsBusy counts accounts whose device records are being read or
+	// cleaned right now (queued bulk cleanups included).
+	OutpostsBusy int         `json:"outposts_busy,omitempty"`
+	Alerts       []poolAlert `json:"alerts"`
+	GeneratedAt  int64       `json:"generated_at"`
 }
 
 // poolSummaryResponse is what /admin/accounts/summary returns: the pool
@@ -302,6 +305,9 @@ func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
 	for _, st := range statuses {
 		state := accountState(st)
 		sum.States[state]++
+		if st.OutpostsBusy {
+			sum.OutpostsBusy++
+		}
 		if st.Region != "" {
 			sum.Regions[st.Region]++
 		}
