@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"quick2api/internal/netproxy"
 )
@@ -89,32 +90,34 @@ func normalizeAccount(a *Account) error {
 	return netproxy.Validate(a.ProxyURL)
 }
 
-// parseAccountFile reads one account file: a single account object. Fields
-// the gateway does not know (another tool's output) are ignored.
-func parseAccountFile(data []byte) (*Account, error) {
+// parseAccountFile reads one account file: a single account object and,
+// when the gateway wrote one, its runtime state. Fields the gateway does not
+// know (another tool's output) are ignored.
+func parseAccountFile(data []byte) (*Account, *RuntimeState, error) {
 	var a Account
-	if err := json.Unmarshal(data, &a); err != nil {
+	file := accountFile{Account: &a}
+	if err := json.Unmarshal(data, &file); err != nil {
 		var probe any
 		if json.Unmarshal(data, &probe) == nil {
 			if _, isList := probe.([]any); isList {
-				return nil, errors.New("holds a list of accounts; import it in the console to split it into one file per account")
+				return nil, nil, errors.New("holds a list of accounts; import it in the console to split it into one file per account")
 			}
 		}
-		return nil, fmt.Errorf("invalid JSON: %w", err)
+		return nil, nil, fmt.Errorf("invalid JSON: %w", err)
 	}
 	var envelope struct {
 		Accounts json.RawMessage `json:"accounts"`
 	}
 	if json.Unmarshal(data, &envelope) == nil && envelope.Accounts != nil {
-		return nil, errors.New("holds a list of accounts; import it in the console to split it into one file per account")
+		return nil, nil, errors.New("holds a list of accounts; import it in the console to split it into one file per account")
 	}
 	if err := normalizeAccount(&a); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if a.ID == "" {
-		return nil, errors.New("missing id; import the file in the console to assign one")
+		return nil, nil, errors.New("missing id; import the file in the console to assign one")
 	}
-	return &a, nil
+	return &a, file.Runtime, nil
 }
 
 // skippedFile is an account file a read could not use.
@@ -126,17 +129,21 @@ type skippedFile struct {
 func (f skippedFile) String() string { return f.name + ": " + f.err.Error() }
 
 // accountsDir is what a read of the directory found: the accounts in file
-// name order, the file each came from, and the files it could not use.
+// name order, the file each came from (and when that file was last
+// modified), the runtime state the files kept, and the files it could not
+// use.
 type accountsDir struct {
 	accounts []*Account
 	files    map[string]string
+	stamps   map[string]time.Time
+	state    map[string]*RuntimeState
 	skipped  []skippedFile
 }
 
 // readAccountsDir loads every account file in dir, creating dir if it is
 // missing. Only a directory that cannot be listed is an error.
 func readAccountsDir(dir string) (accountsDir, error) {
-	out := accountsDir{files: map[string]string{}}
+	out := accountsDir{files: map[string]string{}, stamps: map[string]time.Time{}, state: map[string]*RuntimeState{}}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return out, fmt.Errorf("accounts directory %s: %w", dir, err)
 	}
@@ -155,12 +162,18 @@ func readAccountsDir(dir string) (accountsDir, error) {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		// The stamp is taken before the read: a file changed in between
+		// then reads as edited, never as unchanged.
+		var stamp time.Time
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			stamp = info.ModTime()
+		}
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			out.skipped = append(out.skipped, skippedFile{name, err})
 			continue
 		}
-		a, err := parseAccountFile(data)
+		a, st, err := parseAccountFile(data)
 		if err != nil {
 			out.skipped = append(out.skipped, skippedFile{name, err})
 			continue
@@ -170,6 +183,10 @@ func readAccountsDir(dir string) (accountsDir, error) {
 			continue
 		}
 		out.files[a.ID] = name
+		out.stamps[a.ID] = stamp
+		if st != nil {
+			out.state[a.ID] = st
+		}
 		out.accounts = append(out.accounts, a)
 	}
 	return out, nil
@@ -182,12 +199,12 @@ func LoadAccountsDir(dir string) ([]*Account, error) {
 	return found.accounts, err
 }
 
-// writeAccountFile stores a in dir under its file name and removes oldName
-// when the name changed (a newly learned email renames the file). It returns
-// the name written.
-func writeAccountFile(dir string, a *Account, oldName string) (string, error) {
+// writeAccountFile stores a, with its runtime state rs (nil for none), in
+// dir under its file name and removes oldName when the name changed (a newly
+// learned email renames the file). It returns the name written.
+func writeAccountFile(dir string, a *Account, rs *RuntimeState, oldName string) (string, error) {
 	name := AccountFileName(a)
-	data, err := json.MarshalIndent(a, "", "  ")
+	data, err := json.MarshalIndent(accountFile{Account: a, Runtime: rs}, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -271,6 +288,7 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 			}
 		}
 		oldName := ""
+		var rs *RuntimeState
 		if matched >= 0 {
 			ex := existing[matched]
 			a.ID = ex.ID
@@ -295,12 +313,13 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 			}
 			a.CloudSkillsManual = a.CloudSkillsManual || ex.CloudSkillsManual
 			oldName = found.files[ex.ID]
+			rs = stateAfterLogin(found.state[ex.ID])
 		} else if a.ID == "" {
 			if a.ID, err = newAccountID(existing); err != nil {
 				return added, updated, err
 			}
 		}
-		name, err := writeAccountFile(dir, &a, oldName)
+		name, err := writeAccountFile(dir, &a, rs, oldName)
 		if err != nil {
 			return added, updated, fmt.Errorf("save account %s: %w", a.ID, err)
 		}

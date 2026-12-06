@@ -243,6 +243,11 @@ type accountRuntime struct {
 	// last clean turn; authAt is when the latest counted one happened.
 	authStreak int
 	authAt     time.Time
+	// dirty marks state that changed since the account's file was written
+	// (runtimestate.go); skipNoted that the flush already said the file was
+	// edited outside the gateway.
+	dirty     bool
+	skipNoted bool
 }
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
@@ -267,6 +272,10 @@ type Store struct {
 	// files maps each account ID to the file it was last read from or
 	// written to; a rename (a newly learned email) removes the old one.
 	files map[string]string
+	// stamps maps each account ID to its file's modification time as of the
+	// last read or write by this store: a later difference is an outside
+	// edit (editedOutsideLocked).
+	stamps map[string]time.Time
 	// quotaStopPercent (0 = off) cools an account down at this session or
 	// monthly usage percentage, before Quick itself starts refusing turns.
 	quotaStopPercent atomic.Int32
@@ -296,6 +305,7 @@ func NewStore(dir string, refreshLead time.Duration, globalProxy string) (*Store
 		runtime:     make(map[string]*accountRuntime),
 		random:      rand.Float64,
 		files:       make(map[string]string),
+		stamps:      make(map[string]time.Time),
 	}
 	s.refreshLead.Store(int64(refreshLead))
 	s.globalProxy.Store(strings.TrimSpace(globalProxy))
@@ -400,9 +410,13 @@ func (s *Store) Load() error {
 	defer s.mu.Unlock()
 	s.accounts = found.accounts
 	s.files = found.files
+	s.stamps = found.stamps
+	now := time.Now()
 	for _, a := range found.accounts {
 		if _, ok := s.runtime[a.ID]; !ok {
-			s.runtime[a.ID] = &accountRuntime{}
+			rt := &accountRuntime{}
+			rt.restore(found.state[a.ID], now)
+			s.runtime[a.ID] = rt
 		}
 	}
 	return nil
@@ -434,6 +448,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 			if _, readable := found.files[old.ID]; !readable {
 				incoming = append(incoming, old)
 				found.files[old.ID] = name
+				found.stamps[old.ID] = s.stamps[old.ID]
 			}
 		}
 	}
@@ -451,7 +466,9 @@ func (s *Store) Reload() (ReloadResult, error) {
 		old, existed := oldByID[a.ID]
 		if !existed {
 			res.Added = append(res.Added, a.ID)
-			s.runtime[a.ID] = &accountRuntime{}
+			rt := &accountRuntime{}
+			rt.restore(found.state[a.ID], time.Now())
+			s.runtime[a.ID] = rt
 		} else {
 			// Preserve newer in-memory refreshed tokens and discovered profile metadata when disk
 			// holds an older snapshot for the exact same credential identity.
@@ -502,6 +519,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 
 	s.accounts = incoming
 	s.files = found.files
+	s.stamps = found.stamps
 	res.Total = len(incoming)
 	return res, nil
 }
@@ -875,6 +893,7 @@ func (s *Store) NoteFailure(id string) {
 		now := time.Now()
 		rt.failures = decayedFailures(rt.failures, rt.failedAt, now) + 1
 		rt.failedAt = now
+		rt.dirty = true
 	}
 }
 
@@ -951,6 +970,7 @@ func (s *Store) NotePreload(id string, confirmed bool) {
 		rt.preloadMisses++
 	}
 	rt.preloadAt = now
+	rt.dirty = true
 }
 
 // QuotaDue lists enabled accounts whose quota snapshot is missing, older
@@ -1234,6 +1254,7 @@ func (s *Store) MarkCooldownWithKind(id, kind string, d time.Duration, reason st
 		if reason != "" {
 			rt.lastError = reason
 		}
+		rt.dirty = true
 	}
 }
 
@@ -1256,6 +1277,7 @@ func (s *Store) MarkRateLimited(id, reason string) time.Duration {
 	if reason != "" {
 		rt.lastError = reason
 	}
+	rt.dirty = true
 	return d
 }
 
@@ -1266,6 +1288,9 @@ func (s *Store) NoteSuccess(id string) {
 	if rt, ok := s.runtime[id]; ok {
 		rt.rateStreak = 0
 		rt.authStreak = 0
+		if rt.lastError != "" || (!time.Now().Before(rt.cooldownUntil) && rt.cooldownKind != "") {
+			rt.dirty = true
+		}
 		rt.lastError = ""
 		rt.turns++
 		if !time.Now().Before(rt.cooldownUntil) {
@@ -1304,6 +1329,7 @@ func (s *Store) NoteAuthRejected(id string) time.Duration {
 		rt.cooldownKind = CooldownAuthFailed
 	}
 	rt.lastError = "quick rejected the refreshed token"
+	rt.dirty = true
 	return d
 }
 
@@ -1318,6 +1344,7 @@ func (s *Store) ResetCooldown(id string) int {
 		}
 		if !rt.cooldownUntil.IsZero() || rt.cooldownKind != "" || rt.rateStreak > 0 {
 			cleared++
+			rt.dirty = true
 		}
 		rt.cooldownUntil = time.Time{}
 		rt.cooldownKind = ""
@@ -1531,6 +1558,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 	if rt, ok := s.runtime[id]; ok {
 		rt.quota = &qc
 		rt.turns = 0
+		rt.dirty = true
 		if kind != "" && dur > 0 {
 			until := now.Add(dur)
 			if until.After(rt.cooldownUntil) || rt.cooldownKind == kind || rt.cooldownKind == CooldownRateLimited {
@@ -1694,13 +1722,22 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 	return out, nil
 }
 
-// persistLocked writes a's file (caller holds s.mu for writing).
+// persistLocked writes a's file with the account's runtime state (caller
+// holds s.mu for writing).
 func (s *Store) persistLocked(a *Account) error {
-	name, err := writeAccountFile(s.dir, a, s.files[a.ID])
+	rt := s.runtime[a.ID]
+	name, err := writeAccountFile(s.dir, a, rt.state(time.Now()), s.files[a.ID])
 	if err != nil {
 		return err
 	}
 	s.files[a.ID] = name
+	if stamp, ok := s.fileStamp(name); ok {
+		s.stamps[a.ID] = stamp
+	}
+	if rt != nil {
+		rt.dirty = false
+		rt.skipNoted = false
+	}
 	return nil
 }
 
