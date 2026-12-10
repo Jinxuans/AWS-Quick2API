@@ -167,6 +167,124 @@ function metrics() {
   };
 }
 
+// What each account did with each model, and how the quota compares. Derived
+// from the account's position so the numbers hold still between polls.
+const USE_MODELS = ["quick-smart(high)", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
+
+function useStats(requests, errors, ttft, output) {
+  const timed = Math.max(0, requests - errors);
+  const latency = timed * (ttft + output) + errors * 900;
+  return {
+    requests, success: requests - errors, errors, rate_limited: 0,
+    stream_requests: Math.floor(requests * 0.8), tool_call_requests: Math.floor(requests * 0.5),
+    input_tokens: requests * 2300, output_tokens: requests * 650, cache_read_tokens: requests * 20000, cache_write_tokens: requests * 800,
+    total_tokens: requests * 23750, cache_hit_rate_percent: 84.2, cost_usd: Math.round(requests * 0.0042 * 1e4) / 1e4,
+    latency_ms: latency, avg_latency_ms: requests ? Math.round(latency / requests) : 0,
+    timed, ttft_ms: timed * ttft, avg_ttft_ms: timed ? ttft : 0, output_ms: timed * output, avg_output_ms: timed ? output : 0,
+    last_used_at: now() - requests * 7,
+  };
+}
+
+function limitOf(sp) {
+  const n = Number(sp.get("limit"));
+  return n > 0 ? Math.min(n, 500) : 50;
+}
+
+function matchesAccount(a, sp) {
+  const text = (sp.get("q") || "").toLowerCase();
+  if (sp.get("account_id") && sp.get("account_id") !== a.id) return false;
+  return !text || [a.email, a.display_name, a.id].some((f) => (f || "").toLowerCase().includes(text));
+}
+
+function usageAccounts(sp) {
+  const live = accounts.filter((a) => a.state === "available" && matchesAccount(a, sp));
+  const rows = live.map((a, i) => {
+    const models = USE_MODELS.slice(0, 1 + (i % 4)).map((model, k) => {
+      const requests = Math.max(3, 90 - i * 2 - k * 20 + (k === 0 ? 30 : 0));
+      return { model, ...useStats(requests, (i + k) % 5 === 0 ? 2 : 0, 700 + k * 350 + (i % 7) * 40, 2800 + k * 1100 + (i % 5) * 150) };
+    });
+    // Every third account also has requests from before per-model records existed.
+    if (i % 3 === 0) models.push({ model: "(pre-breakdown)", legacy: true, ...useStats(40 + i, 1, 0, 0), timed: 0, ttft_ms: 0, avg_ttft_ms: 0, output_ms: 0, avg_output_ms: 0, cost_usd: 0, last_used_at: 0 });
+    const total = models.reduce((s, m) => {
+      for (const key of ["requests", "success", "errors", "stream_requests", "tool_call_requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens", "cost_usd", "latency_ms", "timed", "ttft_ms", "output_ms"]) s[key] = (s[key] || 0) + m[key];
+      s.last_used_at = Math.max(s.last_used_at || 0, m.last_used_at);
+      return s;
+    }, { rate_limited: 0 });
+    total.cost_usd = Math.round(total.cost_usd * 1e4) / 1e4;
+    total.cache_hit_rate_percent = Math.round((total.cache_read_tokens / (total.input_tokens + total.cache_read_tokens + total.cache_write_tokens)) * 1000) / 10;
+    total.avg_latency_ms = Math.round(total.latency_ms / total.requests);
+    total.avg_ttft_ms = total.timed ? Math.round(total.ttft_ms / total.timed) : 0;
+    total.avg_output_ms = total.timed ? Math.round(total.output_ms / total.timed) : 0;
+    models.sort((x, y) => y.output_ms - x.output_ms);
+    return { account_id: a.id, email: a.email, display_name: a.display_name, ...total, models };
+  });
+  const sorts = { output_ms: "output_ms", requests: "requests", tokens: "total_tokens", cost: "cost_usd", errors: "errors", avg_output_ms: "avg_output_ms" };
+  const key = sorts[sp.get("sort")] || "output_ms";
+  rows.sort((x, y) => y[key] - x[key]);
+  const names = new Map();
+  for (const r of rows) for (const m of r.models) if (!m.legacy) names.set(m.model, (names.get(m.model) || 0) + m.requests);
+  return {
+    counting_since: now() - 86400 * 9, breakdown_since: now() - 86400 * 3,
+    total: rows.length, models: [...names].sort((x, y) => y[1] - x[1]).map(([m]) => m),
+    accounts: rows.slice(0, limitOf(sp)),
+  };
+}
+
+function reconKind(i, scale) {
+  const windows = (i * 3 + scale) % 7;
+  if (windows === 0) return { windows: 0, units: 0, outside_windows: i % 5 === 0 ? 1 : 0, outside_units: i % 5 === 0 ? 4 : 0, requests: 0, timed: 0, output_sec: 0, latency_sec: 0, tokens: 0, output_sec_per_unit: 0, latency_sec_per_unit: 0, tokens_per_unit: 0, enough: false };
+  const units = windows * (6 + (i % 4));
+  const perUnit = 0.8 + ((i % 9) - 4) * 0.025 + (i % 17 === 0 ? 0.7 : 0);
+  const outputSec = Math.round(units * perUnit * 100) / 100;
+  const latencySec = Math.round(outputSec * (1.35 + (i % 6) * 0.08) * 100) / 100;
+  const tokens = Math.round(units * (21000 + (i % 8) * 1900));
+  const enough = windows >= 3;
+  const recent = Array.from({ length: Math.min(windows, 4) }, (_, w) => ({
+    from: now() - (w + 1) * 5400, to: now() - w * 5400 - 120, units: 6 + (w % 4), requests: 3 + w,
+    output_sec: Math.round((6 + (w % 4)) * perUnit * 100) / 100, latency_sec: Math.round((6 + (w % 4)) * perUnit * 1.4 * 100) / 100,
+    ...(w % 2 === 0 ? { model: USE_MODELS[(i + w) % 2] } : {}),
+  })).reverse();
+  return {
+    windows, units, outside_windows: i % 5 === 0 ? 1 : 0, outside_units: i % 5 === 0 ? 4 : 0, requests: windows * 4, timed: windows * 4,
+    output_sec: outputSec, latency_sec: latencySec, tokens, output_sec_per_unit: Math.round(perUnit * 100) / 100, latency_sec_per_unit: Math.round((latencySec / units) * 100) / 100, tokens_per_unit: Math.round(tokens / units), enough,
+    ...(enough ? { ratio_to_median: Math.round((perUnit / 0.8) * 100) / 100 } : {}),
+    models: [{ model: USE_MODELS[i % 2], windows: Math.max(1, windows - 1), units: Math.max(6, units - 6), output_sec: outputSec, output_sec_per_unit: Math.round(perUnit * 100) / 100 }],
+    recent,
+  };
+}
+
+function reconSummary(kinds) {
+  const live = kinds.filter((k) => k.windows > 0);
+  const enough = live.filter((k) => k.enough);
+  const spread = (vals) => {
+    const s = [...vals].sort((x, y) => x - y);
+    const at = (f) => (s.length ? s[Math.min(s.length - 1, Math.floor(f * s.length))] : 0);
+    return { median: at(0.5), p25: at(0.25), p75: at(0.75) };
+  };
+  const sum = (key) => live.reduce((s, k) => s + k[key], 0);
+  const units = sum("units");
+  return {
+    accounts: live.length, enough: enough.length, windows: sum("windows"), units, outside_windows: kinds.reduce((s, k) => s + k.outside_windows, 0), outside_units: kinds.reduce((s, k) => s + k.outside_units, 0),
+    output: spread(enough.map((k) => k.output_sec_per_unit)), latency: spread(enough.map((k) => k.latency_sec_per_unit)), tokens: spread(enough.map((k) => k.tokens_per_unit)),
+    output_sec: Math.round(sum("output_sec") * 100) / 100, output_sec_per_unit: units ? Math.round((sum("output_sec") / units) * 100) / 100 : 0,
+  };
+}
+
+function usageReconcile(sp) {
+  const all = accounts.filter((a) => a.state === "available").map((a, i) => ({ account_id: a.id, email: a.email, display_name: a.display_name, monthly: reconKind(i, 1), session: reconKind(i, 4) }));
+  const modelRow = (model, k) => ({ accounts: 3 + k, windows: 9 + k * 4, units: 70 + k * 31, output_sec_per_unit: Math.round((0.62 + k * 0.17 + (model.includes("high") ? 0.2 : 0)) * 100) / 100, latency_sec_per_unit: Math.round((0.95 + k * 0.25) * 100) / 100 });
+  const models = USE_MODELS.map((model, k) => ({ model, monthly: modelRow(model, k), session: modelRow(model, k) }));
+  const rows = all.filter((a) => matchesAccount(a, sp));
+  const sorts = { units: (a) => a.monthly.units, ratio: (a) => a.monthly.output_sec_per_unit, windows: (a) => a.monthly.windows, outside: (a) => a.monthly.outside_units };
+  const by = sorts[sp.get("sort")] || sorts.units;
+  rows.sort((x, y) => by(y) - by(x));
+  return {
+    counting_since: now() - 86400 * 9, min_windows: 3,
+    monthly: reconSummary(all.map((a) => a.monthly)), session: reconSummary(all.map((a) => a.session)),
+    models, total: rows.length, accounts: rows.slice(0, limitOf(sp)),
+  };
+}
+
 const logs = [];
 const tags = ["chat", "admin", "quick", "auth", "warm"];
 for (let i = 1; i <= 240; i++) {
@@ -372,6 +490,8 @@ const server = http.createServer(async (req, res) => {
   if (p === "/admin/reload") return json(res, 200, { status: "ok", reload: { total: accounts.length, enabled: accounts.length - 2 } });
   if (p === "/admin/metrics") return json(res, 200, metrics());
   if (p === "/admin/metrics/reset") return json(res, 200, { status: "ok" });
+  if (p === "/admin/usage/accounts") return json(res, 200, usageAccounts(url.searchParams));
+  if (p === "/admin/usage/reconcile") return json(res, 200, usageReconcile(url.searchParams));
   if (p === "/admin/logs") {
     const since = Number(url.searchParams.get("since")) || 0;
     const entries = logs.filter((l) => l.seq > since);

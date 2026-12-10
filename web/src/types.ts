@@ -307,3 +307,143 @@ export interface SearchResponse {
   content_days: number;
   elapsed_ms: number;
 }
+
+/** What an account, or an account's use of one model, did (/admin/usage/accounts). */
+export interface UseStats {
+  requests: number;
+  success: number;
+  errors: number;
+  rate_limited: number;
+  stream_requests: number;
+  tool_call_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  cache_hit_rate_percent: number;
+  /** Zero for the pre-breakdown row: those requests were counted without a price. */
+  cost_usd: number;
+  /** Request to end of reply, all requests. */
+  latency_ms: number;
+  avg_latency_ms: number;
+  /** Requests that produced output; ttft_ms and output_ms are the two parts of their time. */
+  timed: number;
+  ttft_ms: number;
+  avg_ttft_ms: number;
+  output_ms: number;
+  avg_output_ms: number;
+  last_used_at: number;
+}
+
+export interface ModelUse extends UseStats {
+  /** What the account did before per-model records existed: no model, no cost, no time split. */
+  legacy?: boolean;
+  model: string;
+}
+
+export interface AccountUseRow extends UseStats {
+  account_id: string;
+  email?: string;
+  display_name?: string;
+  models: ModelUse[];
+}
+
+export interface AccountUseResponse {
+  counting_since: number;
+  /** Zero until the first request; later than counting_since after an upgrade. */
+  breakdown_since: number;
+  total: number;
+  models: string[];
+  accounts: AccountUseRow[];
+}
+
+/** /admin/usage/reconcile: quota readings against traffic. */
+export interface ReconcileModel {
+  model: string;
+  windows: number;
+  units: number;
+  output_sec: number;
+  output_sec_per_unit: number;
+}
+
+export interface ReconcileWindow {
+  from: number;
+  to: number;
+  units: number;
+  requests: number;
+  output_sec: number;
+  latency_sec: number;
+  model?: string;
+}
+
+export interface ReconcileKind {
+  windows: number;
+  units: number;
+  outside_windows: number;
+  outside_units: number;
+  requests: number;
+  timed: number;
+  output_sec: number;
+  latency_sec: number;
+  tokens: number;
+  output_sec_per_unit: number;
+  latency_sec_per_unit: number;
+  tokens_per_unit: number;
+  enough: boolean;
+  ratio_to_median?: number;
+  models?: ReconcileModel[];
+  recent?: ReconcileWindow[];
+}
+
+export interface ReconcileAccountRow {
+  account_id: string;
+  email?: string;
+  display_name?: string;
+  monthly: ReconcileKind;
+  session: ReconcileKind;
+}
+
+export interface Spread {
+  median: number;
+  p25: number;
+  p75: number;
+}
+
+export interface ReconcileSummary {
+  accounts: number;
+  enough: number;
+  windows: number;
+  units: number;
+  outside_windows: number;
+  outside_units: number;
+  output: Spread;
+  latency: Spread;
+  tokens: Spread;
+  output_sec: number;
+  output_sec_per_unit: number;
+}
+
+export interface ReconcileModelKind {
+  accounts: number;
+  windows: number;
+  units: number;
+  output_sec_per_unit: number;
+  latency_sec_per_unit: number;
+}
+
+export interface ReconcileModelRow {
+  model: string;
+  monthly: ReconcileModelKind;
+  session: ReconcileModelKind;
+}
+
+export interface ReconcileResponse {
+  counting_since: number;
+  min_windows: number;
+  monthly: ReconcileSummary;
+  session: ReconcileSummary;
+  models: ReconcileModelRow[];
+  total: number;
+  accounts: ReconcileAccountRow[];
+}

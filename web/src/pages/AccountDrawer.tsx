@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errMessage } from "../api";
 import { useApp, usePoll } from "../store";
-import type { Account, Metrics } from "../types";
+import type { Account, AccountUseResponse, Metrics, ReconcileResponse } from "../types";
 import {
-  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtNum, formatPlan, pct, shortAccountId,
+  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtMs, fmtNum, formatPlan, pct, shortAccountId,
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Meter, StateBadge, useNow } from "../components/ui";
@@ -23,6 +23,8 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const { toast, confirm } = useApp();
   const detail = usePoll((signal) => api<{ account: Account }>("/admin/accounts/detail?id=" + encodeURIComponent(id), { signal }).then((r) => r.account), [id]);
   const usage = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
+  const byModel = usePoll((signal) => api<AccountUseResponse>("/admin/usage/accounts?limit=1&account_id=" + encodeURIComponent(id), { signal }).then((r) => r.accounts[0] ?? null), [id]);
+  const recon = usePoll((signal) => api<ReconcileResponse>("/admin/usage/reconcile?limit=1&account_id=" + encodeURIComponent(id), { signal }).then((r) => ({ min: r.min_windows, row: r.accounts[0] ?? null })), [id]);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [busy, setBusy] = useState("");
   const [proxyOpen, setProxyOpen] = useState(false);
@@ -175,6 +177,40 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
             <dt>统计以来</dt>
             <dd>{mine ? `${fmtNum(mine.requests)} 次 · ${fmtCompact(mine.total_tokens)} tok · 平均 ${fmtLatency(mine.avg_latency_ms)}${mine.errors ? ` · 失败 ${mine.errors}` : ""}` : "没有请求"}</dd>
           </dl>
+        </section>
+
+        <section>
+          <h3 className="section-title">模型用量</h3>
+          {!byModel.data ? (
+            <p className="field-hint">{byModel.error || (byModel.loading ? "读取中…" : "还没有按模型的记录。")}</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data subtable" aria-label="这个账号各模型的用量">
+                <thead>
+                  <tr><th>模型</th><th className="num">请求</th><th className="num" title="悬停看输入、输出和缓存读">Token</th><th className="num">成本</th><th className="num" title="从第一个字到回复结束的平均时间；悬停看首字延迟">平均输出</th><th className="num">输出合计</th></tr>
+                </thead>
+                <tbody>
+                  {byModel.data.models.map((m) => (
+                    <tr key={m.model}>
+                      <td className="mono cell-main">{m.legacy ? <span className="t-muted" title="按模型记录上线前处理的请求，只有合计，没有模型、成本和耗时拆分。">升级前累计</span> : m.model}</td>
+                      <td className="num mono">{fmtNum(m.requests)}</td>
+                      <td className="num mono" title={`输入 ${fmtNum(m.input_tokens)} · 输出 ${fmtNum(m.output_tokens)} · 缓存读 ${fmtNum(m.cache_read_tokens)}`}>{fmtCompact(m.total_tokens)}</td>
+                      <td className="num mono">{m.cost_usd > 0 ? "$" + m.cost_usd.toFixed(4) : "--"}</td>
+                      <td className="num mono" title={`首字延迟 ${fmtLatency(m.avg_ttft_ms)}`}>{fmtLatency(m.avg_output_ms)}</td>
+                      <td className="num mono">{fmtMs(m.output_ms)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {recon.data?.row && recon.data.row.monthly.windows > 0 && (
+            <p className="field-hint" style={{ marginTop: 8 }}>
+              月度配额对照：{fmtNum(recon.data.row.monthly.windows)} 个窗口用掉 {fmtNum(recon.data.row.monthly.units)} 单位，每单位约 {recon.data.row.monthly.output_sec_per_unit.toFixed(2)} 秒输出
+              {recon.data.row.monthly.enough && recon.data.row.monthly.ratio_to_median ? `（对中位数 ×${recon.data.row.monthly.ratio_to_median.toFixed(2)}）` : `（窗口不足 ${recon.data.min} 个，暂不比较）`}
+              {recon.data.row.monthly.outside_units > 0 ? `；另有 ${fmtNum(recon.data.row.monthly.outside_units)} 单位不是经本网关用掉的` : ""}。
+            </p>
+          )}
         </section>
 
         <section>

@@ -4,13 +4,17 @@ import { useApp, usePoll } from "../store";
 import type { Metrics } from "../types";
 import { fmtCompact, fmtDateTime, fmtDuration, fmtLatency, fmtNum, shortAccountId } from "../format";
 import { Link } from "react-router-dom";
-import { Button, Empty, ErrorLine } from "../components/ui";
+import { Button, Empty, ErrorLine, Segmented } from "../components/ui";
+import { UsageByAccount, UsageReconcile } from "./UsageAccounts";
+
+type View = "overview" | "accounts" | "reconcile";
 
 export function Usage() {
   const { toast, confirm } = useApp();
   const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
   const m = metrics.data;
   const [allAccounts, setAllAccounts] = useState(false);
+  const [view, setView] = useState<View>("overview");
 
   const reset = async () => {
     const ok = await confirm({ title: "重置统计", body: "清空请求数、Token、模型与账号用量统计、趋势图和最近请求，并从现在重新计。不影响账号与配置。", confirmLabel: "重置", danger: true });
@@ -45,6 +49,20 @@ export function Usage() {
         <Cell label="缓存读 / 写" value={`${fmtCompact(t.cache_read_tokens)} / ${fmtCompact(t.cache_write_tokens)}`} sub={`命中率 ${t.total_tokens ? t.cache_hit_rate_percent.toFixed(1) + "%" : "--"}`} />
         <Cell label="平均耗时" value={fmtLatency(t.avg_latency_ms)} sub={t.cost_usd > 0 ? `成本 $${t.cost_usd.toFixed(4)}` : `限流 ${fmtNum(t.rate_limited)} 次`} />
       </section>
+      <div className="btn-row">
+        <Segmented<View>
+          label="统计视图"
+          value={view}
+          onChange={setView}
+          options={[
+            { value: "overview", label: "总览" },
+            { value: "accounts", label: "账号 × 模型", title: "每个账号用了哪些模型，以及模型输出的耗时" },
+            { value: "reconcile", label: "配额对照", title: "Quick 的配额消耗和耗时是否对得上" },
+          ]}
+        />
+      </div>
+
+      {view === "overview" && (<>
 
       <section className="card" aria-labelledby="by-model">
         <div className="card-head"><div><h2 className="card-title" id="by-model">按模型</h2><p className="card-desc">{m.by_model.length} 个模型</p></div></div>
@@ -99,6 +117,9 @@ export function Usage() {
           </div>
         )}
       </section>
+      </>)}
+      {view === "accounts" && <UsageByAccount />}
+      {view === "reconcile" && <UsageReconcile />}
 
     </>
   );

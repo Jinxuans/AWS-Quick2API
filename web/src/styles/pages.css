@@ -81,6 +81,20 @@ button.legend-item:hover { background: var(--hover); }
 .toolbar .select.sm { width: auto; min-width: 120px; }
 .toolbar-meta { margin-left: auto; font-size: 12px; color: var(--text-3); }
 
+/* Expandable rows: an account opens into its models or windows. */
+.expander { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 4px 2px 0; border: 0; border-radius: var(--radius); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.expander:hover .cell-main { text-decoration: underline; text-decoration-color: var(--border-2); text-underline-offset: 3px; }
+.expander .chev { flex: none; color: var(--text-3); transition: transform var(--dur-fast) var(--ease); }
+.expander[aria-expanded="true"] .chev { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .expander .chev { transition: none; } }
+table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 1px solid var(--border); }
+.subcell .subgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0 24px; padding: 4px 16px 10px 36px; }
+.subcell > .subtable { margin: 0; }
+.subtable th { background: transparent; }
+.subtable td, .subtable th { padding-top: 6px; padding-bottom: 6px; }
+.subtable tbody tr:last-child td { border-bottom: 0; }
+.subcell > .subtable th:first-child, .subcell > .subtable td:first-child { padding-left: 36px; }
+
 .select-banner { padding: 8px 16px; font-size: 13px; background: var(--primary-8); color: var(--text); border-bottom: 1px solid var(--border); }
 
 .accounts-table .acct-name { max-width: 300px; }
