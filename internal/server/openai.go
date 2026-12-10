@@ -84,6 +84,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.applyReplyCache(cfg)
 	s.update.restart = make(chan struct{})
 	s.setConcurrency(cfg.MaxConcurrentTurn)
+	store.SetQuotaObserver(s.observeQuota)
 	uiHandler := webui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -110,6 +111,8 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/status", s.withAdminAuth(s.handleAdminStatus))
 	s.mux.HandleFunc("/admin/metrics", s.withAdminAuth(s.handleAdminMetrics))
 	s.mux.HandleFunc("/admin/metrics/reset", s.withAdminAuth(s.handleAdminMetricsReset))
+	s.mux.HandleFunc("/admin/usage/accounts", s.withAdminAuth(s.handleAdminUsageAccounts))
+	s.mux.HandleFunc("/admin/usage/reconcile", s.withAdminAuth(s.handleAdminUsageReconcile))
 	s.mux.HandleFunc("/admin/logs", s.withAdminAuth(s.handleAdminLogs))
 	s.mux.HandleFunc("/admin/logs/clear", s.withAdminAuth(s.handleAdminLogsClear))
 	s.mux.HandleFunc("/admin/logs/export", s.withAdminAuth(s.handleAdminLogsExport))
