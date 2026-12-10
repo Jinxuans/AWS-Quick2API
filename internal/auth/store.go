@@ -288,6 +288,8 @@ type Store struct {
 	// preloadHalfLife (a time.Duration; 0 = off) is how fast first-turn
 	// misses are forgiven: SetPreloadHalfLife.
 	preloadHalfLife atomic.Int64
+	// quotaObserver is told about each quota reading (SetQuotaObserver).
+	quotaObserver atomic.Pointer[QuotaObserver]
 }
 
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
@@ -1511,6 +1513,20 @@ func (s *Store) globalProxyURL() string {
 	return proxyURL
 }
 
+// QuotaObserver is told about every quota reading UpdateQuota records for an
+// account the store holds, with the reading as stored. It runs on the
+// caller's goroutine with no store lock held.
+type QuotaObserver func(id string, q QuotaInfo)
+
+// SetQuotaObserver sets the observer; nil removes it.
+func (s *Store) SetQuotaObserver(obs QuotaObserver) {
+	if obs == nil {
+		s.quotaObserver.Store(nil)
+		return
+	}
+	s.quotaObserver.Store(&obs)
+}
+
 // UpdateQuota records the latest Quick profile/usage snapshot and proactively applies
 // quota-appropriate cooldowns when monthly, session, or free-trial limits are exhausted,
 // or when monthly/session usage reaches the configured quota stop percentage.
@@ -1571,9 +1587,17 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		reason = quotaCooldownReason("session", qc.SessionUsed, qc.SessionLimit, sessionFull, stop)
 	}
 
+	known := false
+	// Runs after the lock is released: the observer may take its own locks.
+	defer func() {
+		if obs := s.quotaObserver.Load(); known && obs != nil {
+			(*obs)(id, qc)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if rt, ok := s.runtime[id]; ok {
+		known = true
 		rt.quota = &qc
 		rt.turns = 0
 		rt.dirty = true

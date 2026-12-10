@@ -178,14 +178,22 @@ type Metrics struct {
 	since       time.Time
 	activeTurns atomic.Int64
 
-	mu           sync.RWMutex
-	total        modelAgg
-	totalRL      int64
-	byModel      map[string]*modelAgg
-	byAccount    map[string]*accountAgg
-	hourly       map[int64]*hourAgg
-	recent       []RequestRecord
-	recentMaxCap int
+	mu        sync.RWMutex
+	total     modelAgg
+	totalRL   int64
+	byModel   map[string]*modelAgg
+	byAccount map[string]*accountAgg
+	// byAccountModel breaks the account's traffic down by model
+	// (accountmodel.go); recon holds what is learned from comparing it with
+	// the account's quota readings (reconcile.go). amSince is when the
+	// breakdown began, which can be later than the totals: statistics saved
+	// by an older version have none.
+	byAccountModel map[string]map[string]*aggState
+	amSince        int64
+	recon          map[string]*accountRecon
+	hourly         map[int64]*hourAgg
+	recent         []RequestRecord
+	recentMaxCap   int
 	// dirty marks changes not yet saved; saveMu serializes saves.
 	dirty  bool
 	saveMu sync.Mutex
@@ -194,13 +202,15 @@ type Metrics struct {
 // NewMetrics creates a new in-memory telemetry collector.
 func NewMetrics() *Metrics {
 	return &Metrics{
-		startedAt:    time.Now(),
-		since:        time.Now(),
-		byModel:      make(map[string]*modelAgg),
-		byAccount:    make(map[string]*accountAgg),
-		hourly:       make(map[int64]*hourAgg),
-		recent:       make([]RequestRecord, 0, 50),
-		recentMaxCap: 50,
+		startedAt:      time.Now(),
+		since:          time.Now(),
+		byModel:        make(map[string]*modelAgg),
+		byAccount:      make(map[string]*accountAgg),
+		byAccountModel: make(map[string]map[string]*aggState),
+		recon:          make(map[string]*accountRecon),
+		hourly:         make(map[int64]*hourAgg),
+		recent:         make([]RequestRecord, 0, 50),
+		recentMaxCap:   50,
 	}
 }
 
@@ -315,6 +325,7 @@ func (m *Metrics) Record(rec RequestRecord) {
 		if rec.Timestamp > aa.lastUsedAt {
 			aa.lastUsedAt = rec.Timestamp
 		}
+		m.recordAccountModelLocked(rec, isSuccess, isRL)
 	}
 
 	hourKey := time.Unix(rec.Timestamp, 0).Truncate(time.Hour).Unix()
@@ -476,6 +487,9 @@ func (m *Metrics) Reset() {
 	m.totalRL = 0
 	m.byModel = make(map[string]*modelAgg)
 	m.byAccount = make(map[string]*accountAgg)
+	m.byAccountModel = make(map[string]map[string]*aggState)
+	m.amSince = 0
+	m.recon = make(map[string]*accountRecon)
 	m.hourly = make(map[int64]*hourAgg)
 	m.recent = m.recent[:0]
 }

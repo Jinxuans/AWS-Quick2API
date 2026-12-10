@@ -42,6 +42,12 @@ type aggState struct {
 	ReplyCacheHits   int64   `json:"reply_cache_hits,omitempty"`
 	WarmSpareHits    int64   `json:"warm_spare_hits,omitempty"`
 	LastUsedAt       int64   `json:"last_used_at,omitempty"`
+	// Time of the requests that produced output (account-by-model rows
+	// only): Timed of them, TTFTMs until the first output and OutputMs from
+	// there to the end of the reply.
+	Timed    int64 `json:"timed,omitempty"`
+	TTFTMs   int64 `json:"ttft_ms,omitempty"`
+	OutputMs int64 `json:"output_ms,omitempty"`
 }
 
 type hourState struct {
@@ -64,6 +70,11 @@ type usageState struct {
 	ByAccount        map[string]aggState `json:"by_account"`
 	Hourly           []hourState         `json:"hourly"`
 	Recent           []RequestRecord     `json:"recent"`
+	// Added with the account-by-model breakdown: files saved before it have
+	// none of these, and load as an empty breakdown.
+	ByAccountModel    map[string]map[string]aggState `json:"by_account_model,omitempty"`
+	AccountModelSince int64                          `json:"account_model_since,omitempty"`
+	Reconcile         json.RawMessage                `json:"reconcile,omitempty"`
 }
 
 func (a *modelAgg) state() aggState {
@@ -137,6 +148,21 @@ func (m *Metrics) Save(path string) error {
 	for id, a := range m.byAccount {
 		st.ByAccount[id] = a.state()
 	}
+	st.AccountModelSince = m.amSince
+	if len(m.byAccountModel) > 0 {
+		st.ByAccountModel = make(map[string]map[string]aggState, len(m.byAccountModel))
+		for id, models := range m.byAccountModel {
+			copied := make(map[string]aggState, len(models))
+			for name, a := range models {
+				copied[name] = *a
+			}
+			st.ByAccountModel[id] = copied
+		}
+	}
+	if len(m.recon) > 0 {
+		// Marshaled here, under the lock, because the windows keep changing.
+		st.Reconcile, _ = json.Marshal(m.recon)
+	}
 	for _, h := range m.hourly {
 		st.Hourly = append(st.Hourly, hourState{
 			HourUnix: h.hourUnix, Requests: h.requests, Errors: h.errors,
@@ -195,6 +221,24 @@ func (m *Metrics) Load(path string) (loaded bool, err error) {
 	for id, a := range st.ByAccount {
 		m.byAccount[id] = a.account()
 	}
+	m.byAccountModel = make(map[string]map[string]*aggState, len(st.ByAccountModel))
+	for id, models := range st.ByAccountModel {
+		loaded := make(map[string]*aggState, len(models))
+		for name, a := range models {
+			a := a
+			loaded[name] = &a
+		}
+		m.byAccountModel[id] = loaded
+	}
+	m.amSince = st.AccountModelSince
+	// The comparison is derived data: a file it cannot be read from only
+	// restarts it.
+	m.recon = make(map[string]*accountRecon)
+	if len(st.Reconcile) > 0 {
+		if err := json.Unmarshal(st.Reconcile, &m.recon); err != nil || m.recon == nil {
+			m.recon = make(map[string]*accountRecon)
+		}
+	}
 	m.hourly = make(map[int64]*hourAgg, len(st.Hourly))
 	for _, h := range st.Hourly {
 		if h.HourUnix < cutoff {
@@ -223,6 +267,18 @@ func (m *Metrics) DropAccountsExcept(keep map[string]bool) {
 	for id := range m.byAccount {
 		if !keep[id] {
 			delete(m.byAccount, id)
+			m.dirty = true
+		}
+	}
+	for id := range m.byAccountModel {
+		if !keep[id] {
+			delete(m.byAccountModel, id)
+			m.dirty = true
+		}
+	}
+	for id := range m.recon {
+		if !keep[id] {
+			delete(m.recon, id)
 			m.dirty = true
 		}
 	}
