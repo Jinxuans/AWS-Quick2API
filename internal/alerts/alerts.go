@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,20 +27,30 @@ const (
 	Slack    Kind = "slack"
 )
 
-// ParseKind accepts the alert_webhook_format values; "" is generic.
-func ParseKind(v string) (Kind, bool) {
-	switch Kind(v) {
-	case "", Generic:
-		return Generic, true
-	case Feishu, Dingtalk, Wecom, Slack:
-		return Kind(v), true
+// kindHosts are the hosts of the chat bots whose message shapes Kind names.
+var kindHosts = map[string]Kind{
+	"open.feishu.cn":      Feishu,
+	"open.larksuite.com":  Feishu,
+	"oapi.dingtalk.com":   Dingtalk,
+	"qyapi.weixin.qq.com": Wecom,
+	"hooks.slack.com":     Slack,
+}
+
+// KindFor is the message shape a webhook URL takes: the chat bot its host
+// belongs to, else Generic.
+func KindFor(webhook string) Kind {
+	if u, err := url.Parse(webhook); err == nil {
+		if kind, ok := kindHosts[strings.ToLower(u.Hostname())]; ok {
+			return kind
+		}
 	}
-	return "", false
+	return Generic
 }
 
 // Config configures the notifier.
 type Config struct {
-	URL  string
+	URL string
+	// Kind is the message shape; "" takes KindFor(URL).
 	Kind Kind
 	// MinInterval suppresses a repeat of the same dedupe key; <= 0 sends
 	// every event.
@@ -82,7 +94,7 @@ func New(cfg Config) *Notifier {
 	}
 	kind := cfg.Kind
 	if kind == "" {
-		kind = Generic
+		kind = KindFor(cfg.URL)
 	}
 	return &Notifier{
 		url:         cfg.URL,
@@ -112,7 +124,7 @@ func (n *Notifier) NotifyKeyed(key, event, severity, message string, details map
 }
 
 // NotifyKeyedEvery is NotifyKeyed with an explicit repeat interval, for an
-// event whose own slow cadence must not depend on alert_min_interval_sec.
+// event whose own slow cadence must not depend on Config.MinInterval.
 func (n *Notifier) NotifyKeyedEvery(key, event, severity, message string, details map[string]any, every time.Duration) {
 	if n == nil {
 		return

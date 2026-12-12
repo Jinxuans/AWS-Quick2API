@@ -27,7 +27,7 @@ func TestStallBeforeOutputRetriedOnAnotherAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := newGatewayStub(t)
 			srv := newAccountsServer(t, stub.srv.URL, tc.accounts...)
-			srv.conf().RequestTimeoutSec = tc.timeoutSec
+			srv.requestTimeout = time.Duration(tc.timeoutSec) * time.Second
 			srv.manager.SetStreamIdleTimeout(300 * time.Millisecond)
 			var users atomic.Int32
 			stub.onUser = func(ws *websocket.Conn, payload map[string]any) {

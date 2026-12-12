@@ -51,7 +51,14 @@ type Server struct {
 	oauthTenantBase string
 	served          servedModels      // model Quick last reported per region and agent mode
 	skillOps        busyAccounts      // accounts with a built-in skill action running
-	skillSweep      *cloudSkillsQueue // worked only while cloud_skills_auto_disable is on
+	skillSweep      *cloudSkillsQueue // accounts whose built-in skills are to be switched off
+	// keepAlive is how often a stream that waits on Quick sends an SSE
+	// comment (0: never), maxBody the largest request body and
+	// requestTimeout the longest a request below effort max runs (limits.go);
+	// tests shorten them.
+	keepAlive      time.Duration
+	maxBody        int64
+	requestTimeout time.Duration
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
@@ -107,15 +114,18 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		responses:  newResponseStore(),
 		configPath: "config.yaml",
 		prom:       newPromMetrics(),
+		keepAlive:  sseKeepAlive,
+		maxBody:    maxBodyBytes,
+
+		requestTimeout: requestTimeout,
 	}
 	s.alerts = alerts.New(alerts.Config{
 		URL:         cfg.AlertWebhookURL,
-		Kind:        alerts.Kind(cfg.AlertWebhookFormat),
-		MinInterval: time.Duration(cfg.AlertMinIntervalSec) * time.Second,
+		MinInterval: alertMinInterval,
 		OnSent:      s.prom.countAlert,
 	})
 	s.cfg.Store(&cfg)
-	s.applyReplyCache(cfg)
+	s.replies.SetConfig(replyCacheConfig)
 	s.update.restart = make(chan struct{})
 	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
 	s.setConcurrency(cfg.MaxConcurrentTurn)
@@ -232,17 +242,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		setConsoleSecurityHeaders(w)
 	}
 	if !strings.HasPrefix(r.URL.Path, "/admin") {
-		origin, ok := s.corsOrigin(r)
-		if ok {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, openai-beta")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Request-Id")
-		}
-		if origin != "*" {
-			// The answer depends on the request's Origin.
-			w.Header().Add("Vary", "Origin")
-		}
+		// Any browser origin may call the API: it is the API key that
+		// authorizes a request, and no cookie does.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, openai-beta")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Request-Id")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -276,26 +281,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(ctx)
 	}
 	s.mux.ServeHTTP(w, r)
-}
-
-// corsOrigin is the Access-Control-Allow-Origin a /v1 response carries:
-// "*" when cors_allowed_origins is empty or lists "*", else the request's
-// Origin when it is listed.
-func (s *Server) corsOrigin(r *http.Request) (string, bool) {
-	allowed := s.conf().CORSAllowedOrigins
-	if len(allowed) == 0 {
-		return "*", true
-	}
-	origin := r.Header.Get("Origin")
-	for _, a := range allowed {
-		if a == "*" {
-			return "*", true
-		}
-		if origin != "" && strings.EqualFold(a, origin) {
-			return origin, true
-		}
-	}
-	return "", false
 }
 
 func extractBearer(hdr string) string {
@@ -363,11 +348,9 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		// "off", "errors" or "all"; text is readable only with admin_session.
 		"request_log_content": s.contentLogMode(),
 		"admin_session":       s.isAdminSession(r),
-		// Accounts are swept in the background; see StartCloudSkillsSweeper.
-		"cloud_skills_auto_disable": s.conf().CloudSkillsAutoDisable,
-		"upstream":                  s.health.Report(),
-		"served_models":             s.served.snapshot(),
-		"capacity":                  s.store.Capacity(time.Now()),
+		"upstream":            s.health.Report(),
+		"served_models":       s.served.snapshot(),
+		"capacity":            s.store.Capacity(time.Now()),
 	}
 	if r.URL.Query().Get("usage") == "1" {
 		usages := map[string]any{}
@@ -411,6 +394,16 @@ func (s *Server) contentLogMode() string {
 		return config.ContentOff
 	}
 	return s.conf().ContentLogMode()
+}
+
+// contentDays is how many days recorded conversation text is kept: the
+// fixed retention, or log_retention_days when that is shorter.
+func (s *Server) contentDays() int {
+	days := config.ContentRetentionDays
+	if logDays := s.conf().LogRetentionDays; logDays > 0 && logDays < days {
+		days = logDays
+	}
+	return days
 }
 
 func (s *Server) isAdminSession(r *http.Request) bool {
@@ -486,7 +479,7 @@ func (s *Server) handleAdminRequestDetail(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if s.convlog == nil {
-		writeOpenAIError(w, http.StatusNotFound, "request_log_disabled", "invalid_request_error", "Request logging is off (request_log=false).")
+		writeOpenAIError(w, http.StatusNotFound, "request_log_disabled", "invalid_request_error", "The request log is not available.")
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("id"))

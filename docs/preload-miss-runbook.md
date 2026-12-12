@@ -1,5 +1,7 @@
 # 技能预加载失败排查手册
 
+> v1.6.0 起，第 5 节回放实例用到的调参项（`max_connections_per_account`、`session_ttl_sec`、`dormant_ttl_sec`、`warm_spare_sec`、`quota_stop_percent`、`cloud_skills_auto_disable` 等）已停用，写了也不生效，其中 `cloud_skills_auto_disable: false` 会让启动失败。需要这些条件复现时，用 v1.5.x 的程序。固定的行为见 README「固定行为」。
+
 配套文档：[`preload-miss-investigation.md`](preload-miss-investigation.md)（原因、证据和实验记录）。本文只写“遇到问题怎么查、怎么验证”，所有结论的依据和样本量在那份文档里，引用写成“调查 §N”。
 
 时间一律 +08:00。账号在文档里只写简称，不写邮箱和完整 ID。

@@ -1,5 +1,7 @@
 # 设备工具技能预加载（`preload_skills`）验证记录
 
+> 文中的 `max_connections_per_account`、`dormant_ttl_sec` 从 v1.6.0 起已停用（固定为 5 条连接、30 分钟），见 README「固定行为」。本文保留当时的写法。
+
 - 日期：2026-11-24（CST）
 - 目的：确认两个可选的 `user_message` 字段能否减少带工具会话里的失败与绕路：`pre_approved_tools`（预批准工具）和 `preload_skills`（预加载技能）。
 - 结论：

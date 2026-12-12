@@ -13,7 +13,7 @@ import (
 func TestKeyUsageBucketsCSVAndTotals(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		gatewayFrame(ws, "text_delta", map[string]any{"delta": "ok"})
 		gatewayFrame(ws, "turn_usage", map[string]any{

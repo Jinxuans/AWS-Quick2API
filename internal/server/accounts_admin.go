@@ -68,9 +68,6 @@ func accountState(st auth.AccountStatus) string {
 type accountRow struct {
 	auth.AccountStatus
 	State string `json:"state"`
-	// Cohort is the account's experiment cohort, "exp" or "ctl"
-	// (experiment_percent).
-	Cohort string `json:"cohort"`
 }
 
 func (s *Server) newAccountRow(st auth.AccountStatus, slim bool) accountRow {
@@ -79,7 +76,7 @@ func (s *Server) newAccountRow(st auth.AccountStatus, slim bool) accountRow {
 		st.CloudSkills = nil
 		st.Outposts = nil
 	}
-	return accountRow{AccountStatus: st, State: accountState(st), Cohort: s.manager.Cohort(st.ID)}
+	return accountRow{AccountStatus: st, State: accountState(st)}
 }
 
 // accountFilter selects accounts by free text, state, region and tag. Empty
@@ -614,12 +611,11 @@ func (s *Server) handleAdminInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	bi := buildinfo.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":                   bi.Version,
-		"commit":                    bi.Commit,
-		"request_log":               s.convlog != nil,
-		"request_log_content":       s.contentLogMode(),
-		"request_log_content_days":  s.conf().RequestLogContentDays,
-		"admin_session":             s.isAdminSession(r),
-		"cloud_skills_auto_disable": s.conf().CloudSkillsAutoDisable,
+		"version":                  bi.Version,
+		"commit":                   bi.Commit,
+		"request_log":              s.convlog != nil,
+		"request_log_content":      s.contentLogMode(),
+		"request_log_content_days": s.contentDays(),
+		"admin_session":            s.isAdminSession(r),
 	})
 }

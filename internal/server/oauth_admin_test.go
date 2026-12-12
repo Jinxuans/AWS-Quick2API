@@ -20,7 +20,7 @@ func TestAdminOAuthPasteOfTheConsentPageKeepsTheLogin(t *testing.T) {
 	srv := newTestServer(t)
 	srv.conf().AdminAPIKeys = []string{"admin-secret"}
 	// The dead proxy keeps the account probes after saving off the network.
-	mgr, err := quick.NewManager(srv.store, "QUICK_WORK_DESKTOP_WINDOWS", true, "socks5h://127.0.0.1:1", false)
+	mgr, err := quick.NewManager(srv.store, "socks5h://127.0.0.1:1", false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -75,7 +75,7 @@ func buildDoctorReport(cfg config.Config, cfgPath string, online bool, now time.
 		accountsDir["error"] = scrubText(err.Error(), nil)
 		return report
 	}
-	store, err := auth.NewStore(cfg.AccountsDir, cfg.RefreshLead(), cfg.ProxyURL)
+	store, err := auth.NewStore(cfg.AccountsDir, auth.RefreshLead, cfg.ProxyURL)
 	if err != nil {
 		accountsDir["error"] = scrubText(err.Error(), nil)
 		return report
@@ -85,7 +85,7 @@ func buildDoctorReport(cfg config.Config, cfgPath string, online bool, now time.
 
 	var manager *quick.Manager
 	if online {
-		manager, err = quick.NewManager(store, cfg.DefaultSurface, false, cfg.ProxyURL, false)
+		manager, err = quick.NewManager(store, cfg.ProxyURL, false)
 		if err != nil {
 			report["online_error"] = scrubText(err.Error(), nil)
 		} else {
@@ -129,47 +129,27 @@ func configSummary(cfg config.Config, cfgPath string) map[string]any {
 	if strings.TrimSpace(cfg.AdminPassword) != "" {
 		adminPassword = "configured"
 	}
-	return map[string]any{
-		"source":                         source,
-		"listen_addrs":                   cfg.ListenAddrs,
-		"api_keys":                       len(cfg.APIKeys),
-		"admin_api_keys":                 len(cfg.AdminAPIKeys),
-		"api_key_file":                   keyFile,
-		"admin_password":                 adminPassword,
-		"proxy":                          proxySummary(cfg.ProxyURL),
-		"default_surface":                cfg.DefaultSurface,
-		"user_locale":                    cfg.UserLocale,
-		"user_timezone":                  cfg.UserTimezone,
-		"max_concurrent_turns":           cfg.MaxConcurrentTurn,
-		"max_connections_per_account":    cfg.MaxConnectionsPerAccount,
-		"max_sessions_per_account":       cfg.MaxSessionsPerAccount,
-		"session_ttl_sec":                cfg.SessionTTLSec,
-		"dormant_ttl_sec":                cfg.DormantTTLSec,
-		"warm_spare_sec":                 cfg.WarmSpareSec,
-		"warm_spare_max":                 cfg.WarmSpareMax,
-		"prompt_affinity_sec":            cfg.PromptAffinitySec,
-		"device_pool":                    cfg.DevicePool,
-		"pending_tool_retire_sec":        cfg.PendingToolRetireSec,
-		"staging_mode":                   cfg.StagingMode,
-		"experiment_percent":             cfg.ExperimentPercent,
-		"enforce_max_tokens":             cfg.EnforceMaxTokens,
-		"reply_cache_sec":                cfg.ReplyCacheSec,
-		"queue_wait_sec":                 cfg.QueueWaitSec,
-		"quota_stop_percent":             cfg.QuotaStopPercent,
-		"quota_refresh_sec":              cfg.QuotaRefreshSec,
-		"preload_demote_sec":             cfg.PreloadDemoteSec,
-		"outpost_cleanup_sec":            cfg.OutpostCleanupSec,
-		"outpost_cleanup_dry_run":        cfg.OutpostCleanupDryRun,
-		"outpost_cleanup_parallel":       cfg.OutpostCleanupParallel,
-		"isolation_sweep_sec":            cfg.IsolationSweepSec,
-		"client_version":                 cfg.ClientVersion,
-		"request_timeout_sec":            cfg.RequestTimeoutSec,
-		"max_effort_request_timeout_sec": cfg.MaxEffortRequestTimeoutSec,
-		"stream_idle_timeout_sec":        cfg.StreamIdleTimeoutSec,
-		"request_log":                    cfg.RequestLogEnabled(),
-		"request_log_content":            cfg.ContentLogMode(),
-		"debug":                          cfg.Debug,
+	summary := map[string]any{
+		"source":               source,
+		"listen_addrs":         cfg.ListenAddrs,
+		"api_keys":             len(cfg.APIKeys),
+		"admin_api_keys":       len(cfg.AdminAPIKeys),
+		"api_key_file":         keyFile,
+		"admin_password":       adminPassword,
+		"proxy":                proxySummary(cfg.ProxyURL),
+		"user_locale":          cfg.UserLocale,
+		"user_timezone":        cfg.UserTimezone,
+		"max_concurrent_turns": cfg.MaxConcurrentTurn,
+		"log_retention_days":   cfg.LogRetentionDays,
+		"request_log_content":  cfg.ContentLogMode(),
+		"alert_webhook":        cfg.AlertWebhookURL != "",
+		"debug":                cfg.Debug,
 	}
+	if len(cfg.Retired) > 0 {
+		// Settings of an older version that have no effect any more.
+		summary["retired"] = cfg.Retired
+	}
+	return summary
 }
 
 func accountSummary(acct auth.Account, globalProxy string, now time.Time) map[string]any {

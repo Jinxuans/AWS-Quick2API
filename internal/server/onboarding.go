@@ -83,14 +83,11 @@ func (s *Server) handleAdminOnboardingCopy(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, s.onboardingPayload(r, key, true))
 }
 
-// onboardingBaseURL is the address clients should dial: public_base_url when
-// configured, else the scheme and host this request used. Forwarding headers
-// are believed only from trusted_proxies, the same rule the admin cookie and
-// the CSRF origin check follow (proxy.go).
+// onboardingBaseURL is the address clients should dial: the scheme and host
+// this request used. Forwarding headers are believed only from
+// trusted_proxies, the same rule the admin cookie and the CSRF origin check
+// follow (proxy.go).
 func (s *Server) onboardingBaseURL(r *http.Request) string {
-	if base := strings.TrimRight(strings.TrimSpace(s.conf().PublicBaseURL), "/"); base != "" {
-		return base
-	}
 	scheme := "http"
 	if s.isHTTPSRequest(r) {
 		scheme = "https"

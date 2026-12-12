@@ -1,5 +1,7 @@
 # 云端会话休眠 / 接回（B 方案）验证记录
 
+> 文中的 `session_ttl_sec`、`max_connections_per_account`、`dormant_ttl_sec`、`queue_wait_sec`、`session_state_file`、`max_sessions_per_account` 从 v1.6.0 起已停用，对应的行为固定为 10 分钟、5 条、30 分钟、60 秒、数据目录里按监听地址命名的文件、4 个，见 README「固定行为」。本文保留当时的写法。
+
 - 日期：2026-11-23（CST）
 - 目的：确认"空闲会话断开 socket、下一轮用新连接接回原 thread"是否可行，作为解决 `Too many active connections. Maximum allowed: 5` 的方案依据。
 - 结论：**可行**。断开 60 分钟仍能接回，带工具的会话接回后能正常发起新的工具调用。唯一不能休眠的是"还有工具结果没回传"的会话。

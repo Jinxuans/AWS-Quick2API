@@ -241,7 +241,7 @@ func newGatewayServer(t *testing.T, tenantURL string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,9 +249,10 @@ func newGatewayServer(t *testing.T, tenantURL string) *Server {
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.AdminAPIKeys = []string{"sk-test-admin"}
-	cfg.SSEKeepAliveSec = -1
 	cfg.AccountsDir = dir
-	return New(cfg, store, manager)
+	srv := New(cfg, store, manager)
+	srv.keepAlive = 0
+	return srv
 }
 
 func sseFrames(body string) []string {

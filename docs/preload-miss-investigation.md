@@ -1,5 +1,7 @@
 # 技能预加载未确认（缺少 `aqe_preload_complete`）调查记录
 
+> 文中提到的 `cloud_skills_auto_disable`、`warm_spare_sec`、`quota_stop_percent`、`outpost_cleanup_sec`、`preload_demote_sec` 等配置项从 v1.6.0 起已停用，对应的行为改为固定值，见 README「固定行为」。本文保留当时的写法。
+
 - 日期：2026-12-01 至 2026-12-03（CST，本文时间都按 +08:00）
 - 背景：[`preload-skills-experiment.md`](preload-skills-experiment.md) 证明 `preload_skills` 能让新建或导入的会话第一次调用工具就成功。上线后，仍有一部分新会话拿不到客户端工具：模型报 `Unknown tool`，或直接回一句“工具不可用”；有的对话还会连续几轮都这样。本文记录原因调查、网关能做什么，以及几种补救办法的实测结果。
 - 本文第 0–11 节写作时 HEAD 为 `9805ad6`，第 12–19 节写作时为 `b5ce65a`。已提交的相关修复：`c51391d`、`cd23f08`（第 4 节）、`b5ce65a`（第 11 节）、`ea87de2`（第 12 节）。其余都是只在本机 `tmp/` 里的原型，没有进仓库。排查和验证的步骤、脚本见 [`preload-miss-runbook.md`](preload-miss-runbook.md)。

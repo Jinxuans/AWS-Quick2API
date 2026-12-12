@@ -17,10 +17,10 @@ import (
 	"quick2api/internal/update"
 )
 
-// The console can check GitHub for a newer release and, when self_update is
-// on, install it: download, verify, replace the program file, drain the
-// requests in flight and restart in place (internal/update). Both endpoints
-// take only a signed-in administrator; an API key never reaches them.
+// The console can check GitHub for a newer release and, when the program file
+// can be replaced, install it: download, verify, replace the program file,
+// drain the requests in flight and restart in place (internal/update). Both
+// endpoints take only a signed-in administrator; an API key never reaches them.
 
 const (
 	// updateCacheTTL keeps one GitHub lookup for a short while, so opening the
@@ -131,7 +131,6 @@ func (s *Server) updater() (*update.Updater, error) {
 
 // updateInfo is the console's view of the update state.
 type updateInfo struct {
-	Enabled      bool   `json:"enabled"`
 	Current      string `json:"current"`
 	CurrentKnown bool   `json:"current_known"`
 	Latest       string `json:"latest,omitempty"`
@@ -168,7 +167,6 @@ func (s *Server) lookup(ctx context.Context, u *update.Updater, force bool) (*up
 func (s *Server) updateInfo(ctx context.Context, force bool) updateInfo {
 	build := buildinfo.Get()
 	info := updateInfo{
-		Enabled:  s.conf().SelfUpdate,
 		Current:  build.Version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Applying: s.update.applying.Load(),
@@ -252,11 +250,6 @@ func writeUpdateError(w http.ResponseWriter, err error) {
 func (s *Server) handleAdminUpdateApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
-		return
-	}
-	if !s.conf().SelfUpdate {
-		writeOpenAIError(w, http.StatusForbidden, "self_update_disabled", "invalid_request_error",
-			"One-click update is off. Set self_update: true in the settings first.")
 		return
 	}
 	var req struct {

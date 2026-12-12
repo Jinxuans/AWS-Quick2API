@@ -81,7 +81,7 @@ func pooledThread(m *Manager, thread string) bool {
 	return false
 }
 
-// A session that waited for tool results longer than pending_tool_retire_sec
+// A session that waited for tool results longer than the retire time
 // gives its connection to a conversation that needs it: it is stopped and
 // deleted, and a result that still comes imports the history.
 func TestWaitingSessionRetiredForAConnectionAfterTheThreshold(t *testing.T) {
@@ -101,7 +101,7 @@ func TestWaitingSessionRetiredForAConnectionAfterTheThreshold(t *testing.T) {
 	}
 }
 
-// A session that has waited less than pending_tool_retire_sec keeps its
+// A session that has waited less than the retire time keeps its
 // connection: the account counts as full, a conversation that needs one
 // fails with the connection limit, and the result still finds the session.
 func TestYoungWaitingSessionKeepsItsConnection(t *testing.T) {
@@ -188,7 +188,7 @@ func accountsManager(t *testing.T) func(string) *Manager {
 		if err != nil {
 			t.Fatal(err)
 		}
-		manager, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+		manager, err := NewManager(store, "", false)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -163,34 +163,6 @@ func (m *Manager) SetWarmSpare(ttl time.Duration) {
 
 func (m *Manager) warmSpareTTL() time.Duration { return time.Duration(m.warmTTL.Load()) }
 
-// SetWarmSpareMax caps how many spares are held at once; 0 leaves the count to
-// the arrivals alone. A lower cap closes the surplus now, oldest first.
-func (m *Manager) SetWarmSpareMax(limit int) {
-	m.warmMax.Store(int64(max(limit, 0)))
-	m.trimSpares()
-}
-
-// trimSpares closes the oldest spares above the cap.
-func (m *Manager) trimSpares() {
-	limit := int(m.warmMax.Load())
-	if limit <= 0 {
-		return
-	}
-	p := &m.warm
-	p.mu.Lock()
-	live := p.liveLocked()
-	var surplus []*conversation
-	for len(live) > limit {
-		surplus = append(surplus, p.spares[live[0]].conv)
-		delete(p.spares, live[0])
-		live = live[1:]
-	}
-	p.mu.Unlock()
-	for _, conv := range surplus {
-		conv.closeKeep("spare_over_cap")
-	}
-}
-
 // WarmSpareAccounts lists the accounts holding a spare a new conversation can
 // still use, the oldest first. The server sends the next new conversation to
 // one of them.
@@ -259,18 +231,12 @@ func (m *Manager) takeSpare(ctx context.Context, acct auth.Account, req TurnRequ
 		return nil
 	}
 	conv := s.conv
-	surface := req.SurfaceType
-	if surface == "" {
-		surface = m.surfaceType
-	}
 	reason := ""
 	switch {
 	case conv.closed.Load():
 		reason = "lost"
 	case time.Since(s.at) > ttl:
 		reason = "expired"
-	case conv.surface != surface:
-		reason = "surface"
 	case conv.acct.TenantURL != acct.TenantURL || m.effectiveProxy(conv.acct) != m.effectiveProxy(acct):
 		reason = "account_changed"
 	case !conv.idleSinceDial():
@@ -337,14 +303,13 @@ func (m *Manager) warmTarget() int {
 	defer p.mu.Unlock()
 	now := time.Now()
 	p.pruneArrivalsLocked(now, ttl)
-	return warmTargetFor(p.arrivals, now, ttl, p.dialTime, int(m.warmMax.Load()))
+	return warmTargetFor(p.arrivals, now, ttl, p.dialTime)
 }
 
 // warmTargetFor sizes the pool: none when no conversation arrived within a
 // spare's lifetime ttl; else enough to cover the arrivals expected while one
-// replacement is dialed (dial long), warmCover times over, and at least one;
-// never more than limit when that is positive.
-func warmTargetFor(arrivals []time.Time, now time.Time, ttl, dial time.Duration, limit int) int {
+// replacement is dialed (dial long), warmCover times over, and at least one.
+func warmTargetFor(arrivals []time.Time, now time.Time, ttl, dial time.Duration) int {
 	window := min(ttl, warmRateWindow)
 	recent, inWindow := 0, 0
 	for _, at := range arrivals {
@@ -363,11 +328,7 @@ func warmTargetFor(arrivals []time.Time, now time.Time, ttl, dial time.Duration,
 		dial = warmDialGuess
 	}
 	want := int(math.Ceil(float64(inWindow) / window.Seconds() * dial.Seconds() * warmCover))
-	want = max(want, 1)
-	if limit > 0 {
-		want = min(want, limit)
-	}
-	return want
+	return max(want, 1)
 }
 
 // topUpSpares dials in the background the spares the pool lacks.
@@ -434,8 +395,7 @@ func (m *Manager) dialSpare() {
 	}
 	p.mu.Lock()
 	p.noteDialLocked(time.Since(started))
-	limit := int(m.warmMax.Load())
-	if p.stopped || m.warmSpareTTL() <= 0 || p.spares[acct.ID] != nil || (limit > 0 && len(p.liveLocked()) >= limit) {
+	if p.stopped || m.warmSpareTTL() <= 0 || p.spares[acct.ID] != nil {
 		p.mu.Unlock()
 		conv.closeKeep("spare_unwanted")
 		return
@@ -448,8 +408,7 @@ func (m *Manager) dialSpare() {
 // drawSpareAccount draws the account a spare is dialed on, the way a new
 // conversation draws its own: weighted by quota left, health and free
 // connections, among the accounts that hold no spare and have a connection to
-// spare. An account that prompt affinity points new conversations at comes
-// first, the most recent first. The account is marked as being dialed.
+// spare. The account is marked as being dialed.
 func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 	p := &m.warm
 	exclude := make(map[string]bool)
@@ -468,55 +427,24 @@ func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 			exclude[status.ID] = true
 		}
 	}
-	preferred := m.affinityAccounts()
-	draw := func(exclude map[string]bool) (auth.Account, bool) {
-		queue := preferred
-		pick := func() (auth.Account, error) {
-			for len(queue) > 0 {
-				id := queue[0]
-				queue = queue[1:]
-				if !exclude[id] {
-					if acct, err := m.store.EnsureAvailable(ctx, id); err == nil {
-						return acct, nil
-					}
-				}
-			}
-			return m.store.PickAccountExcluding(ctx, exclude, m.ConnectionLoad)
+	for range 3 {
+		acct, err := m.store.PickAccountExcluding(ctx, exclude, m.ConnectionLoad)
+		if err != nil {
+			return auth.Account{}, false
 		}
-		for range 3 {
-			acct, err := pick()
-			if err != nil {
-				return auth.Account{}, false
-			}
-			p.mu.Lock()
-			taken := p.stopped || p.dialing[acct.ID] || p.spares[acct.ID] != nil
-			if !taken {
-				p.dialing[acct.ID] = true
-			}
-			p.mu.Unlock()
-			if !taken {
-				return acct, true
-			}
-			// Another placement took it while this one drew.
-			exclude[acct.ID] = true
+		p.mu.Lock()
+		taken := p.stopped || p.dialing[acct.ID] || p.spares[acct.ID] != nil
+		if !taken {
+			p.dialing[acct.ID] = true
 		}
-		return auth.Account{}, false
-	}
-	// Stagger mode keeps unstarted session windows for when no started
-	// account can take a spare; a failed held draw releases them.
-	if reserve := m.store.StaggerReserve(m.ConnectionLoad, time.Now()); len(reserve) > 0 {
-		held := make(map[string]bool, len(exclude)+len(reserve))
-		for id := range exclude {
-			held[id] = true
-		}
-		for id := range reserve {
-			held[id] = true
-		}
-		if acct, ok := draw(held); ok {
+		p.mu.Unlock()
+		if !taken {
 			return acct, true
 		}
+		// Another placement took it while this one drew.
+		exclude[acct.ID] = true
 	}
-	return draw(exclude)
+	return auth.Account{}, false
 }
 
 // dropSpare closes the account's spare to free its connection and reports

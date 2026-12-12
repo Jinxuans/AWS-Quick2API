@@ -252,17 +252,14 @@ type StreamEvent struct {
 
 // Manager manages Quick cloud conversations and account-level REST calls.
 type Manager struct {
-	store       *auth.Store
-	surfaceType string
-	// deleteSession, proxyURL, debug and quotaEvery change at runtime
-	// (runtime.go).
-	deleteSession atomic.Bool
-	proxyURL      atomic.Value // string
-	debug         atomic.Bool
-	quotaEvery    atomic.Int64 // time.Duration
-	// outpostEvery and outpostDry steer the device-record janitor (outposts.go).
+	store *auth.Store
+	// proxyURL and debug change at runtime (runtime.go); quotaEvery is set
+	// when the quota refresher starts (quota.go).
+	proxyURL   atomic.Value // string
+	debug      atomic.Bool
+	quotaEvery atomic.Int64 // time.Duration
+	// outpostEvery steers the device-record janitor (outposts.go).
 	outpostEvery atomic.Int64 // time.Duration
-	outpostDry   atomic.Bool
 	outpostPar   atomic.Int64 // accounts cleaned at once; 0 reads as 1
 	// outpostMu guards outpostBusy: the accounts whose device records are
 	// being read or cleaned.
@@ -284,12 +281,11 @@ type Manager struct {
 	sessionTTL  time.Duration
 	maxSessions int
 	heartbeat   time.Duration
-	// warm holds the pre-dialed spare sockets, warmTTL how long an unused one
-	// is kept (0: the pool is off) and warmMax how many may be held at once
-	// (0: as many as the arrivals call for; warm.go).
+	// warm holds the pre-dialed spare sockets and warmTTL how long an unused
+	// one is kept (0: the pool is off); the arrivals decide how many are held
+	// (warm.go).
 	warm    warmPool
 	warmTTL atomic.Int64 // time.Duration
-	warmMax atomic.Int64
 
 	// liveConvs counts conversation sockets whose reader is still running.
 	liveConvs atomic.Int64
@@ -310,7 +306,7 @@ type Manager struct {
 	// tool call (sessionsMu). A request carrying its results takes that
 	// session by its calls (takePending), so it has to reach that account:
 	// another one imports the history instead and the session waits out
-	// pending_tool_retire_sec.
+	// pendingRetire.
 	pendingTools map[string]string
 
 	stickMu sync.Mutex
@@ -328,23 +324,9 @@ type Manager struct {
 	actorMu sync.Mutex
 	actors  map[string]accountActor
 
-	// affinityMu guards prompt affinity (affinity.go): how long an account
-	// stays preferred for a prompt it served, and that account per prompt.
-	affinityMu     sync.Mutex
-	affinityWindow time.Duration
-	affinity       map[string]affinityEntry
-
-	// devices is the per-account device pool (devices.go).
-	devices devicePool
 	// pendingRetire is how long a session waits for tool results before its
 	// connection may be needed elsewhere (slots.go); 0 never.
 	pendingRetire atomic.Int64 // time.Duration
-	// stagingImport imports the earlier parts of a fresh session's staged
-	// message with its history instead of sending them (staging.go).
-	stagingImport atomic.Bool
-	// experimentPercent is the share of accounts, 0 to 100, that the
-	// experiments apply to (cohort.go).
-	experimentPercent atomic.Int64
 
 	// dormantMu guards cloud sessions kept without a socket (dormant.go) and
 	// sessions waiting for a session_delete.
@@ -380,11 +362,12 @@ type Manager struct {
 	closeOnce   sync.Once
 }
 
+// surfaceType is the client surface the gateway reports to Quick: the
+// Windows desktop app, whose version clientversion holds.
+const surfaceType = "QUICK_WORK_DESKTOP_WINDOWS"
+
 // NewManager creates a Quick transport manager.
-func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxyURL string, debug bool) (*Manager, error) {
-	if surfaceType == "" {
-		surfaceType = "QUICK_WORK_DESKTOP_WINDOWS"
-	}
+func NewManager(store *auth.Store, proxyURL string, debug bool) (*Manager, error) {
 	if err := netproxy.Validate(proxyURL); err != nil {
 		return nil, err
 	}
@@ -396,11 +379,10 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 	}
 	m := &Manager{
 		store:          store,
-		surfaceType:    surfaceType,
 		idleTimeout:    120 * time.Second,
 		baseTr:         baseTr,
 		httpClients:    make(map[string]*http.Client),
-		sessionTTL:     5 * time.Minute,
+		sessionTTL:     10 * time.Minute,
 		maxSessions:    4,
 		heartbeat:      defaultHeartbeat,
 		sessions:       make(map[string]*sessionEntry),
@@ -410,8 +392,6 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		maxConns:       defaultMaxConnections,
 		slotFreed:      make(chan struct{}),
 		actors:         make(map[string]accountActor),
-		affinity:       make(map[string]affinityEntry),
-		devices:        devicePool{accounts: make(map[string][]*poolDevice)},
 		dormant:        make(map[string]*dormantSession),
 		dormantTTL:     defaultDormantTTL,
 		pendingDeletes: make(map[string][]pendingDelete),
@@ -423,11 +403,9 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		stateDone:      make(chan struct{}),
 		janitorStop:    make(chan struct{}),
 	}
-	m.deleteSession.Store(deleteSession)
 	m.proxyURL.Store(strings.TrimSpace(proxyURL))
 	m.debug.Store(debug)
 	m.pendingRetire.Store(int64(defaultPendingRetire))
-	m.experimentPercent.Store(100)
 	go m.janitor()
 	return m, nil
 }
@@ -566,7 +544,7 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 		scheme = "ws"
 	}
 	query := url.Values{}
-	query.Set("surfaceType", m.surfaceType)
+	query.Set("surfaceType", surfaceType)
 	query.Set("workingSessionId", NewUUID())
 	endpoint := url.URL{
 		Scheme:   scheme,
@@ -608,7 +586,7 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 
 	frame, err := EncodeAIDPFrame(map[string]any{
 		"type":    "session_connect",
-		"payload": map[string]any{"surfaceType": m.surfaceType},
+		"payload": map[string]any{"surfaceType": surfaceType},
 	})
 	if err != nil {
 		return err
@@ -949,7 +927,7 @@ func (m *Manager) deliverAttachmentToSession(ctx context.Context, acct auth.Acco
 				"path": "files/upload/" + url.PathEscape(threadID),
 				"queryParams": map[string]string{
 					"_method":     "POST",
-					"surfaceType": m.surfaceType,
+					"surfaceType": surfaceType,
 				},
 				"body": map[string]any{
 					"attachmentId": attachmentID,

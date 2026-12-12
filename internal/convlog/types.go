@@ -99,12 +99,6 @@ type Attempt struct {
 	// SpareAgeMs is how long that socket had waited for it.
 	Warm       bool  `json:"warm,omitempty"`
 	SpareAgeMs int64 `json:"spare_age_ms,omitempty"`
-	// StagingMode is "import" when the earlier parts of the attempt's staged
-	// message went in with the imported history (staging_mode import).
-	StagingMode string `json:"staging_mode,omitempty"`
-	// Cohort is the account's experiment cohort, "exp" or "ctl"
-	// (experiment_percent): whether the experiments that are on applied.
-	Cohort string `json:"cohort,omitempty"`
 }
 
 // AttemptEnd closes an attempt. Retry names the recovery the gateway chose

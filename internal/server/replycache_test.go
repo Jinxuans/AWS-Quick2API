@@ -18,11 +18,12 @@ func newReplyCacheServer(t *testing.T, probeSec int) (*Server, *gatewayStub, *at
 	t.Helper()
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	cfg := *srv.conf()
-	cfg.ReplyCacheSec = 3600
-	cfg.ReplyCacheProbeSec = probeSec
-	srv.cfg.Store(&cfg)
-	srv.applyReplyCache(cfg)
+	cache := replyCacheConfig
+	cache.Probe = 0 // never
+	if probeSec > 0 {
+		cache.Probe = time.Duration(probeSec) * time.Second
+	}
+	srv.replies.SetConfig(cache)
 	var upstream atomic.Int32
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		upstream.Add(1)
@@ -54,7 +55,9 @@ func TestReplyCacheAnswersARepeatWithoutQuick(t *testing.T) {
 	}
 }
 
-func TestReplyCacheIsOffByDefault(t *testing.T) {
+// The cache is on in every gateway: a repeated greeting is answered without
+// Quick.
+func TestReplyCacheIsOnByDefault(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
 	var upstream atomic.Int32
@@ -65,8 +68,8 @@ func TestReplyCacheIsOffByDefault(t *testing.T) {
 	for range 2 {
 		postAPI(srv, "/v1/chat/completions", chatBody("hi", ""))
 	}
-	if n := upstream.Load(); n != 2 {
-		t.Fatalf("%d messages reached Quick, want 2 with the cache off", n)
+	if n := upstream.Load(); n != 1 {
+		t.Fatalf("%d messages reached Quick, want only the first", n)
 	}
 }
 
@@ -173,20 +176,6 @@ func TestReplyCacheConversationContinuesAfterAHit(t *testing.T) {
 	}
 }
 
-func TestReplyCacheConfigIsHotReloadable(t *testing.T) {
-	srv, _, _ := newReplyCacheServer(t, -1)
-	postAPI(srv, "/v1/chat/completions", chatBody("hi", ""))
-	if srv.replies.Len() != 1 {
-		t.Fatal("want one cached request")
-	}
-	next := *srv.conf()
-	next.ReplyCacheSec = 0
-	srv.applyConfig(next)
-	if srv.replies.Enabled() || srv.replies.Len() != 0 {
-		t.Fatal("switching reply_cache_sec off must drop the cache")
-	}
-}
-
 // A 1x1 PNG, the smallest picture the upload path accepts.
 const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
@@ -289,11 +278,6 @@ func TestReplyCacheSkipsRequestsThatPointAtAURL(t *testing.T) {
 // reads as a success that opened no session, with the reply that was served.
 func TestReplyCacheHitIsRecordedForTheOperator(t *testing.T) {
 	stub, srv, requestLog, _ := newContentServer(t, config.ContentAll)
-	cfg := *srv.conf()
-	cfg.ReplyCacheSec = 3600
-	cfg.ReplyCacheProbeSec = -1
-	srv.cfg.Store(&cfg)
-	srv.applyReplyCache(cfg)
 	var upstream atomic.Int32
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		upstream.Add(1)

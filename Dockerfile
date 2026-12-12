@@ -31,11 +31,10 @@ WORKDIR /data
 # interfaces (the port is published to the host loopback in compose.yaml).
 # The data directory is the volume root, so the mounted ./data holds
 # config.yaml, accounts/, logs/ and the state files directly.
-# Self-update replaces the program file and would be lost with the container;
-# upgrade by pulling a new image instead.
+# The program file belongs to root, so the console's one-click update cannot
+# replace it: upgrade by pulling a new image.
 ENV QUICK2API_LISTEN=0.0.0.0:18082 \
-    QUICK2API_DATA_DIR=/data \
-    QUICK2API_SELF_UPDATE=false
+    QUICK2API_DATA_DIR=/data
 EXPOSE 18082
 VOLUME ["/data"]
 USER quick2api

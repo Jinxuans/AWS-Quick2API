@@ -133,7 +133,7 @@ func uploadConversation(t *testing.T, srv *httptest.Server) *conversation {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

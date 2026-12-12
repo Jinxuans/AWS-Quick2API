@@ -1,5 +1,8 @@
 # quick2api 配置文件（YAML）
-# 未写的字段使用默认值；拼错的字段名会在启动时报错。
+# 这里只有随部署变化的设置：地址、密钥、并发上限、日志和告警。网关的其余行为都是固定的，
+# 按「池里全是网关专用账号」设计，见 README「固定行为」。
+# 未写的字段使用默认值；拼错的字段名会在启动时报错。旧版本留下的已停用字段不再生效，
+# 启动日志和控制台「设置」会列出它们，可以直接删掉。
 # 环境变量优先级高于本文件，见 README「环境变量覆盖」。
 
 # 监听地址，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。
@@ -31,49 +34,28 @@ trusted_proxies:
 # 也按这个地址匹配。保存即生效。
 client_ip_header: X-Forwarded-For
 
-# 对外地址（可选）：控制台「客户端接入」用它生成 Claude Code / Codex / OpenAI 的配置片段。
-# 留空时使用管理员浏览器访问控制台时的协议与主机（可信代理透传时按它们生成）。
-# 例子：https://quick.example.com
-public_base_url: ""
-
-# 数据目录：账号、自动生成的 API Key、Key 限制、会话状态和请求日志都放在这里，备份或迁移只需复制这一个目录。
-# 相对路径按本配置文件所在目录解析，与从哪个目录启动无关；下面 accounts_dir、api_key_file、
-# api_key_policy_file、session_state_file、request_log_dir 写相对路径时都放在这个目录下，写绝对路径则原样使用。
+# 数据目录：账号（accounts/）、自动生成的 API Key（api_key.txt）、Key 限制（api_key_policies.json）、
+# 会话状态、用量统计和请求日志（logs/）都放在这里，备份或迁移只需复制这一个目录。
+# 相对路径按本配置文件所在目录解析，与从哪个目录启动无关。同一个数据目录同时只能有一个进程使用。
 data_dir: data
 
 # 访问 /v1/* 的 API Key（推理 Key），不能用于管理 API。
-# 留空时使用 api_key_file 中的 Key：文件不存在则首次启动生成随机 Key 写入（0600），并只打印到 stderr。
+# 留空时使用 data_dir 下 api_key.txt 里的 Key：文件不存在则首次启动生成随机 Key 写入（0600），并只打印到 stderr。
+# 每个 Key 的限制（可用模型、过期时间、每日请求数、总 Token 数、来源 IP）在控制台「设置」里编辑。
 api_keys:
   - sk-replace-with-your-key
 
-# api_keys 为空时存放自动生成 Key 的文件（在 data_dir 下）；文件存在但为空会拒绝启动，不会覆盖。
-api_key_file: api_key.txt
-
-# 推理 Key 的限制（可用模型、过期时间、每日请求数、总 Token 数）和用量，在控制台「设置」里编辑。
-# 文件里只存 Key 的哈希，不存 Key 本身；文件存在但损坏会拒绝启动，避免限制被悄悄解除。
-api_key_policy_file: api_key_policies.json
-
-# 允许跨域调用 /v1/* 的浏览器来源，如 https://app.example.com；留空则允许任何来源（原行为）。
-cors_allowed_origins: []
-
-# 脚本调用 /admin/* 用的管理 Key（Authorization: Bearer 或 x-api-key），与 api_keys 互相独立。
-# 留空则 /admin/* 只接受控制台登录会话。
+# 脚本调用 /admin/* 用的管理 Key（Authorization: Bearer 或 x-api-key），与 api_keys 互相独立；
+# Prometheus 抓取 /metrics 也用它。留空则 /admin/* 只接受控制台登录会话。
 admin_api_keys: []
 
 # Web 控制台 root 管理员密码。更推荐用环境变量 QUICK2API_ADMIN_PASSWORD 注入；
 # 两处都为空时，启动会生成随机强密码并只打印到 stderr。
 admin_password: ""
 
-# 账号目录（在 data_dir 下）：每个账号一个 JSON 文件，文件名为「邮箱__账号ID.json」（没有邮箱时为「账号ID.json」），由程序维护。
-# 可以直接把单账号 JSON 文件放进来，再热重载；无法读取的文件会被跳过并记录日志，不影响其他账号。
-accounts_dir: accounts
-
 # 全局默认出口代理：http:// https:// socks5:// socks5h://，必须带端口；留空直连。
 # 账号可在自己的账号文件中单独覆盖（proxy_url）。
 proxy_url: ""
-
-# 上报给上游的客户端标识。
-default_surface: QUICK_WORK_DESKTOP_WINDOWS
 
 # 上报给上游的用户语言（BCP 47，如 zh-CN、en-US）。没有用户亲自输入的消息可参照时，模型按它选择回复语言。
 user_locale: en-US
@@ -81,224 +63,22 @@ user_locale: en-US
 # 上报给上游的用户时区（IANA 名称，如 Asia/Shanghai、Asia/Tokyo）。模型据此判断用户当地的日期和时间；默认 UTC。
 user_timezone: UTC
 
-# 会话关闭（空闲到期、出错、换账号）时是否删除上游临时会话。
-delete_session: true
+# 同时在 Quick 上运行的对话数上限；满了的请求排队等待，最多 60 秒后返回 429。
+# 每个账号最多 5 条连接，实际并发还受可用账号数限制；这个上限防止账号很多时单机开出过多连接。
+max_concurrent_turns: 200
 
-# 单次完整请求最大超时（秒），也是一轮 Quick 回复最长可运行的时间；超时返回 504 request_timeout。
-request_timeout_sec: 600
-
-# 思考强度为 max（含 xhigh）的请求的最大超时（秒），取它与 request_timeout_sec 的较大值；< 0 时与其它请求一样用 request_timeout_sec。
-# max 的推理可能跑过 10 分钟：线上一天的 18 次 request_timeout 里 14 次是 max。反代的 proxy_read_timeout 和 new-api 的渠道超时要不小于它。
-max_effort_request_timeout_sec: 1800
-
-# 回复没有任何进展时的空闲超时（秒），< 0 关闭。Quick 的保活帧和其他会话的状态帧不算进展；Quick 自带工具运行期间不计时。
-stream_idle_timeout_sec: 120
-
-# 等待上游思考期间发送 SSE 心跳注释的间隔（秒），< 0 关闭。
-sse_keepalive_sec: 15
-
-# 单次 HTTP 请求体上限（MB，含 Base64 图片）。反向代理的上限需同步调整。
-max_body_mb: 64
-
-# Token 过期前多少秒触发后台刷新。
-refresh_lead_sec: 600
-
-# 全局最大并发上游对话数。
-max_concurrent_turns: 8
-
-# 空闲云端会话保持连接多久（秒）；期间每 25 秒心跳保活。到期后关闭连接，
-# 可续接的会话转为休眠（见 dormant_ttl_sec）。
-session_ttl_sec: 300
-
-# 每个账号池中保留的空闲会话上限；超出时退役价值最低的会话（一次性会话优先），
-# 有待回传工具结果的会话不会被退役。
-max_sessions_per_account: 4
-
-# 每个账号最多同时持有的 Quick 连接数（Quick 限制为 5，且与该账号的其他客户端共享）。
-# 连接满时先退役空闲会话腾位置；Quick 报连接超限时会临时按实际可用数下调。
-max_connections_per_account: 5
-
-# 休眠会话可被接回的时长（秒）：关闭连接但保留云端会话，下一轮用新连接接回，
-# 只发送新增一轮而不导入历史。< 0 关闭休眠（退役即删除）。
-dormant_ttl_sec: 1800
-
-# 提前拨好备用连接，供新对话直接使用，省掉拨号耗时；未使用超过该秒数则关闭。
-# 备用连接的账号在拨号时就按新对话的选号规则抽定，服务端把下一次新对话直接发往该账号。
-# 数量随新对话的到达速率自动增减（至少 1 条），它只占用账号的空闲名额，连接满时让位于真实请求。< 0 关闭。
-warm_spare_sec: 300
-
-# 同时持有的备用连接数上限；0 表示只按到达速率自动决定。调低会立即关闭多出的（最旧的先关）。
-warm_spare_max: 0
-
-# 不带工具的新对话优先发往该秒数内用同样系统提示词和档位服务过的账号：Quick 的提示词缓存按账号保存、约 5 分钟，
-# 同账号的新对话能直接读缓存，省下缓存写入。该账号必须有空闲连接且可用（冷却、配额停用照常生效），
-# 备用连接也优先拨在这些账号上。0 或 < 0 关闭（默认），建议 300。
-prompt_affinity_sec: 0
-
-# 实验，默认关闭。开启后每个账号的对话轮流使用一组固定的虚拟设备（数量等于 max_connections_per_account，
-# 同一时间只给一个对话用），不再每个对话新建一个，让带同样工具的新对话有机会读到之前对话写下的提示词缓存。
-# 休眠会话保留自己的设备；设备在对话结束后不注销，每次租用都重新登记工具。关闭只影响之后的对话。
-# 对比方法见 README「实验：设备池」。
-device_pool: false
-
-# 等待客户端回传工具结果的会话占着连接，超过该秒数后，账号需要连接时就把它退役（先停止生成再删除），
-# 之后才到的工具结果会导入历史续接。默认 240（线上 99.6% 的工具结果在此之前回来），< 0 从不为腾连接退役。
-# 同一个推理 Key 的客户端重发同一请求、改写那条消息或在别处接着聊下去时，会话随即退役，不等这个时限。
-pending_tool_retire_sec: 240
-
-# Quick 不理会请求里的 max_tokens / max_completion_tokens / max_output_tokens，回复可能超出客户端要的长度。开启后网关估算
-# 回复正文的 token 数（每个中日韩字符算 1 个，其余约 4 字节 1 个；思考过程和工具调用不算），到了上限就像停止序列一样停止生成，
-# 并按各协议报告到达上限（length / max_tokens / incomplete）。工具调用总是完整送出，不会被截断。默认关闭。
-enforce_max_tokens: false
-
-# 实验分组：开着的实验（device_pool、staging_mode import、quick_system_prompt、prompt_affinity_sec）只用在这一比例的账号上
-# （0–100，默认 100 即全部）。账号按 sha256(账号 ID) % 100 固定分组，小于该值的是实验组（exp），其余是对照组（ctl）；
-# 请求日志每次尝试和账号详情都标出分组。做对比时开一个实验、设为 50，在同一时段比较两组。见 README「实验分组」。
-experiment_percent: 100
-
-# 实验，默认 frames。新建或导入的会话里一帧装不下的消息怎么分段送达：frames 每段都作为一条用户消息发出、由模型回 OK；
-# import 把前面的段连同历史一起导入（每段后补一条 OK 回复），只发最后一段，省掉多出的模型调用和重复写入的缓存。
-# 带附件、紧跟工具结果、复用或接回的会话仍按 frames。对比方法见 README「实验：分段导入」。
-staging_mode: frames
-
-# 重复的简短请求（问候、一行算术探测）直接用内存里的回复应答，不占用 Quick 会话。该值是回复的保留秒数
-# （从上一次由 Quick 确认起算）；0 或 < 0 关闭（默认）。只缓存单条纯文本消息、无工具、无图片的请求；
-# 含时间、天气、随机等随时变化内容的请求不缓存。需要至少一个可用账号才会命中，否则照常走上游并返回真实错误。
-# 建议值 3600。
-reply_cache_sec: 0
-
-# 缓存的回复距上次确认超过该秒数后，下一个相同请求会重新发给 Quick 确认（成功则刷新，失败则丢弃缓存），
-# 避免上游故障被缓存掩盖。0 用默认 600；< 0 从不重新确认。
-reply_cache_probe_sec: 600
-
-# 同一请求保留的不同回复数，命中时轮换；缓存的请求文本上限（字符）；缓存的请求条数上限（最久未用的先淘汰）。
-reply_cache_variants: 3
-reply_cache_max_chars: 200
-reply_cache_entries: 512
-
-# 记录可续接云端会话的状态文件（在 data_dir 下，每次会话变化时更新，不含凭据）。重启后据此接回会话，
-# 而不是重新导入历史；接不回的会话据此删除。留空时按第一个监听地址命名，
-# 如 session_state_127.0.0.1_18082.json，共用 data_dir 的不同端口实例互不干扰。
-session_state_file: ""
-
-# 控制台的用量统计（总量、按模型和账号的统计、近 48 小时曲线、最近请求）的状态文件（在 data_dir 下，
-# 约每分钟和退出时更新，不含凭据）。重启后据此接回，而不是从零开始；「重置统计」会清空它。
-# 账号的冷却、额度读数和失败计数则写在各账号自己的文件里（runtime 字段），不需要配置。
-# 留空时按第一个监听地址命名，如 usage_state_127.0.0.1_18082.json。
-usage_state_file: ""
-
-# 所有账号的连接都在用时，请求排队等待空闲连接的最长时间（秒）；< 0 不排队，直接返回 429。
-# 排队的请求按到达顺序拿到空出来的连接。
-queue_wait_sec: 60
-
-# 收到 SIGTERM/SIGINT 后，等待处理中的 /v1 请求（含流式）结束的最长时间（秒，默认 60）；
-# 期间新请求返回 503 server_restarting，超时后取消剩余请求并写入所有状态文件后退出。第二次信号立即退出。
-# 设为 < 0 不等待，直接退出。systemd 的 TimeoutStopSec 和 Compose 的 stop_grace_period 应大于此值。
-shutdown_grace_sec: 60
-
-# 会话或月度用量达到该百分比（0–100）时提前冷却账号，冷却类型与时长同配额耗尽；0 关闭。
-quota_stop_percent: 0
-
-# 后台重新查询每个账号配额的间隔（秒，最小 60），用于按剩余配额分配新对话；< 0 关闭。
-# 一次配额刷新按这个间隔均匀分配，每分钟最多查 30 个账号。
-quota_refresh_sec: 600
-
-# 新对话如何分摊会话配额：even（默认）按“会话剩余 × 月度剩余”加权；
-# stagger 优先用会话窗口已经开始、且未到 quota_stop_percent（为 0 时按 95%）
-# 的账号，把还没开始的窗口留作储备，只在没有可用账号时使用；月度剩余仍参与加权。
-quota_weighting: even
-
-# 首轮没装上客户端工具的会话，对所在账号的不利影响按这个半衰期（秒，最小 60）衰减：
-# 落空比例越高，该账号分到的新对话越少（最少保留 5%，好转后自动恢复）；< 0 关闭。
-preload_demote_sec: 3600
-
-# 后台定期删除每个账号里已确认无用的设备记录的间隔（秒，默认 1800，最小 300）；< 0 关闭。
-# 只删离线超过 1 小时、名字以 "Quick2API " 开头（或名字等于自己的 ID 且没有任何能力）的记录；
-# Quick 官方客户端、在线的、其他名字的、本网关仍持有的会话的设备都不动。
-# 记录越多，新会话装不上客户端工具的比例越高（见 docs/preload-miss-investigation.md）。
-outpost_cleanup_sec: 1800
-
-# 只在日志里记录会删除多少条，不实际删除。第一次启用清理时建议先设为 true 看一轮日志。
-outpost_cleanup_dry_run: false
-
-# 同时清理几个账号（1–16）。删除接口按账号限流，账号多时并行能成倍缩短一轮的时间；
-# 单个账号仍是每条约 2 秒。后台定期清理和控制台里的批量「清理设备记录」都用这个值。
-# 日志里出现 stopped early: throttled 说明被限流了，调小它。
-outpost_cleanup_parallel: 4
-
-# 定期删除每个账号的 Agent Files（模型的文件工具写在账号里、跨对话保留的文件）、并在出现 Quick 从对话里提取的记忆时重置记忆的间隔（秒，默认 1800，最小 300）；< 0 关闭。
-# 网关的无痕会话不会留下记忆，但读得到 Agent Files：一个客户存进去的文件，同账号的其他客户能列出、读出。
-# 模型用过 Quick 自带工具（写文件、跑代码等）的那一轮结束几秒后，还会单独检查一次该账号。Quick 的接口只能删文件，清空的文件夹会留下。
-# 池里有自己日常使用的账号时设为 -1：在网页 / 桌面端用默认 agent 存的 Agent Files 会被删掉，日常对话产生的记忆会让网关重置整个账号的记忆。
-isolation_sweep_sec: 1800
-
-# 向 Quick 报告的桌面客户端版本，用在登录链接和对话帧里。Quick 按版本开放协议功能，默认是最近核对过的 Windows 桌面版。
-client_version: 1.2.4759
-
-# 在后台自动关闭所有账号的 Quick 内置技能（网关用不到，关闭后每轮少约 1.2 万 token），默认开启：
-# 启动时、新增账号（OAuth 登录 / 导入 / 热重载 / 重新启用）时、每天一次。
-# 在控制台手动「还原」过的账号不再自动处理，直到再点「全部关闭」。
-# 开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会看到技能被关闭；池里有自己日常使用的账号时设为 false。
-cloud_skills_auto_disable: true
-
-# 每轮提示词里附加身份说明：被问到“你是谁 / 哪个模型”时回答自己是 Anthropic 的 Claude，
-# 不提及承载对话的平台及其厂商，也不提及账号持有人的姓名和邮箱；客户端 system 里设定的角色优先。
-# 只影响发给 Quick 的提示词，不改写模型输出；默认开启，设为 false 则原样转发客户端提示词。
-claude_identity: true
-
-# 把回复里出现的服务账号身份换成中性占位，客户端看不出是哪个账号在服务：
-# 邮箱换成 user@example.com（8 个字符以上的邮箱用户名单独出现时换成 user），显示名（两个词以上或 6 个字符以上）换成 the user，
-# AWS 账号 ID 换成 000000000000，QuickSight 用户 ARN 换成占位 ARN。不区分大小写，只匹配完整的词。
-# 作用于正文、思考过程和工具调用参数，三种协议的流式与非流式响应都生效；默认开启，设为 false 则原样转发。
-redact_account_identity: true
-
-# 实验，默认留空即不发送：非空时每条 user_message 都带上这个 system_prompt 字段。
-# Quick 用它代替自带系统提示里约 6.8k token 的人设 / surface 片段，模型读不到它的内容，网关自己的指示仍在 custom_prompt 里。
-# 最长 4096 字节；开启前后要对比的指标见 README「实验：短 system_prompt」。
-# quick_system_prompt: "Follow the application instructions supplied for this turn."
-quick_system_prompt: ""
-
-# 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 SHA256SUMS，替换程序文件后原地重启。
-# 检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭，需要时设为 true。
-# 程序文件所在目录必须对运行用户可写，详见 README「在控制台更新」。
-self_update: false
-
-# 运维告警 Webhook（可选）：池子告警、账号掉线、成功率下降等事件推送到这里，留空关闭。
-# 只在服务端发出，消息里可能包含账号邮箱；请求本身永远不会等待或依赖它。
-alert_webhook_url: ""
-# 推送格式：generic（默认，带 event/severity/message/time/details 的 JSON）、
-# feishu（飞书）、dingtalk（钉钉）、wecom（企业微信）、slack。
-alert_webhook_format: generic
-# 同一事件的最小重复间隔秒数，默认 900；冷却期内重复事件不再推送。
-alert_min_interval_sec: 900
-# 可用账号少于这个数时告警（pool_low）；0 关闭这项检查。
-alert_pool_min: 3
-# 按最近 6 小时的月度用量估算，剩余额度可支撑的小时数低于该值时告警（pool_runway_low）；
-# 至少需要 1 小时的读数，同一告警最多每 6 小时发一次，不受 alert_min_interval_sec 影响。0 关闭。
-alert_runway_hours: 24
-
-# 账号的免费试用在这么多天内到期时告警（trial_ending，列出个数和最早到期日）；0 关闭。到期后账号不再有额度，月度重置也不会恢复。
-alert_trial_days: 7
-
-# Prometheus 抓取 /metrics 用的 Bearer Token。留空时只有管理员会话或管理 Key 能读取；
-# 设置后抓取端用 Authorization: Bearer <token> 即可，无需管理员凭据。
-metrics_token: ""
-
-# 按会话记录请求日志（默认只记元数据，不记对话正文）。
-request_log: true
-
-# 请求日志目录（在 data_dir 下）。
-request_log_dir: logs
-
-# 会话日志最后一次写入后保留的天数，< 0 永久保留。
+# 会话日志（请求元数据，不含正文）最后一次写入后保留的天数，< 0 永久保留。
 log_retention_days: 14
 
-# 额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。
-# 正文和请求带的图片、文件原样落盘、不脱敏（单个附件超过 32 MB 不保存），开启前请评估。需 request_log 为 true。
+# 额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。正文保留 3 天，log_retention_days 更短时随它。
+# 正文和请求带的图片、文件原样落盘、不脱敏（单个附件超过 32 MB 不保存），开启前请评估。
 request_log_content: off
 
-# 正文文件保留天数，到期只删正文；< 0 与 log_retention_days 相同。
-request_log_content_days: 3
+# 运维告警 Webhook（可选）：可用账号少于 3 个、剩余额度撑不过 24 小时、免费试用 7 天内到期、账号掉线、
+# 成功率下降等事件推送到这里，同一事件 15 分钟内不重复，留空关闭。
+# 飞书、钉钉、企业微信、Slack 的机器人地址按各自的消息格式发送，其他地址收到通用 JSON
+# （event / severity / message / time / details）。只在服务端发出，消息里可能包含账号邮箱。
+alert_webhook_url: ""
 
-# 输出更详细的调试日志。
+# 输出调试日志（帧摘要、重试细节），排查问题时打开，保存即生效。
 debug: false

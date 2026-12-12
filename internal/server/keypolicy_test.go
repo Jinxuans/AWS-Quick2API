@@ -118,21 +118,14 @@ func TestAdminKeyPolicyEndpoint(t *testing.T) {
 	}
 }
 
-// cors_allowed_origins answers only listed origins; empty answers all.
-func TestCORSAllowlist(t *testing.T) {
+// Every browser origin may call the API: the API key authorizes a request.
+func TestCORSAnswersEveryOrigin(t *testing.T) {
 	srv := newTestServer(t)
-	preflight := func(origin string) http.Header {
-		return serve(t, srv, http.MethodOptions, "/v1/chat/completions", "", "", map[string]string{"Origin": origin}).Header()
-	}
-	if got := preflight("https://any.example").Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Fatalf("default origin = %q, want *", got)
-	}
-	srv.conf().CORSAllowedOrigins = []string{"https://ok.example"}
-	if h := preflight("https://ok.example"); h.Get("Access-Control-Allow-Origin") != "https://ok.example" || h.Get("Vary") != "Origin" {
-		t.Fatalf("listed origin: %v", h)
-	}
-	if got := preflight("https://evil.example").Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("unlisted origin got %q", got)
+	for _, origin := range []string{"https://any.example", ""} {
+		h := serve(t, srv, http.MethodOptions, "/v1/chat/completions", "", "", map[string]string{"Origin": origin}).Header()
+		if h.Get("Access-Control-Allow-Origin") != "*" || h.Get("Access-Control-Allow-Headers") == "" {
+			t.Fatalf("origin %q: %v", origin, h)
+		}
 	}
 }
 

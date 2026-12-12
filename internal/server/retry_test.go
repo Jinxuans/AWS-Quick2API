@@ -31,7 +31,7 @@ func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,9 +39,10 @@ func newAccountsServer(t *testing.T, tenantURL string, ids ...string) *Server {
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.AdminAPIKeys = []string{"sk-test-admin"}
-	cfg.SSEKeepAliveSec = -1
 	cfg.AccountsDir = dir
-	return New(cfg, store, manager)
+	srv := New(cfg, store, manager)
+	srv.keepAlive = 0
+	return srv
 }
 
 func postAPI(srv *Server, path, body string) *httptest.ResponseRecorder {
@@ -66,7 +67,7 @@ func deliveryFailure(ws *websocket.Conn) {
 func TestStreamRetriesAfterKeepAliveAndKeepsSiblingSessions(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = 1
+	srv.keepAlive = time.Second
 	var bTurns atomic.Int32
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		switch payload["text"] {
@@ -353,7 +354,7 @@ func TestRequestQueuesForFreeConnection(t *testing.T) {
 func TestAnthropicStreamFailsAsEventAfterKeepAlive(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = 1
+	srv.keepAlive = time.Second
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		time.Sleep(1300 * time.Millisecond)
 		// The retry cannot even open a session.
@@ -443,7 +444,7 @@ func TestStartErrorTimeoutCodes(t *testing.T) {
 // read it: the server drains the rest of the body before answering.
 func TestOversizedBodyGetsReadable413(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().MaxBodyMB = 1
+	srv.maxBody = 1 << 20
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	body := `{"model":"quick-opus-5.5","max_tokens":10,"messages":[{"role":"user","content":"` + strings.Repeat("a", 4<<20) + `"}]}`

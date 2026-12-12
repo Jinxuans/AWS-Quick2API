@@ -40,7 +40,7 @@ const (
 // (internal/clientversion).
 func discoveryURL(nonce string, port int) string {
 	q := url.Values{}
-	q.Set("qwSurface", fmt.Sprintf("desktop:%s:%d:%s", nonce, port, clientversion.Get()))
+	q.Set("qwSurface", fmt.Sprintf("desktop:%s:%d:%s", nonce, port, clientversion.Version))
 	return discoveryBase + "?" + q.Encode()
 }
 

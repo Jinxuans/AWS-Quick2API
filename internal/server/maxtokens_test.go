@@ -45,15 +45,14 @@ func TestReplyCapCountsEveryCJKRuneAsAToken(t *testing.T) {
 	}
 }
 
-// cappedServer serves requests whose replies stream the deltas, with
-// enforce_max_tokens as given. A reply that does not finish stays open until
-// the gateway stops it, or the request times out a few seconds later.
-func cappedServer(t *testing.T, enforce, finish bool, deltas ...string) (*gatewayStub, *Server) {
+// cappedServer serves requests whose replies stream the deltas. A reply that
+// does not finish stays open until the gateway stops it, or the request
+// times out a few seconds later.
+func cappedServer(t *testing.T, finish bool, deltas ...string) (*gatewayStub, *Server) {
 	t.Helper()
 	stub := newGatewayStub(t)
 	srv := newGatewayServer(t, stub.srv.URL)
-	srv.conf().EnforceMaxTokens = enforce
-	srv.conf().RequestTimeoutSec = 5
+	srv.requestTimeout = 5 * time.Second
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		for _, delta := range deltas {
 			_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": delta}})
@@ -170,8 +169,8 @@ func waitStopped(t *testing.T, stub *gatewayStub) {
 	}
 }
 
-// With enforce_max_tokens, every protocol cuts a reply where its text reaches
-// the request's limit, asks Quick to stop as for a stop sequence, says the
+// Every protocol cuts a reply where its text reaches the request's limit,
+// asks Quick to stop as for a stop sequence, says the
 // limit ended it, and reports what Quick reported plus the estimate of the cut
 // call's output (here 12 bytes received, 3 tokens).
 func TestMaxTokensCutsTheReplyInEveryProtocol(t *testing.T) {
@@ -189,7 +188,7 @@ func TestMaxTokensCutsTheReplyInEveryProtocol(t *testing.T) {
 		{"responses stream", "/v1/responses", `{"model":"quick-fast","max_output_tokens":2,"stream":true,"input":"count"}`, true, "incomplete:max_output_tokens"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			stub, srv := cappedServer(t, true, false, "1, 2, 3, 4, ", "5, 6, 7, 8, 9")
+			stub, srv := cappedServer(t, false, "1, 2, 3, 4, ", "5, 6, 7, 8, 9")
 			response := postJSONTo(t, srv, c.path, c.body)
 			if response.Code != http.StatusOK {
 				t.Fatalf("%d %s", response.Code, response.Body.String())
@@ -203,22 +202,21 @@ func TestMaxTokensCutsTheReplyInEveryProtocol(t *testing.T) {
 	}
 }
 
-// A reply is cut only when enforce_max_tokens is on and the request set a
-// limit; CJK text is cut at a token per rune.
+// A reply is cut only when the request set a limit; CJK text is cut at a
+// token per rune.
 func TestMaxTokensCutsOnlyWhenAskedTo(t *testing.T) {
 	for _, c := range []struct {
 		name, body string
-		enforce    bool
 		deltas     []string
 		text       string
 		finish     string
 	}{
-		{"off", `"max_tokens":2,`, false, []string{"1, 2, 3, 4, ", "5"}, "1, 2, 3, 4, 5", "stop"},
-		{"no limit", ``, true, []string{"1, 2, 3, 4, ", "5"}, "1, 2, 3, 4, 5", "stop"},
-		{"cjk", `"max_tokens":3,`, true, []string{"你好吗？", "我很好"}, "你好吗", "length"},
+		{"no limit", ``, []string{"1, 2, 3, 4, ", "5"}, "1, 2, 3, 4, 5", "stop"},
+		{"a limit the reply fits", `"max_tokens":100,`, []string{"1, 2, 3, 4, ", "5"}, "1, 2, 3, 4, 5", "stop"},
+		{"cjk", `"max_tokens":3,`, []string{"你好吗？", "我很好"}, "你好吗", "length"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, srv := cappedServer(t, c.enforce, true, c.deltas...)
+			_, srv := cappedServer(t, true, c.deltas...)
 			response := postJSONTo(t, srv, "/v1/chat/completions", `{"model":"quick-fast",`+c.body+`"messages":[{"role":"user","content":"hi"}]}`)
 			if text, finish, _ := replyEnd(t, "/v1/chat/completions", false, response.Body.String()); text != c.text || finish != c.finish {
 				t.Fatalf("text %q, finish %q: want %q, %q", text, finish, c.text, c.finish)
@@ -233,7 +231,6 @@ func TestMaxTokensCutsOnlyWhenAskedTo(t *testing.T) {
 func TestMaxTokensNeverCutsAToolCall(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newGatewayServer(t, stub.srv.URL)
-	srv.conf().EnforceMaxTokens = true
 	path := strings.Repeat("a", 400)
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		stub.mu.Lock()

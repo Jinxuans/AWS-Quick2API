@@ -25,7 +25,7 @@ import (
 // Amazon Quick Desktop does, and stores it in the accounts directory.
 func RunLogin(args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir, accounts_dir and global proxy_url")
+	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir and the global proxy_url")
 	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (overrides config.yaml; default data/accounts)")
 	accountID := fs.String("id", "", "ID for a new account (default social-<random>; signing a stored account in again keeps its ID)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL (saved as proxy_url on the account)")

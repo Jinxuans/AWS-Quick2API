@@ -89,7 +89,6 @@ func updateServer(t *testing.T, g *fakeGitHub, current string) (*Server, *http.C
 	t.Cleanup(func() { buildinfo.Version = old })
 
 	srv := newTestServer(t)
-	srv.conf().SelfUpdate = true
 	exe := filepath.Join(t.TempDir(), "quick2api")
 	if err := os.WriteFile(exe, []byte("the old program"), 0o755); err != nil {
 		t.Fatal(err)
@@ -145,11 +144,10 @@ func read(t *testing.T, path string) string {
 func TestUpdateCheckReportsANewerRelease(t *testing.T) {
 	g := newFakeGitHub(t, "v1.1.0")
 	srv, cookie, _ := updateServer(t, g, "v1.0.0")
-	srv.conf().SelfUpdate = false
 
 	info := checkUpdate(t, srv, cookie, "")
 	if info.Current != "v1.0.0" || !info.CurrentKnown || info.Latest != "v1.1.0" || !info.Available ||
-		!info.HasPackage || !info.CanInstall || info.Enabled || info.Notes != "what changed" ||
+		!info.HasPackage || !info.CanInstall || info.Notes != "what changed" ||
 		info.URL != "https://example.test/releases/v1.1.0" || info.Repo != "o/r" || info.Error != "" {
 		t.Fatalf("info = %+v", info)
 	}
@@ -302,15 +300,6 @@ func TestUpdateApplyRefusals(t *testing.T) {
 		default:
 		}
 	}
-
-	srv.conf().SelfUpdate = false
-	if code, kind := apply(`{"tag":"v1.1.0"}`); code != http.StatusForbidden || kind != "self_update_disabled" {
-		t.Fatalf("self_update off: %d %s", code, kind)
-	}
-	if g.apiCalls.Load() != 0 {
-		t.Fatal("with self_update off nothing may be fetched")
-	}
-	srv.conf().SelfUpdate = true
 
 	for body, want := range map[string]string{
 		``:                           "invalid_request",

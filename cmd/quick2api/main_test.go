@@ -176,14 +176,13 @@ func TestDrainOnSignalRefusesKeptAliveRequestsAndFinishesStreams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Close)
 	cfg := config.Default()
 	cfg.APIKeys = []string{"sk-test"}
-	cfg.SSEKeepAliveSec = -1
 	cfg.AccountsDir = dir
 	handler := server.New(cfg, store, manager)
 

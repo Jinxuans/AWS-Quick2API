@@ -27,7 +27,7 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestToOpenAIUsageDetailsForCacheWriteOnly(t *testing.T) {
 
 func TestServeSSEFormatIncludeUsageAndMidStreamError(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 
 	// 1. Normal SSE stream with include_usage=true
 	evCh := make(chan quick.StreamEvent, 8)
@@ -292,7 +292,7 @@ func TestServeNonStreamingEmptyAndToolOnlyFormat(t *testing.T) {
 
 func TestServeSSEKeepAliveAndPostHeaderEmptyStream(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().SSEKeepAliveSec = 1 // 1s keepalive
+	srv.keepAlive = time.Second // 1s keepalive
 	evCh := make(chan quick.StreamEvent, 2)
 	go func() {
 		time.Sleep(1150 * time.Millisecond)
@@ -643,7 +643,7 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 	srv.conf().AdminAPIKeys = []string{"admin-secret"}
 	// Login and import only accept official tenant hosts; a dead global proxy keeps the
 	// post-login usage/identity probes off the network.
-	deadProxyMgr, mgrErr := quick.NewManager(srv.store, "QUICK_WORK_DESKTOP_WINDOWS", true, "socks5h://127.0.0.1:1", false)
+	deadProxyMgr, mgrErr := quick.NewManager(srv.store, "socks5h://127.0.0.1:1", false)
 	if mgrErr != nil {
 		t.Fatal(mgrErr)
 	}
@@ -839,7 +839,7 @@ func TestAdminWebOAuthFlowAndAccountManagement(t *testing.T) {
 
 func TestServeRetryableTransientAuthOverflowAndImageDedup(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

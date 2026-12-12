@@ -39,7 +39,7 @@ func TestQuotaDueOrderAndResetReads(t *testing.T) {
 }
 
 // An exhausted monthly account is read at most every six hours while the
-// reset is in the future, even when it is far past quota_refresh_sec.
+// reset is in the future, even when it is far past the refresh interval.
 func TestQuotaDueMonthlyExhaustedReread(t *testing.T) {
 	store := newPickStore(t, "a")
 	now := time.Now()
@@ -60,7 +60,7 @@ func TestQuotaDueMonthlyExhaustedReread(t *testing.T) {
 }
 
 // A session window that has just reset is read at once, not on the periodic
-// timer; a reset still in the future waits for quota_refresh_sec.
+// timer; a reset still in the future waits for the refresh interval.
 func TestQuotaDueReadsSessionAfterReset(t *testing.T) {
 	store := newPickStore(t, "a")
 	now := time.Now()

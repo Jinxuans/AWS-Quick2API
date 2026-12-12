@@ -98,7 +98,7 @@ func TestQuickToolTurnClearsAgentFiles(t *testing.T) {
 	t.Cleanup(func() { isolationAfterTurn = saved })
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
-	manager.SetIsolationInterval(time.Hour)
+	manager.isolationEvery.Store(int64(time.Hour))
 	gateway.agentFiles = []string{"saved.txt"}
 	usedTool := true
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
@@ -145,7 +145,7 @@ func TestQuickToolTurnClearsAgentFiles(t *testing.T) {
 	t.Fatal("the account's status does not show the removed file")
 }
 
-// With the sweep switched off (isolation_sweep_sec < 0), turns with Quick's
+// With no sweep started (isolationEvery 0), turns with Quick's
 // tools do not check either.
 func TestIsolationOffSkipsTheCheckAfterTurns(t *testing.T) {
 	saved := isolationAfterTurn

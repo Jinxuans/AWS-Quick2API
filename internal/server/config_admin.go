@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 
-	"quick2api/internal/clientversion"
-
 	"quick2api/internal/config"
 )
 
@@ -31,22 +29,13 @@ const (
 )
 
 var restartFields = map[string]bool{
-	"listen_addrs": true, "data_dir": true, "accounts_dir": true, "api_key_file": true, "api_key_policy_file": true, "admin_password": true,
-	"request_log": true, "request_log_dir": true, "session_state_file": true, "usage_state_file": true,
-	// Built when the process starts: TLS listeners, the webhook notifier and
-	// the signal-drain grace (main reads its start-up config).
-	"tls_cert_file": true, "tls_key_file": true,
-	"alert_webhook_url": true, "alert_webhook_format": true, "alert_min_interval_sec": true,
-	"shutdown_grace_sec": true,
+	"listen_addrs": true, "data_dir": true, "admin_password": true,
+	// Built when the process starts: the TLS listeners and the webhook
+	// notifier.
+	"tls_cert_file": true, "tls_key_file": true, "alert_webhook_url": true,
 }
 
-var newSessionFields = map[string]bool{
-	"user_locale": true, "user_timezone": true, "default_surface": true,
-	// The pool's device is picked when a conversation dials, so a save
-	// reaches the conversations opened after it and not the ones already
-	// holding a device.
-	"device_pool": true,
-}
+var newSessionFields = map[string]bool{"user_locale": true, "user_timezone": true}
 
 // keyFields are edited through /admin/config/keys only.
 var keyFields = map[string]bool{"api_keys": true, "admin_api_keys": true}
@@ -148,6 +137,8 @@ func (s *Server) commitConfig(data []byte, write bool) (configChange, error) {
 		}
 		config.CopyField(&next, cur, key)
 	}
+	// The data directory waits for a restart, and the files in it with it.
+	next.AccountsDir, next.APIKeyFile, next.APIKeyPolicyFile, next.RequestLogDir = cur.AccountsDir, cur.APIKeyFile, cur.APIKeyPolicyFile, cur.RequestLogDir
 	slices.Sort(restart)
 	if _, _, err := next.EnsureAPIKey(); err != nil {
 		return configChange{}, badConfig("%v", err)
@@ -172,68 +163,15 @@ func (s *Server) applyConfig(next config.Config) []string {
 	s.cfg.Store(&next)
 	for _, key := range changed {
 		switch key {
-		case "stream_idle_timeout_sec":
-			s.manager.SetStreamIdleTimeout(next.StreamIdleTimeout())
-		case "session_ttl_sec":
-			s.manager.SetSessionTTL(next.SessionTTL())
-		case "max_sessions_per_account":
-			s.manager.SetMaxSessionsPerAccount(next.MaxSessionsPerAccount)
-		case "max_connections_per_account":
-			s.manager.SetMaxConnectionsPerAccount(next.MaxConnectionsPerAccount)
-		case "dormant_ttl_sec":
-			s.manager.SetDormantTTL(next.DormantTTL())
-		case "warm_spare_sec":
-			s.manager.SetWarmSpare(next.WarmSpare())
-		case "warm_spare_max":
-			s.manager.SetWarmSpareMax(next.WarmSpareMax)
-		case "prompt_affinity_sec":
-			s.manager.SetPromptAffinity(next.PromptAffinity())
-		case "device_pool":
-			s.manager.SetDevicePool(next.DevicePool)
-		case "pending_tool_retire_sec":
-			s.manager.SetPendingToolRetire(next.PendingToolRetire())
-		case "staging_mode":
-			s.manager.SetStagingImport(next.StagingMode == config.StagingImport)
-		case "experiment_percent":
-			s.manager.SetExperimentPercent(next.ExperimentPercent)
-		case "reply_cache_sec", "reply_cache_probe_sec", "reply_cache_variants", "reply_cache_entries":
-			s.applyReplyCache(next)
-		case "quota_stop_percent":
-			s.store.SetQuotaStopPercent(next.QuotaStopPercent)
-		case "quota_weighting":
-			s.store.SetQuotaWeighting(next.QuotaWeighting)
-		case "quota_refresh_sec":
-			s.manager.SetQuotaRefreshInterval(next.QuotaRefreshInterval())
-		case "preload_demote_sec":
-			s.store.SetPreloadHalfLife(next.PreloadDemoteHalfLife())
-		case "outpost_cleanup_sec":
-			s.manager.SetOutpostCleanupInterval(next.OutpostCleanupInterval())
-		case "outpost_cleanup_dry_run":
-			s.manager.SetOutpostCleanupDryRun(next.OutpostCleanupDryRun)
-		case "outpost_cleanup_parallel":
-			s.manager.SetOutpostCleanupWorkers(next.OutpostCleanupWorkers())
-		case "isolation_sweep_sec":
-			s.manager.SetIsolationInterval(next.IsolationSweepInterval())
-		case "client_version":
-			clientversion.Set(next.ClientVersion)
-		case "refresh_lead_sec":
-			s.store.SetRefreshLead(next.RefreshLead())
 		case "debug":
 			s.manager.SetDebug(next.Debug)
-		case "delete_session":
-			s.manager.SetDeleteSession(next.ShouldDeleteSession())
 		case "max_concurrent_turns":
 			// Turns holding the old semaphore finish on it.
 			s.setConcurrency(next.MaxConcurrentTurn)
-		case "log_retention_days", "request_log_content_days":
+		case "log_retention_days":
 			s.convlog.SetRetention(next.LogRetention(), next.ContentRetention())
 		case "proxy_url":
 			s.applyGlobalProxy(next.ProxyURL)
-		case "cloud_skills_auto_disable":
-			if next.CloudSkillsAutoDisable {
-				log.Printf("[cloud-skills] auto-disable switched on: sweeping every account now")
-				s.queueCloudSkills(s.enabledAccountIDs()...)
-			}
 		case "request_log_content":
 			if s.convlog != nil {
 				if warning := next.ContentWarning(); warning != "" {
@@ -281,17 +219,24 @@ type configFieldView struct {
 	Comment        string `json:"comment,omitempty"`
 }
 
+// retiredView is a retired key config.yaml still sets, or a retired
+// environment variable still set, with what the gateway does instead.
+type retiredView struct {
+	Key  string `json:"key"`
+	Note string `json:"note"`
+}
+
 type keyView struct {
 	ID     string `json:"id"`
 	Masked string `json:"masked"`
-	// Limits are an inference key's policy and usage (api_key_policy_file).
+	// Limits are an inference key's policy and usage (api_key_policies.json).
 	Limits *keyLimitView `json:"limits,omitempty"`
 }
 
 type keyListView struct {
 	Keys     []keyView `json:"keys"`
 	LockedBy string    `json:"locked_by,omitempty"`
-	// FromFile reports inference keys read from api_key_file because
+	// FromFile reports inference keys read from api_key.txt because
 	// api_keys is empty.
 	FromFile bool `json:"from_file,omitempty"`
 }
@@ -378,6 +323,13 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		},
 		"admin_api_keys": keyListView{Keys: keyViews(running.AdminAPIKeys), LockedBy: locked["admin_api_keys"]},
 		"admin_password": map[string]any{"locked_by": locked["admin_password"]},
+	}
+	if len(file.Retired) > 0 {
+		retired := make([]retiredView, 0, len(file.Retired))
+		for _, name := range file.Retired {
+			retired = append(retired, retiredView{Key: name, Note: config.RetiredNote(name)})
+		}
+		resp["retired"] = retired
 	}
 	if parseErr != nil {
 		resp["error"] = parseErr.Error()
@@ -498,7 +450,7 @@ func (s *Server) handleAdminConfigKeys(w http.ResponseWriter, r *http.Request) {
 		if env := config.EnvLocked()[req.Kind]; env != "" {
 			return nil, badConfig("%s is set by the environment variable %s", req.Kind, env)
 		}
-		// The running list: for api_keys it holds the api_key_file key when
+		// The running list: for api_keys it holds the api_key.txt key when
 		// api_keys is empty, which an edit then moves into config.yaml.
 		running := s.conf().APIKeys
 		if req.Kind == "admin_api_keys" {

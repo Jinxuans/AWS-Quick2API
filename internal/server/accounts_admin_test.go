@@ -35,7 +35,7 @@ func poolFixture(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestAdminInfoIsConstantAndLight(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
 		t.Fatalf("info: %d %s", w.Code, w.Body.String())
 	}
-	for _, key := range []string{"version", "request_log", "request_log_content", "request_log_content_days", "admin_session", "cloud_skills_auto_disable"} {
+	for _, key := range []string{"version", "request_log", "request_log_content", "request_log_content_days", "admin_session"} {
 		if _, ok := out[key]; !ok {
 			t.Errorf("info lacks %q: %v", key, out)
 		}

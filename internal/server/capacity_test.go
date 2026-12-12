@@ -11,7 +11,6 @@ import (
 
 	"quick2api/internal/alerts"
 	"quick2api/internal/auth"
-	"quick2api/internal/config"
 )
 
 // /admin/status carries the capacity estimate, including the account that has
@@ -45,7 +44,7 @@ func TestAdminStatusCarriesCapacity(t *testing.T) {
 }
 
 // The runway alert names the hours and the next restore, needs an hour of
-// history, and stays quiet when alert_runway_hours is off.
+// history, and stays quiet for a runway past alertRunwayHours.
 func TestAlertRunway(t *testing.T) {
 	newServer := func(t *testing.T) (*Server, <-chan string) {
 		t.Helper()
@@ -69,11 +68,8 @@ func TestAlertRunway(t *testing.T) {
 		MonthlyUnitsLeft: 2000, BurnPerHour: 250, BurnWindowHours: 2, RunwayHours: &runway,
 		NextResetAt: time.Now().Add(5 * time.Hour).Unix(), NextResetUnits: 500,
 	}
-	cfg := config.Default()
-	cfg.AlertRunwayHours = 24
-
 	srv, received := newServer(t)
-	srv.alertRunway(capacity, &cfg)
+	srv.alertRunway(capacity)
 	select {
 	case message := <-received:
 		if !strings.Contains(message, "10.0 hours") || !strings.Contains(message, "+500 units") {
@@ -87,19 +83,22 @@ func TestAlertRunway(t *testing.T) {
 	short := capacity
 	short.BurnWindowHours = 0.5
 	srv2, received2 := newServer(t)
-	srv2.alertRunway(short, &cfg)
+	srv2.alertRunway(short)
 	select {
 	case message := <-received2:
 		t.Fatalf("an alert fired without an hour of history: %s", message)
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	cfg.AlertRunwayHours = 0
+	// A runway past the threshold is no alarm.
+	long := capacity
+	longRunway := 30.0
+	long.RunwayHours = &longRunway
 	srv3, received3 := newServer(t)
-	srv3.alertRunway(capacity, &cfg)
+	srv3.alertRunway(long)
 	select {
 	case message := <-received3:
-		t.Fatalf("an alert fired while alert_runway_hours is 0: %s", message)
+		t.Fatalf("an alert fired for a %v-hour runway: %s", longRunway, message)
 	case <-time.After(300 * time.Millisecond):
 	}
 }

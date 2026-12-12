@@ -49,12 +49,13 @@ func TestCapacityBurnBucketsAndWindow(t *testing.T) {
 // monthly cooldown; unread accounts are counted separately.
 func TestCapacityRemainingSkipsMonthlyCooldownAndUnread(t *testing.T) {
 	store := newPickStore(t, "active", "stopped", "unread")
-	store.SetQuotaStopPercent(80)
 	now := time.Now()
 	reset := now.Add(24 * time.Hour).Unix()
 	store.UpdateQuota("active", &QuotaInfo{MonthlyLimit: 100, MonthlyUsed: 40, MonthlyPercent: 40, MonthlyResetsAt: reset, UpdatedAt: now.Unix()})
-	// 80% reaches quota_stop_percent, so its 20 remaining units are frozen.
+	// A monthly cooldown (here from Quick refusing turns) freezes the 20
+	// units its reading still shows.
 	store.UpdateQuota("stopped", &QuotaInfo{MonthlyLimit: 100, MonthlyUsed: 80, MonthlyPercent: 80, MonthlyResetsAt: reset, UpdatedAt: now.Unix()})
+	store.MarkCooldownWithKind("stopped", CooldownMonthlyQuota, time.Hour, "monthly usage limit")
 
 	capacity := store.Capacity(now)
 	if capacity.MonthlyUnitsLeft != 60 {

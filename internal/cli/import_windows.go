@@ -41,7 +41,7 @@ type winCredential struct {
 // and stores them (0600) in the accounts directory without printing secrets.
 func RunImportDesktop(args []string) error {
 	fs := flag.NewFlagSet("import-desktop", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir and accounts_dir")
+	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir")
 	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (default data/accounts)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL to assign to imported accounts")
 	filter := fs.String("filter", "quickwork-social-*", "Windows Credential Manager target filter")

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"quick2api/internal/auth"
-	"quick2api/internal/config"
 )
 
 // alertSample is the totals reading the error-rate window compares against.
@@ -62,34 +61,40 @@ func (s *Server) watchAlerts(ctx context.Context) {
 	}
 }
 
+// The alert thresholds.
+const (
+	// alertPoolMin is the usable-account count below which pool_low fires.
+	alertPoolMin = 3
+	// alertRunwayHours makes pool_runway_low fire when the estimated monthly
+	// runway is shorter than this many hours.
+	alertRunwayHours = 24
+	// alertTrialDays makes trial_ending fire when free trials end within this
+	// many days.
+	alertTrialDays = 7
+	// alertMinInterval suppresses a repeat of one event.
+	alertMinInterval = 15 * time.Minute
+)
+
 // evaluateAlerts raises pool_low and error_rate when they start, and one
 // recovered when neither holds any more.
 func (s *Server) evaluateAlerts() {
 	if s.alerts == nil {
 		return
 	}
-	cfg := s.conf()
 	s.alertMu.Lock()
 	defer s.alertMu.Unlock()
 
-	poolLow := false
-	if cfg.AlertPoolMin > 0 {
-		usable := s.usableAccounts()
-		poolLow = usable < cfg.AlertPoolMin
-		if poolLow && !s.alertPoolLow {
-			s.alerts.Notify("pool_low", "warning",
-				fmt.Sprintf("Only %d usable accounts are left (alert_pool_min %d).", usable, cfg.AlertPoolMin),
-				map[string]any{"usable": usable, "minimum": cfg.AlertPoolMin})
-		}
+	usable := s.usableAccounts()
+	poolLow := usable < alertPoolMin
+	if poolLow && !s.alertPoolLow {
+		s.alerts.Notify("pool_low", "warning",
+			fmt.Sprintf("Only %d usable accounts are left (fewer than %d).", usable, alertPoolMin),
+			map[string]any{"usable": usable, "minimum": alertPoolMin})
 	}
 
 	now := time.Now()
-	if cfg.AlertRunwayHours > 0 {
-		s.alertRunway(s.store.Capacity(now), cfg)
-	}
-	if cfg.AlertTrialDays > 0 {
-		s.alertTrials(s.store.TrialsEndingWithin(now, time.Duration(cfg.AlertTrialDays)*24*time.Hour), cfg)
-	}
+	s.alertRunway(s.store.Capacity(now))
+	s.alertTrials(s.store.TrialsEndingWithin(now, alertTrialDays*24*time.Hour))
 	snap := s.metrics.Snapshot()
 	s.alertSamples = append(s.alertSamples, alertSample{at: now, requests: snap.Totals.Requests, success: snap.Totals.Success})
 	cutoff := now.Add(-6 * time.Minute)
@@ -123,7 +128,7 @@ func (s *Server) evaluateAlerts() {
 
 	if (s.alertPoolLow || s.alertErrorRate) && !poolLow && !errorRate {
 		s.alerts.Notify("recovered", "info", "The pool and the success rate are healthy again.",
-			map[string]any{"usable": s.usableAccounts(), "minimum": cfg.AlertPoolMin})
+			map[string]any{"usable": s.usableAccounts(), "minimum": alertPoolMin})
 	}
 	s.alertPoolLow = poolLow
 	s.alertErrorRate = errorRate
@@ -131,11 +136,10 @@ func (s *Server) evaluateAlerts() {
 
 // alertRunway raises pool_runway_low when the burn history is long enough to
 // mean something and the estimated monthly runway is shorter than
-// alert_runway_hours. It repeats at most once every six hours, whatever
-// alert_min_interval_sec says.
-func (s *Server) alertRunway(capacity auth.Capacity, cfg *config.Config) {
+// alertRunwayHours. It repeats at most once every six hours.
+func (s *Server) alertRunway(capacity auth.Capacity) {
 	if capacity.RunwayHours == nil || capacity.BurnWindowHours < 1 ||
-		*capacity.RunwayHours >= float64(cfg.AlertRunwayHours) {
+		*capacity.RunwayHours >= alertRunwayHours {
 		return
 	}
 	next := "no known reset"
@@ -152,24 +156,24 @@ func (s *Server) alertRunway(capacity auth.Capacity, cfg *config.Config) {
 		"runway_hours":       *capacity.RunwayHours,
 		"next_reset_at":      capacity.NextResetAt,
 		"next_reset_units":   capacity.NextResetUnits,
-		"alert_runway_hours": cfg.AlertRunwayHours,
+		"threshold_hours":    alertRunwayHours,
 	}, 6*time.Hour)
 }
 
 // alertTrials raises trial_ending while usable accounts' free trials end
-// within alert_trial_days: after that they have no quota, and their monthly
+// within alertTrialDays: after that they have no quota, and their monthly
 // reset restores none. It repeats at most once a day.
-func (s *Server) alertTrials(ending auth.TrialsEnding, cfg *config.Config) {
+func (s *Server) alertTrials(ending auth.TrialsEnding) {
 	if ending.Accounts == 0 {
 		return
 	}
 	message := fmt.Sprintf("%d accounts' free trials end within %d days, the first at %s; %d monthly units are left on them.",
-		ending.Accounts, cfg.AlertTrialDays, time.Unix(ending.FirstEnds, 0).UTC().Format("2006-01-02 15:04 MST"), ending.UnitsLeft)
+		ending.Accounts, alertTrialDays, time.Unix(ending.FirstEnds, 0).UTC().Format("2006-01-02 15:04 MST"), ending.UnitsLeft)
 	s.alerts.NotifyKeyedEvery("trial_ending", "trial_ending", "warning", message, map[string]any{
-		"accounts":         ending.Accounts,
-		"first_ends":       ending.FirstEnds,
-		"units_left":       ending.UnitsLeft,
-		"alert_trial_days": cfg.AlertTrialDays,
+		"accounts":    ending.Accounts,
+		"first_ends":  ending.FirstEnds,
+		"units_left":  ending.UnitsLeft,
+		"within_days": alertTrialDays,
 	}, 24*time.Hour)
 }
 

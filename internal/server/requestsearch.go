@@ -40,7 +40,7 @@ func (s *Server) handleAdminRequestSearch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.convlog == nil {
-		writeOpenAIError(w, http.StatusNotFound, "request_log_disabled", "invalid_request_error", "Request logging is off (request_log=false).")
+		writeOpenAIError(w, http.StatusNotFound, "request_log_disabled", "invalid_request_error", "The request log is not available.")
 		return
 	}
 	mode := s.contentLogMode()
@@ -105,7 +105,7 @@ func (s *Server) handleAdminRequestSearch(w http.ResponseWriter, r *http.Request
 		Q:            q,
 		SearchResult: result,
 		Mode:         mode,
-		ContentDays:  s.conf().RequestLogContentDays,
+		ContentDays:  s.contentDays(),
 		ElapsedMs:    time.Since(started).Milliseconds(),
 	})
 }

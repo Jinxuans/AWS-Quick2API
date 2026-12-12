@@ -33,7 +33,7 @@ func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, metho
 	if body == nil {
 		body = map[string]any{}
 	}
-	params := map[string]string{"_method": method, "surfaceType": m.surfaceType}
+	params := map[string]string{"_method": method, "surfaceType": surfaceType}
 	for key, value := range query {
 		params[key] = value
 	}
@@ -226,7 +226,7 @@ func (v cloudSkillView) summary() *auth.CloudSkills {
 func (m *Manager) toggleCloudSkill(ctx context.Context, acct auth.Account, kind, id string, enabled bool) error {
 	payload := map[string]any{"skill_id": id, "enabled": enabled}
 	if kind == toggleIntegration {
-		payload = map[string]any{"id": id, "enabled": enabled, "surfaceType": m.surfaceType}
+		payload = map[string]any{"id": id, "enabled": enabled, "surfaceType": surfaceType}
 	}
 	raw, err := m.invokeAgent(ctx, acct, http.MethodPost, "api/ws-rpc", map[string]any{"type": kind, "payload": payload})
 	if err != nil {

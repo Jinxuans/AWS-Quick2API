@@ -108,14 +108,13 @@ func TestCloudSkillsSweepDisablesNewAndExistingAccountsButNotRestoredOnes(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
 	cfg.AdminAPIKeys = []string{"sk-admin"}
 	cfg.AccountsDir = accDir
-	cfg.CloudSkillsAutoDisable = true
 	s := New(cfg, store, mgr)
 	ctx := context.Background()
 

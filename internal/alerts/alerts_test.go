@@ -9,6 +9,25 @@ import (
 	"time"
 )
 
+// The bot platforms are told apart by their webhook hosts; anything else,
+// a relay of the owner's own included, gets the generic JSON.
+func TestKindForFollowsTheWebhookHost(t *testing.T) {
+	for url, want := range map[string]Kind{
+		"https://open.feishu.cn/open-apis/bot/v2/hook/abc":         Feishu,
+		"https://open.larksuite.com/open-apis/bot/v2/hook/abc":     Feishu,
+		"https://oapi.dingtalk.com/robot/send?access_token=abc":    Dingtalk,
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc": Wecom,
+		"https://HOOKS.slack.com/services/T0/B0/x":                 Slack,
+		"https://alerts.example.com/hook":                          Generic,
+		"https://open.feishu.cn.example.com/hook":                  Generic,
+		"not a url\x7f": Generic,
+	} {
+		if got := KindFor(url); got != want {
+			t.Errorf("KindFor(%q) = %q, want %q", url, got, want)
+		}
+	}
+}
+
 // Each format carries the alert in the shape its platform expects.
 func TestNotifierFormats(t *testing.T) {
 	cases := []struct {
@@ -153,7 +172,7 @@ func TestUnsetNotifierSendsNothing(t *testing.T) {
 }
 
 // An event with its own cadence repeats after its interval even when
-// alert_min_interval_sec is much longer, and not before.
+// the notifier's MinInterval is much longer, and not before.
 func TestNotifyKeyedEveryUsesItsOwnInterval(t *testing.T) {
 	received := make(chan string, 4)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -164,15 +164,6 @@ func (m *Manager) qbsEvent(ctx context.Context, acct auth.Account, kind string, 
 	return json.RawMessage(encoded), err
 }
 
-// SetOutpostCleanupInterval sets how often every account's dead device
-// records are removed; <= 0 pauses the janitor.
-func (m *Manager) SetOutpostCleanupInterval(interval time.Duration) {
-	m.outpostEvery.Store(int64(interval))
-}
-
-// SetOutpostCleanupDryRun makes the janitor only log what it would remove.
-func (m *Manager) SetOutpostCleanupDryRun(on bool) { m.outpostDry.Store(on) }
-
 // SetOutpostCleanupWorkers sets how many accounts are cleaned at the same
 // time, in the periodic sweep and in a bulk cleanup; < 1 means one.
 func (m *Manager) SetOutpostCleanupWorkers(n int) { m.outpostPar.Store(int64(max(n, 1))) }
@@ -180,11 +171,9 @@ func (m *Manager) SetOutpostCleanupWorkers(n int) { m.outpostPar.Store(int64(max
 func (m *Manager) outpostWorkers() int { return max(int(m.outpostPar.Load()), 1) }
 
 // StartOutpostJanitor removes dead device records from every usable account,
-// outpost_cleanup_parallel accounts at a time, every interval (see
-// SetOutpostCleanupInterval).
-func (m *Manager) StartOutpostJanitor(ctx context.Context, interval time.Duration, dryRun bool) {
-	m.SetOutpostCleanupInterval(interval)
-	m.SetOutpostCleanupDryRun(dryRun)
+// outpostWorkers accounts at a time, every interval.
+func (m *Manager) StartOutpostJanitor(ctx context.Context, interval time.Duration) {
+	m.outpostEvery.Store(int64(interval))
 	go func() {
 		next := time.Now().Add(outpostFirstRun)
 		timer := time.NewTimer(outpostTick)
@@ -204,8 +193,8 @@ func (m *Manager) StartOutpostJanitor(ctx context.Context, interval time.Duratio
 	}()
 }
 
-// sweepOutposts cleans every usable account once, outpost_cleanup_parallel
-// accounts at a time: the device API limits each account on its own, so the
+// sweepOutposts cleans every usable account once, outpostWorkers accounts at
+// a time: the device API limits each account on its own, so the
 // accounts do not wait for each other, only an account's own records are
 // worked off one by one.
 func (m *Manager) sweepOutposts(ctx context.Context) {
@@ -218,13 +207,8 @@ func (m *Manager) sweepOutposts(ctx context.Context) {
 	if len(ids) == 0 {
 		return
 	}
-	dry := m.outpostDry.Load()
-	verb := "removed"
-	if dry {
-		verb = "would remove"
-	}
 	began := time.Now()
-	var cleaned, removable, removed, failed atomic.Int64
+	var cleaned, removed, failed atomic.Int64
 	runOutpostPool(m.outpostWorkers(), len(ids), func(i int) {
 		if ctx.Err() != nil {
 			return
@@ -241,18 +225,13 @@ func (m *Manager) sweepOutposts(ctx context.Context) {
 			return
 		}
 		cleaned.Add(1)
-		removable.Add(int64(report.Removable))
 		removed.Add(int64(report.Removed))
 		failed.Add(int64(report.Failed))
-		logOutpostReport(ids[i], "", verb, report)
+		logOutpostReport(ids[i], "", report)
 	})
 	if cleaned.Load() > 0 {
-		done := removed.Load()
-		if dry {
-			done = removable.Load()
-		}
-		log.Printf("[outposts] sweep of %d accounts done in %s, %d at a time: %d had dead records, %s %d, %d failed",
-			len(ids), time.Since(began).Round(time.Second), m.outpostWorkers(), cleaned.Load(), verb, done, failed.Load())
+		log.Printf("[outposts] sweep of %d accounts done in %s, %d at a time: %d had dead records, removed %d, %d failed",
+			len(ids), time.Since(began).Round(time.Second), m.outpostWorkers(), cleaned.Load(), removed.Load(), failed.Load())
 	}
 }
 
@@ -272,9 +251,9 @@ func (r outpostReport) stoppedNote() string {
 }
 
 // logOutpostReport writes what one account's cleanup did; how says who ran it.
-func logOutpostReport(accountID, how, verb string, r outpostReport) {
-	log.Printf("[outposts] account=%s%s %s %d of %d removable (%d gateway, %d empty), %d failed, %d records in all%s",
-		accountID, how, verb, r.Removed, r.Removable, r.Gateway, r.Empty, r.Failed, r.Listed, r.stoppedNote())
+func logOutpostReport(accountID, how string, r outpostReport) {
+	log.Printf("[outposts] account=%s%s removed %d of %d removable (%d gateway, %d empty), %d failed, %d records in all%s",
+		accountID, how, r.Removed, r.Removable, r.Gateway, r.Empty, r.Failed, r.Listed, r.stoppedNote())
 }
 
 // ErrOutpostsBusy is the answer while another read or cleanup of the same
@@ -376,20 +355,18 @@ func (m *Manager) ScanOutposts(ctx context.Context, accountID string) (auth.Outp
 		return auth.OutpostInfo{}, fmt.Errorf("list devices: %w", err)
 	}
 	census := takeOutpostCensus(records, m.heldOutposts(), time.Now())
-	census.info.DryRun = m.outpostDry.Load()
 	return m.noteOutposts(accountID, census.info, 0), nil
 }
 
 // cleanOutposts removes one account's dead device records and leaves the
-// reading of what is left in the account's status. In dry-run mode it only
-// counts them.
+// reading of what is left in the account's status.
 func (m *Manager) cleanOutposts(ctx context.Context, accountID string) (outpostReport, error) {
 	release, ok := m.lockOutposts(accountID)
 	if !ok {
 		return outpostReport{}, ErrOutpostsBusy
 	}
 	defer release()
-	return m.cleanLocked(ctx, accountID, m.outpostDry.Load(), outpostBudget)
+	return m.cleanLocked(ctx, accountID, outpostBudget)
 }
 
 // outpostManualBudget bounds a cleanup an admin started: nothing else waits
@@ -416,10 +393,8 @@ type OutpostCleanupStart struct {
 // background, and returns at once: a backlog takes minutes, a removal about
 // two seconds. Progress shows in the account's status (the reading, and
 // OutpostsBusy until the work ends). The same records qualify as in the
-// periodic cleanup, but this one removes even while outpost_cleanup_dry_run
-// is on: an admin asked for it by name. It ends early when the manager
-// closes. ErrOutpostsBusy when the account's records are being read or
-// cleaned already.
+// periodic cleanup. It ends early when the manager closes. ErrOutpostsBusy
+// when the account's records are being read or cleaned already.
 func (m *Manager) StartOutpostCleanup(accountID string) error {
 	release, ok := m.lockOutposts(accountID)
 	if !ok {
@@ -430,7 +405,7 @@ func (m *Manager) StartOutpostCleanup(accountID string) error {
 }
 
 // StartOutpostCleanups starts the same cleanup for many accounts at once,
-// outpost_cleanup_parallel of them at a time, and returns at once. Every
+// outpostWorkers of them at a time, and returns at once. Every
 // started account is marked busy right away, so a second request for it is
 // refused while it waits for its turn. Accounts that cannot be cleaned are
 // counted, not failed.
@@ -485,7 +460,7 @@ func (m *Manager) runClaimed(claims []outpostClaim) {
 			if ctx.Err() != nil {
 				return
 			}
-			report, err := m.cleanLocked(ctx, claim.id, false, outpostManualBudget)
+			report, err := m.cleanLocked(ctx, claim.id, outpostManualBudget)
 			if err != nil {
 				failed.Add(1)
 				log.Printf("[outposts] account=%s manual cleanup: %v", claim.id, err)
@@ -493,7 +468,7 @@ func (m *Manager) runClaimed(claims []outpostClaim) {
 			}
 			removed.Add(int64(report.Removed))
 			failed.Add(int64(report.Failed))
-			logOutpostReport(claim.id, " (manual)", "removed", report)
+			logOutpostReport(claim.id, " (manual)", report)
 		})
 		if len(claims) > 1 {
 			log.Printf("[outposts] manual cleanup of %d accounts done in %s: %d records removed, %d failed",
@@ -528,8 +503,8 @@ func runOutpostPool(workers, n int, work func(i int)) {
 }
 
 // cleanLocked cleans one account whose device records the caller holds with
-// lockOutposts. dry only counts; budget bounds the time spent removing.
-func (m *Manager) cleanLocked(ctx context.Context, accountID string, dry bool, budget time.Duration) (outpostReport, error) {
+// lockOutposts; budget bounds the time spent removing.
+func (m *Manager) cleanLocked(ctx context.Context, accountID string, budget time.Duration) (outpostReport, error) {
 	var report outpostReport
 	records, err := m.listOutposts(ctx, accountID)
 	if err != nil {
@@ -545,11 +520,7 @@ func (m *Manager) cleanLocked(ctx context.Context, accountID string, dry bool, b
 		}
 	}
 	report.Removable = len(census.todo)
-	census.info.DryRun = dry
 	m.noteOutposts(accountID, census.info, 0)
-	if dry {
-		return report, nil
-	}
 
 	deadline := time.Now().Add(budget)
 	backoff := outpostBackoffFirst
@@ -632,9 +603,6 @@ func (m *Manager) heldOutposts() map[string]bool {
 		held[spare.conv.outpost] = true
 	}
 	m.warm.mu.Unlock()
-	for _, id := range m.poolDeviceIDs() {
-		held[id] = true
-	}
 	return held
 }
 

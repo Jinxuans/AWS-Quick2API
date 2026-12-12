@@ -12,11 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"quick2api/internal/clientversion"
 	"quick2api/internal/instancelock"
 
 	"quick2api/internal/apikeys"
@@ -123,7 +123,10 @@ func main() {
 		log.Fatalf("[quick2api] %v", err)
 	}
 	defer dirLock.Release()
-	clientversion.Set(cfg.ClientVersion)
+	if len(cfg.Retired) > 0 {
+		log.Printf("[quick2api] WARNING: %d retired setting(s) have no effect any more and can be removed (README「固定行为」): %s",
+			len(cfg.Retired), strings.Join(cfg.Retired, ", "))
+	}
 	adminPass, generatedPass := cfg.EnsureAdminPassword()
 	if generatedPass {
 		// Print generated password only to stderr (never into the in-memory /admin/logs buffer).
@@ -152,31 +155,18 @@ func main() {
 	} else {
 		log.Printf("[quick2api] /admin auth: console session only (admin_api_keys not set)")
 	}
-	store, err := auth.NewStore(cfg.AccountsDir, cfg.RefreshLead(), cfg.ProxyURL)
+	store, err := auth.NewStore(cfg.AccountsDir, auth.RefreshLead, cfg.ProxyURL)
 	if err != nil {
 		log.Fatalf("[quick2api] init account store: %v", err)
 	}
-	store.SetQuotaStopPercent(cfg.QuotaStopPercent)
-	store.SetQuotaWeighting(cfg.QuotaWeighting)
-	store.SetPreloadHalfLife(cfg.PreloadDemoteHalfLife())
+	store.SetPreloadHalfLife(preloadHalfLife)
 	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsDir)
 
-	manager, err := quick.NewManager(store, cfg.DefaultSurface, cfg.ShouldDeleteSession(), cfg.ProxyURL, cfg.Debug)
+	manager, err := quick.NewManager(store, cfg.ProxyURL, cfg.Debug)
 	if err != nil {
 		log.Fatalf("[quick2api] init quick manager: %v", err)
 	}
-	manager.SetStreamIdleTimeout(cfg.StreamIdleTimeout())
-	manager.SetSessionTTL(cfg.SessionTTL())
-	manager.SetMaxSessionsPerAccount(cfg.MaxSessionsPerAccount)
-	manager.SetMaxConnectionsPerAccount(cfg.MaxConnectionsPerAccount)
-	manager.SetWarmSpare(cfg.WarmSpare())
-	manager.SetWarmSpareMax(cfg.WarmSpareMax)
-	manager.SetPromptAffinity(cfg.PromptAffinity())
-	manager.SetDevicePool(cfg.DevicePool)
-	manager.SetPendingToolRetire(cfg.PendingToolRetire())
-	manager.SetStagingImport(cfg.StagingMode == config.StagingImport)
-	manager.SetExperimentPercent(cfg.ExperimentPercent)
-	manager.SetDormantTTL(cfg.DormantTTL())
+	manager.SetWarmSpare(warmSpareIdle)
 	statePath := cfg.SessionStatePath()
 	restored, pendingDeletes, err := manager.EnableSessionState(statePath)
 	if err != nil {
@@ -189,10 +179,10 @@ func main() {
 	store.StartBackgroundRefresher(bgCtx)
 	// Cooldowns, quota readings and failure counts go into the account files.
 	store.StartStateFlusher(bgCtx, 30*time.Second)
-	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
-	manager.SetOutpostCleanupWorkers(cfg.OutpostCleanupWorkers())
-	manager.StartOutpostJanitor(bgCtx, cfg.OutpostCleanupInterval(), cfg.OutpostCleanupDryRun)
-	manager.StartIsolationSweeper(bgCtx, cfg.IsolationSweepInterval())
+	manager.StartQuotaRefresher(bgCtx, quotaRefreshEvery)
+	manager.SetOutpostCleanupWorkers(outpostCleanupWorkers)
+	manager.StartOutpostJanitor(bgCtx, outpostCleanupEvery)
+	manager.StartIsolationSweeper(bgCtx, isolationSweepEvery)
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
 	go func() {
 		select {
@@ -246,21 +236,17 @@ func main() {
 		log.Fatalf("[quick2api] %v", err)
 	}
 	handler.SetKeyPolicies(bgCtx, keyPolicies, 10*time.Second)
-	var requestLog *convlog.Logger
-	if cfg.RequestLogEnabled() {
-		// Content retention applies even with content logging off, so text
-		// left by an earlier "errors"/"all" run still expires.
-		opened, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(), convlog.WithContentRetention(cfg.ContentRetention()))
-		if err != nil {
-			log.Fatalf("[quick2api] open request log %s: %v", cfg.RequestLogDir, err)
-		}
-		requestLog = opened
-		defer requestLog.Close()
-		handler.SetConversationLog(requestLog)
-		log.Printf("[quick2api] request log: %s (retention %d days)", cfg.RequestLogDir, cfg.LogRetentionDays)
-		if warning := cfg.ContentWarning(); warning != "" {
-			log.Printf("[quick2api] WARNING: %s", warning)
-		}
+	// Content retention applies even with content logging off, so text left
+	// by an earlier "errors"/"all" run still expires.
+	requestLog, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(), convlog.WithContentRetention(cfg.ContentRetention()))
+	if err != nil {
+		log.Fatalf("[quick2api] open request log %s: %v", cfg.RequestLogDir, err)
+	}
+	defer requestLog.Close()
+	handler.SetConversationLog(requestLog)
+	log.Printf("[quick2api] request log: %s (retention %d days)", cfg.RequestLogDir, cfg.LogRetentionDays)
+	if warning := cfg.ContentWarning(); warning != "" {
+		log.Printf("[quick2api] WARNING: %s", warning)
 	}
 	httpServers := make([]*http.Server, 0, len(cfg.ListenAddrs))
 	var listeners []net.Listener
@@ -323,7 +309,7 @@ func main() {
 		if err := handler.FlushState(); err != nil {
 			log.Printf("[quick2api] WARNING: %v", err)
 		}
-		drainOnSignal(handler, listeners, cfg.ShutdownGrace())
+		drainOnSignal(handler, listeners, shutdownGrace)
 	case <-handler.RestartRequested():
 		restart = true
 		log.Printf("[quick2api] update installed; shutting down to start the new version...")
@@ -364,6 +350,26 @@ func main() {
 // process to exit before it gives up.
 const dirLockWait = 15 * time.Second
 
+// The gateway's fixed background timings (README「固定行为」).
+const (
+	// warmSpareIdle is how long an unused pre-dialed socket is kept.
+	warmSpareIdle = 5 * time.Minute
+	// preloadHalfLife is how fast a first turn that missed its client tools
+	// stops counting against its account.
+	preloadHalfLife = time.Hour
+	// quotaRefreshEvery, outpostCleanupEvery and isolationSweepEvery are how
+	// often every account's quota is read, its dead device records removed,
+	// and its Agent Files and conversation memories cleared.
+	quotaRefreshEvery   = 10 * time.Minute
+	outpostCleanupEvery = 30 * time.Minute
+	isolationSweepEvery = 30 * time.Minute
+	// outpostCleanupWorkers is how many accounts the device cleanup works on
+	// at once; the device API limits each account on its own.
+	outpostCleanupWorkers = 4
+	// shutdownGrace is how long a signal lets in-flight requests finish.
+	shutdownGrace = time.Minute
+)
+
 // signalDrain is what a signal drain does to the API server: turn new requests
 // away, wait for the admitted ones, and cancel whatever outlives the grace.
 type signalDrain interface {
@@ -381,11 +387,6 @@ func drainOnSignal(handler signalDrain, listeners []net.Listener, grace time.Dur
 	handler.BeginShutdown()
 	for _, ln := range listeners {
 		_ = ln.Close()
-	}
-	if grace < 0 {
-		log.Printf("[quick2api] shutdown_grace_sec < 0; exiting without draining")
-		handler.CancelInflight()
-		return
 	}
 	log.Printf("[quick2api] draining in-flight requests for up to %s", grace)
 	if !handler.WaitInflight(grace) {

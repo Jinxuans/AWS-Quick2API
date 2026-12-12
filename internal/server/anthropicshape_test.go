@@ -29,7 +29,7 @@ func decodeAnthropicError(t *testing.T, w *httptest.ResponseRecorder) anthropicE
 // /v1/messages: the key, the method, an oversized body and the update drain.
 func TestAnthropicPreHandlerErrorsUseAnthropicShape(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().MaxBodyMB = 1
+	srv.maxBody = 1 << 20
 
 	t.Run("invalid key", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{}`))

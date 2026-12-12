@@ -23,8 +23,8 @@ api_keys:
 admin_api_keys:
   - sk-test-admin-0001
 
-# idle socket time
-session_ttl_sec: 300
+# turns at once
+max_concurrent_turns: 300
 
 listen_addrs:
   - 127.0.0.1:18082
@@ -36,18 +36,19 @@ func newConfigServer(t *testing.T) (*Server, string) {
 	dir := t.TempDir()
 	accounts := newAccountsDir(t, `{"accounts":[{"id":"t1","tenant_url":"https://example.invalid","access_token":"at","access_token_expiry":2000000000}]}`)
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte(testConfigYAML+"accounts_dir: "+filepath.ToSlash(accounts)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(testConfigYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.AccountsDir = accounts
 	store, err := auth.NewStore(cfg.AccountsDir, 5*time.Minute, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := quick.NewManager(store, "", true, "", false)
+	mgr, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,22 +105,25 @@ func TestConfigEditAppliesAtOnceOrWaitsForRestart(t *testing.T) {
 
 	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
 		"hash":   hash,
-		"values": map[string]any{"session_ttl_sec": 900, "listen_addrs": []string{"127.0.0.1:19999"}},
+		"values": map[string]any{"max_concurrent_turns": 900, "listen_addrs": []string{"127.0.0.1:19999"}},
 	})
 	if code != http.StatusOK {
 		t.Fatalf("PUT: %d %v", code, change)
 	}
-	if got := change["applied"].([]any); len(got) != 1 || got[0] != "session_ttl_sec" {
+	if got := change["applied"].([]any); len(got) != 1 || got[0] != "max_concurrent_turns" {
 		t.Fatalf("applied = %v", got)
 	}
 	if got := change["restart"].([]any); len(got) != 1 || got[0] != "listen_addrs" {
 		t.Fatalf("restart = %v", got)
 	}
-	if srv.conf().SessionTTLSec != 900 || srv.conf().ListenAddrs[0] != "127.0.0.1:18082" {
-		t.Fatalf("running config: ttl %d, listen %v", srv.conf().SessionTTLSec, srv.conf().ListenAddrs)
+	if srv.conf().MaxConcurrentTurn != 900 || srv.conf().ListenAddrs[0] != "127.0.0.1:18082" {
+		t.Fatalf("running config: turns %d, listen %v", srv.conf().MaxConcurrentTurn, srv.conf().ListenAddrs)
+	}
+	if srv.conf().AccountsDir == "" || filepath.Dir(srv.conf().AccountsDir) == srv.conf().DataDir {
+		t.Fatalf("a save moved the running accounts directory to %q", srv.conf().AccountsDir)
 	}
 	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "# idle socket time\nsession_ttl_sec: 900\n") || !strings.Contains(string(data), "# test config\n\napi_keys:") {
+	if !strings.Contains(string(data), "# turns at once\nmax_concurrent_turns: 900\n") || !strings.Contains(string(data), "# test config\n\napi_keys:") {
 		t.Fatalf("the file lost its comments or blank lines:\n%s", data)
 	}
 
@@ -133,7 +137,7 @@ func TestConfigEditAppliesAtOnceOrWaitsForRestart(t *testing.T) {
 
 	// An edit based on a stale read is refused.
 	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
-		"hash": hash, "values": map[string]any{"session_ttl_sec": 60},
+		"hash": hash, "values": map[string]any{"max_concurrent_turns": 60},
 	}); code != http.StatusConflict {
 		t.Fatalf("stale hash: %d %v", code, body)
 	}
@@ -238,51 +242,50 @@ func TestConfigPasswordChangeSignsOutOtherSessions(t *testing.T) {
 	}
 }
 
-// The warm spare and reply cache keys show up on the settings page with a
-// description although config.yaml does not mention them; saving one writes
-// it into the file and applies it at once, and a bad value is refused.
-func TestConfigPageListsAndAppliesTheCacheAndSpareKeys(t *testing.T) {
+// A file written for an older version keeps working in the console: its
+// retired keys are listed with what the gateway does instead, never shown or
+// accepted as settings, and a save leaves their lines alone. A key the file
+// lacks shows its default and description.
+func TestConfigPageListsRetiredKeys(t *testing.T) {
 	srv, path := newConfigServer(t)
+	if err := os.WriteFile(path, []byte(testConfigYAML+"warm_spare_sec: 60\nreply_cache_sec: 3600\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cookie := adminCookie(t, srv)
 	code, view := adminCall(t, srv, cookie, http.MethodGet, "/admin/config", nil)
-	if code != http.StatusOK {
+	if code != http.StatusOK || view["error"] != nil {
 		t.Fatalf("GET: %d %v", code, view)
 	}
-	for _, key := range []string{"warm_spare_sec", "warm_spare_max", "reply_cache_sec", "reply_cache_probe_sec", "reply_cache_variants", "reply_cache_max_chars", "reply_cache_entries"} {
-		field := configField(view, key)
-		if field == nil {
-			t.Fatalf("%s is missing from the settings page", key)
+	retired, _ := view["retired"].([]any)
+	if len(retired) != 2 {
+		t.Fatalf("retired = %v, want the two old keys", view["retired"])
+	}
+	for i, key := range []string{"warm_spare_sec", "reply_cache_sec"} {
+		entry, _ := retired[i].(map[string]any)
+		if entry["key"] != key || entry["note"] == "" {
+			t.Fatalf("retired[%d] = %v, want %s with a note", i, entry, key)
 		}
-		if field["type"] != "int" || field["apply"] != "hot" || field["in_file"] != false {
-			t.Fatalf("%s view = %v, want a hot int shown with its default", key, field)
-		}
-		if comment, _ := field["comment"].(string); comment == "" {
-			t.Fatalf("%s has no description on the settings page", key)
+		if configField(view, key) != nil {
+			t.Fatalf("%s is shown as a setting", key)
 		}
 	}
-
-	hash := configHash(t, srv, cookie)
-	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
-		"hash": hash, "values": map[string]any{"reply_cache_sec": 3600, "warm_spare_max": 2},
-	})
-	if code != http.StatusOK {
-		t.Fatalf("PUT: %d %v", code, change)
-	}
-	if !srv.replies.Enabled() || srv.conf().WarmSpareMax != 2 {
-		t.Fatalf("not applied: cache on=%v, warm_spare_max=%d", srv.replies.Enabled(), srv.conf().WarmSpareMax)
-	}
-	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "reply_cache_sec: 3600") || !strings.Contains(string(data), "warm_spare_max: 2") {
-		t.Fatalf("the file does not carry the new values:\n%s", data)
+	if field := configField(view, "trusted_proxies"); field == nil || field["in_file"] != false || field["comment"] == "" {
+		t.Fatalf("trusted_proxies view = %v, want its default with a description", field)
 	}
 
 	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
-		"hash": configHash(t, srv, cookie), "values": map[string]any{"warm_spare_max": -1},
+		"hash": configHash(t, srv, cookie), "values": map[string]any{"warm_spare_sec": 300},
 	}); code != http.StatusBadRequest {
-		t.Fatalf("a negative warm_spare_max: %d %v", code, body)
+		t.Fatalf("a retired key was accepted: %d %v", code, body)
 	}
-	if srv.conf().WarmSpareMax != 2 {
-		t.Fatal("a refused edit must leave the running value alone")
+	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": configHash(t, srv, cookie), "values": map[string]any{"debug": true},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT beside retired keys: %d %v", code, change)
+	}
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "warm_spare_sec: 60\n") || !strings.Contains(string(data), "debug: true\n") {
+		t.Fatalf("the save rewrote the retired lines or lost the new one:\n%s", data)
 	}
 }
 

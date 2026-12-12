@@ -4,7 +4,7 @@ services:
     build: .
     container_name: quick2api
     restart: unless-stopped
-    # SIGTERM gets the full shutdown_grace_sec (default 60 s) plus the flush.
+    # SIGTERM gets the gateway's 60 s drain plus the flush.
     stop_grace_period: 90s
     # The port is published to the host loopback only; put Nginx in front for
     # HTTPS (README, 生产环境部署指南). Use "18082:18082" to expose it on the LAN:
@@ -23,9 +23,6 @@ services:
       - ./data:/data
     environment:
       QUICK2API_LISTEN: 0.0.0.0:18082
-      # The container is upgraded by pulling a new image, not by replacing the
-      # program inside it.
-      QUICK2API_SELF_UPDATE: "false"
       # Nginx on the host reaches the container from this network's gateway, so
       # that one address is trusted — not the whole subnet: any container on a
       # trusted subnet could write its own X-Forwarded-For hop (README,

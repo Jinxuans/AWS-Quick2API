@@ -314,7 +314,9 @@ func TestStoreQuotaLeftShortensQuotaCooldown(t *testing.T) {
 	}
 }
 
-func TestStoreQuotaStopPercent(t *testing.T) {
+// Quota left keeps an account in the pool however much is used; only an
+// exhausted window cools it down, for as long as Quick says.
+func TestStoreQuotaCoolsDownOnlyWhenExhausted(t *testing.T) {
 	dir := t.TempDir()
 	writeAccountFiles(t, dir, `{"accounts":[
 		{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at1","access_token_expiry":2000000000}
@@ -327,18 +329,18 @@ func TestStoreQuotaStopPercent(t *testing.T) {
 	cooling := func() int64 { return store.Statuses()[0].CooldownRemainingSec }
 
 	if kind, _ := store.UpdateQuota("a1", nearlyFull); kind != "" || cooling() != 0 {
-		t.Fatalf("with quota_stop_percent off, 92%% usage must leave the account available: kind=%q cooldown=%ds", kind, cooling())
+		t.Fatalf("92%% usage must leave the account available: kind=%q cooldown=%ds", kind, cooling())
 	}
 
-	store.SetQuotaStopPercent(90)
-	if kind, dur := store.UpdateQuota("a1", nearlyFull); kind != CooldownMonthlyQuota || dur != 6*time.Hour || cooling() <= 0 {
-		t.Fatalf("expected a 6h monthly cooldown at 92%% >= 90%%, got kind=%q dur=%v cooldown=%ds", kind, dur, cooling())
+	full := &QuotaInfo{MonthlyUsed: 600, MonthlyLimit: 600, SessionUsed: 10, SessionLimit: 100, SessionPercent: 10}
+	if kind, dur := store.UpdateQuota("a1", full); kind != CooldownMonthlyQuota || dur != 6*time.Hour || cooling() <= 0 {
+		t.Fatalf("expected a 6h monthly cooldown at 600/600, got kind=%q dur=%v cooldown=%ds", kind, dur, cooling())
 	}
 
 	store.ResetCooldown("a1")
-	session := &QuotaInfo{MonthlyUsed: 10, MonthlyLimit: 600, SessionUsed: 95, SessionLimit: 100, SessionResumeMin: 20}
+	session := &QuotaInfo{MonthlyUsed: 10, MonthlyLimit: 600, SessionUsed: 100, SessionLimit: 100, SessionResumeMin: 20}
 	if kind, dur := store.UpdateQuota("a1", session); kind != CooldownSessionQuota || dur != 20*time.Minute {
-		t.Fatalf("expected the session stop to apply from used/limit when Quick omits the percentage, got kind=%q dur=%v", kind, dur)
+		t.Fatalf("expected a session cooldown from used/limit when Quick omits the percentage, got kind=%q dur=%v", kind, dur)
 	}
 }
 

@@ -70,7 +70,7 @@ func TestUpstreamTextNeverReachesTheClient(t *testing.T) {
 		for _, midStream := range []bool{false, true} {
 			stub := newGatewayStub(t)
 			srv := newAccountsServer(t, stub.srv.URL, "a1")
-			srv.conf().SSEKeepAliveSec = -1
+			srv.keepAlive = 0
 			stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 				if midStream {
 					_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "partial "}})

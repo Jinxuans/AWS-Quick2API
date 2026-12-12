@@ -180,16 +180,11 @@ func (m *Manager) guardAccount(ctx context.Context, id string, memories bool) (I
 
 var errIsolationBusy = errors.New("isolation check already running")
 
-// SetIsolationInterval sets how often the sweep checks every account; <= 0
-// stops the sweep and the check after turns.
-func (m *Manager) SetIsolationInterval(interval time.Duration) {
-	m.isolationEvery.Store(int64(interval))
-}
-
-// StartIsolationSweeper checks every usable account every interval (see
-// SetIsolationInterval), the first time isolationFirstRun after start.
+// StartIsolationSweeper checks every usable account every interval, the
+// first time isolationFirstRun after start, and turns on the check after a
+// turn that ran one of Quick's own tools (noteQuickTools).
 func (m *Manager) StartIsolationSweeper(ctx context.Context, interval time.Duration) {
-	m.SetIsolationInterval(interval)
+	m.isolationEvery.Store(int64(interval))
 	go func() {
 		next := time.Now().Add(isolationFirstRun)
 		timer := time.NewTimer(isolationTick)

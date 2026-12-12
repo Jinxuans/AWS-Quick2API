@@ -79,20 +79,13 @@ func TestConfigApplyLabelsMatchBehavior(t *testing.T) {
 		value any
 	}{
 		// Read from s.conf() at use time or pushed to a component here.
-		{"quota_weighting", "stagger"},
 		{"trusted_proxies", []string{"10.9.8.0/24"}},
-		{"alert_runway_hours", 6},
-		{"alert_pool_min", 9},
-		{"metrics_token", "metrics-from-config"},
-		{"public_base_url", "https://quick.example.com/"},
+		{"log_retention_days", 7},
 	} {
 		resp := putConfigField(t, srv, tc.key, tc.value)
 		if !hasKey(resp.Applied, tc.key) || hasKey(resp.Restart, tc.key) {
 			t.Fatalf("%s: applied=%v restart=%v; want a live key", tc.key, resp.Applied, resp.Restart)
 		}
-	}
-	if got := srv.store.QuotaWeighting(); got != "stagger" {
-		t.Fatalf("quota_weighting not applied to the store: %q", got)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.RemoteAddr = "10.9.8.5:1234"
@@ -100,14 +93,8 @@ func TestConfigApplyLabelsMatchBehavior(t *testing.T) {
 	if got := srv.clientIP(req); got != "203.0.113.9" {
 		t.Fatalf("trusted_proxies not applied: client ip %q", got)
 	}
-	if got := srv.conf().AlertRunwayHours; got != 6 {
-		t.Fatalf("alert_runway_hours = %d", got)
-	}
-	if got := srv.conf().PublicBaseURL; got != "https://quick.example.com" {
-		t.Fatalf("public_base_url = %q", got)
-	}
-	if w := serve(t, srv, http.MethodGet, "/metrics", "metrics-from-config", "", nil); w.Code != http.StatusOK {
-		t.Fatalf("metrics_token not applied: %d %s", w.Code, w.Body.String())
+	if got := srv.conf().LogRetentionDays; got != 7 {
+		t.Fatalf("log_retention_days = %d", got)
 	}
 
 	for _, tc := range []struct {
@@ -116,9 +103,6 @@ func TestConfigApplyLabelsMatchBehavior(t *testing.T) {
 		old   any
 	}{
 		{"alert_webhook_url", "https://hooks.example/x", ""},
-		{"alert_webhook_format", "slack", "generic"},
-		{"alert_min_interval_sec", 60, 900},
-		{"shutdown_grace_sec", 120, 60},
 	} {
 		before := srv.conf().Get(tc.key)
 		resp := putConfigField(t, srv, tc.key, tc.value)

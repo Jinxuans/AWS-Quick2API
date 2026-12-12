@@ -6,8 +6,8 @@ import (
 )
 
 // replyCap ends a reply's text at the output limit its request set
-// (max_tokens, max_completion_tokens or max_output_tokens) when
-// enforce_max_tokens is on: Quick ignores the limit and generates past it.
+// (max_tokens, max_completion_tokens or max_output_tokens): Quick ignores
+// the limit and generates past it.
 // The text's tokens are estimated as a stop sequence's unreported output is
 // (estimateOutputTokens over the bytes), except that each CJK rune counts as
 // one token: about four bytes a token would make one undercount by a

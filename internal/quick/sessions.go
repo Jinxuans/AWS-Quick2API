@@ -146,12 +146,6 @@ type Route struct {
 	Imported int
 	// Thread is the cloud session the turn runs on; "" when none opened.
 	Thread string
-	// Staging is "import" when the earlier parts of the turn's staged
-	// message went in with the imported history (staging_mode import).
-	Staging string
-	// Cohort is the account's cohort, CohortExperiment or CohortControl:
-	// whether the experiments that are on applied to the turn (cohort.go).
-	Cohort string
 }
 
 // Turn runs one conversation turn. When the caller's history prefix matches a
@@ -159,17 +153,9 @@ type Route struct {
 // session is created and the prior history is imported once. The route is
 // reported even when the turn fails to start.
 func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) (<-chan StreamEvent, Route, error) {
-	cohort := m.Cohort(acct.ID)
-	if cohort == CohortControl {
-		// quick_system_prompt is an experiment.
-		req.SystemPrompt = ""
-	}
 	messages := chat.Normalize(req.Messages)
 	if len(messages) == 0 {
-		return nil, Route{Cohort: cohort}, invalidRequest("conversation has no messages")
-	}
-	if req.SurfaceType == "" {
-		req.SurfaceType = m.surfaceType
+		return nil, Route{}, invalidRequest("conversation has no messages")
 	}
 	if req.UserLocale == "" {
 		req.UserLocale = DefaultUserLocale
@@ -190,13 +176,11 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 
 	if req.Recap {
 		if events, route, ok, err := m.recapTurn(ctx, acct, req, key, stickKey, messages, last); ok {
-			route.Cohort = cohort
 			return events, route, err
 		}
 	}
 
 	conv, route, err := m.resumeConversation(ctx, acct, req, key, stickKey, messages, last)
-	route.Cohort = cohort
 	if err != nil {
 		return nil, route, err
 	}
@@ -321,11 +305,7 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	conv.stickKey.Store(stickKey)
 	m.claimStick(stickKey, conv, stickInUse)
 	importedResults := len(last.ResultBlocks()) > 0 && len(imported) == len(messages)
-	history := conv.stagedHistory(req, imported, last, importedResults)
-	if conv.finalPart != nil {
-		route.Staging = "import"
-	}
-	if err := conv.importHistory(ctx, history); err != nil {
+	if err := conv.importHistory(ctx, imported); err != nil {
 		conv.close("import_failed")
 		return nil, route, err
 	}
@@ -733,7 +713,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		log.Printf("[quick-ws] soft refusal %s chars=%d retried=%v pattern=%s", c.logTag(), r.chars, r.failed, truncate(r.pattern, 160))
 		send(StreamEvent{Kind: "diagnostic", Diag: c.refusalDiag(r)})
 	}
-	// The reply may run as long as the request does (request_timeout_sec);
+	// The reply may run as long as the request does (its request timeout);
 	// a stall is the idle watchdog's to catch. The turn ends a moment before
 	// the request's deadline so its failure still reaches the client.
 	turnLimit := defaultTurnLimit
@@ -920,9 +900,6 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 
 	noteRefusal()
-	if c.registry.empty() {
-		c.mgr.notePromptServed(req.AgentMode, req.System, c.acct.ID)
-	}
 	assistant := chat.Message{Role: "assistant", Blocks: translator.blocks()}
 	if len(assistant.Blocks) == 0 {
 		if translator.sawThinking {
@@ -1093,23 +1070,15 @@ func (c *conversation) planTurn(req TurnRequest, text string, attachments []Atta
 		UserLocale:             req.UserLocale,
 		Attachments:            attachments,
 	}
-	turns, _, err := PlanTurnFrames(frame, c.surface, MaxInnerUserMessageBytes-systemPromptBytes(req.SystemPrompt))
+	turns, _, err := PlanTurnFrames(frame, surfaceType, MaxInnerUserMessageBytes)
 	return turns, err
 }
 
 // sendTurn sends the new user turn, staging it across several frames only when
 // a single frame would exceed Quick's size limit. With edit the turn replaces
-// that user message, branching the session (branch.go). When stagedHistory
-// imported the earlier parts, only the last is sent. It returns the number of
-// parts.
+// that user message, branching the session (branch.go). It returns the number
+// of parts.
 func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment, edit *forkPoint) (int, error) {
-	if part := c.finalPart; part != nil {
-		c.finalPart = nil
-		if err := c.userMessage(part.Text, part.CustomPrompt, req.SystemPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, part.ThinkingEffort, nil, nil); err != nil {
-			return c.partsImported, err
-		}
-		return c.partsImported + 1, nil
-	}
 	turns, err := c.planTurn(req, text, attachments)
 	if err != nil {
 		return 0, err
@@ -1122,7 +1091,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		if index == 0 {
 			editOf = edit
 		}
-		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.SystemPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, editOf, turn.Attachments); err != nil {
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, editOf, turn.Attachments); err != nil {
 			return index, err
 		}
 		if index+1 < len(turns) {

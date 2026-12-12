@@ -20,7 +20,7 @@ import (
 func TestKeyConcurrencyLimitAnswers429AndReleases(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	if err := srv.keys.SetPolicy("sk-test", &apikeys.Policy{MaxConcurrent: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestKeyConcurrencyLimitAnswers429AndReleases(t *testing.T) {
 func TestKeySlotReturnsAfterErrorAndCancel(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	if err := srv.keys.SetPolicy("sk-test", &apikeys.Policy{MaxConcurrent: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestKeySlotReturnsAfterErrorAndCancel(t *testing.T) {
 func TestKeyRPMCarriesRetryAfter(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	if err := srv.keys.SetPolicy("sk-test", &apikeys.Policy{RPM: 1}); err != nil {
 		t.Fatal(err)
 	}

@@ -15,7 +15,7 @@ import (
 // turn after session setup; it is a 400 and is not retried on another account.
 func TestInvalidRequestTurnErrorIsA400NotRetried(t *testing.T) {
 	srv := newTestServer(t)
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events := make(chan quick.StreamEvent, 1)

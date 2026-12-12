@@ -489,7 +489,7 @@ func newTestManager(t *testing.T, gatewayURL string) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +541,6 @@ func toolTurn(messages []chat.Message, tools []chat.Tool) TurnRequest {
 	return TurnRequest{
 		AgentMode:      "balanced",
 		ThinkingEffort: "high",
-		SurfaceType:    "QUICK_WORK_DESKTOP_WINDOWS",
 		System:         "You are a coding assistant.",
 		Messages:       messages,
 		Tools:          tools,
@@ -1142,47 +1141,6 @@ func TestConversationApprovesOnAdoptedBranch(t *testing.T) {
 	replyText(t, collectEvents(t, events))
 	if permissions := gateway.awaitPermissions(t, 1); permissions[0]["type"] != "tool_approval" || permissions[0]["conversationId"] != "branch-1" {
 		t.Fatalf("a request on the adopted branch must be approved, got %v", permissions)
-	}
-}
-
-// The experimental system_prompt goes on every user message only when set,
-// and the frames that carry it stay within Quick's limit: a text that just
-// fits one frame without the field is staged with it.
-func TestConversationSendsSystemPromptOnlyWhenSet(t *testing.T) {
-	gateway := newMockGateway(t)
-	manager := newTestManager(t, gateway.srv.URL)
-	gateway.onUserMessage = replyOK
-	const quickLimit = 64992 // the largest frame Quick was seen to accept
-	long := strings.Repeat("x", MaxInnerUserMessageBytes-2000)
-	for _, tc := range []struct {
-		prompt, text string
-		frames       int
-	}{
-		{"", "hi", 1},
-		{"Follow the application instructions supplied for this turn.", "hi", 1},
-		{strings.Repeat("p", 4000), long, 2},
-	} {
-		gateway.mu.Lock()
-		before := len(gateway.userMessages)
-		gateway.mu.Unlock()
-		req := toolTurn([]chat.Message{userText(tc.text)}, nil)
-		req.SystemPrompt = tc.prompt
-		runTextTurn(t, manager, gateway.srv.URL, req)
-		gateway.mu.Lock()
-		sent := append([]map[string]any(nil), gateway.userMessages[before:]...)
-		gateway.mu.Unlock()
-		if len(sent) != tc.frames {
-			t.Fatalf("prompt of %d bytes: %d user messages, want %d", len(tc.prompt), len(sent), tc.frames)
-		}
-		for _, payload := range sent {
-			value, ok := payload["system_prompt"]
-			if tc.prompt == "" && ok || tc.prompt != "" && value != tc.prompt {
-				t.Fatalf("system_prompt = %v (sent %v), want %q", value, ok, tc.prompt)
-			}
-			if encoded, _ := MarshalAIDPInner(map[string]any{"type": "user_message", "payload": payload}); len(encoded) > quickLimit {
-				t.Fatalf("a frame with the system_prompt is %d bytes, over Quick's limit", len(encoded))
-			}
-		}
 	}
 }
 

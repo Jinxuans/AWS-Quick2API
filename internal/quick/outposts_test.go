@@ -218,25 +218,3 @@ func TestCleanOutpostsStopsWhenRemovalsFail(t *testing.T) {
 		t.Fatalf("report = %+v, want %d failures then a stop", report, outpostMaxFailed)
 	}
 }
-
-// Dry-run counts what a sweep would remove and removes nothing.
-func TestCleanOutpostsDryRunRemovesNothing(t *testing.T) {
-	fastOutposts(t)
-	gateway := newMockGateway(t)
-	manager := newTestManager(t, gateway.srv.URL)
-	gateway.devices = []map[string]any{
-		device("gw", "Quick2API 5555555555555555", "OFFLINE", 3*time.Hour, "tool"),
-		device("empty", "empty", "OFFLINE", 3*time.Hour),
-	}
-	manager.SetOutpostCleanupDryRun(true)
-	report, err := manager.cleanOutposts(context.Background(), "a1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Removable != 2 || report.Removed != 0 {
-		t.Fatalf("report = %+v, want 2 removable and none removed", report)
-	}
-	if got := gateway.removed(); len(got) != 0 {
-		t.Fatalf("dry-run removed %v", got)
-	}
-}

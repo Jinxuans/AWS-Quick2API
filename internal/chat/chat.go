@@ -110,8 +110,7 @@ type Request struct {
 	NoParallelTools bool
 	// MaxTokens is the output limit the request set (max_tokens,
 	// max_completion_tokens or max_output_tokens), 0 when it set none.
-	// Quick ignores it; the gateway cuts a reply there with
-	// enforce_max_tokens.
+	// Quick ignores it; the gateway cuts a reply there (server/maxtokens.go).
 	MaxTokens int
 	Effort    string
 	Images    []Image

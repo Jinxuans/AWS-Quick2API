@@ -102,7 +102,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// A request carrying tool results answers calls a session is waiting for,
 	// and that session is found by its calls (quick.Manager.takePending): the
 	// request has to reach the account holding it, or another account imports
-	// the history instead and the session waits out pending_tool_retire_sec.
+	// the history instead and the session waits out its retire time (240 s).
 	if ids := trailingToolResultIDs(request.Messages); len(ids) > 0 {
 		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] {
 			if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
@@ -110,22 +110,6 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 					log.Printf("[chat] waiting for these tool results: account=%s req=%s", id, requestID(ctx))
 				}
 				return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
-			}
-		}
-	}
-
-	// A tool-less conversation goes to the account that served its prompt
-	// last, whose prompt cache still holds it (prompt_affinity_sec), while
-	// that account has a connection free and can serve.
-	if len(request.Tools) == 0 {
-		if id := s.manager.PromptAccount(target.AgentMode, request.System); id != "" && !exclude[id] {
-			if free, _ := s.manager.ConnectionLoad(id); free > 0 {
-				if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
-					if s.conf().Debug {
-						log.Printf("[chat] prompt affinity: account=%s req=%s", id, requestID(ctx))
-					}
-					return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
-				}
 			}
 		}
 	}
@@ -152,21 +136,6 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	for _, status := range s.store.Statuses() {
 		if !busy[status.ID] && s.manager.Saturated(status.ID) {
 			busy[status.ID] = true
-		}
-	}
-	// Stagger mode holds unstarted session windows back while a started
-	// account that is still below its stop percentage has a free connection.
-	// When none does, the hold is released by the plain pick below.
-	if reserve := s.store.StaggerReserve(s.manager.ConnectionLoad, time.Now()); len(reserve) > 0 {
-		held := make(map[string]bool, len(busy)+len(reserve))
-		for id := range busy {
-			held[id] = true
-		}
-		for id := range reserve {
-			held[id] = true
-		}
-		if acct, herr := s.store.PickAccountExcluding(ctx, held, s.manager.ConnectionLoad); herr == nil {
-			return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
 		}
 	}
 	acct, err := s.store.PickAccountExcluding(ctx, busy, s.manager.ConnectionLoad)
@@ -196,15 +165,13 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			Customer:        requestKeyHash(ctx),
 			AgentMode:       target.AgentMode,
 			ThinkingEffort:  target.ThinkingEffort,
-			SurfaceType:     s.conf().DefaultSurface,
 			UserLocale:      s.conf().UserLocale,
 			UserTimezone:    s.conf().UserTimezone,
 			System:          request.System,
 			Directive:       request.Directive,
-			ClaudeIdentity:  s.conf().ClaudeIdentity,
-			RedactIdentity:  s.conf().RedactAccountIdentity,
+			ClaudeIdentity:  true,
+			RedactIdentity:  true,
 			RetryRefusal:    retryRefusal,
-			SystemPrompt:    s.conf().QuickSystemPrompt,
 			Recap:           sessionRecap(request),
 			Messages:        request.Messages,
 			Tools:           request.Tools,

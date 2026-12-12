@@ -18,7 +18,7 @@ func newEmptyPoolServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

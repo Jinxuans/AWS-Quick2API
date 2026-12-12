@@ -29,8 +29,8 @@ type turnSink interface {
 	Usage(usage *quick.TurnUsage)
 	KeepAlive()
 	// Finish ends the reply. reason is one of "stop", "tool_calls",
-	// "stop_sequence", "length" (the request's output limit, with
-	// enforce_max_tokens) or "content_filter".
+	// "stop_sequence", "length" (the request's output limit) or
+	// "content_filter".
 	Finish(reason string)
 	// Fail writes a protocol error: an HTTP error while headers are not yet
 	// committed, a stream error event after.
@@ -174,7 +174,7 @@ func (s *Server) pumpTurn(
 	}
 	defer func() { directive.firstOut = firstOut }()
 
-	keepAlive := s.conf().SSEKeepAliveInterval()
+	keepAlive := s.keepAlive
 	var ticker *time.Ticker
 	var tick <-chan time.Time
 	if keepAlive > 0 {
@@ -593,14 +593,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	retriedRefusal := false
 	// retriedStall is set once a reply that stalled before any output moved
 	// to another account; from then on attempts end at requestDeadline, the
-	// end of request_timeout_sec counted from the request's start.
+	// end of the request timeout counted from the request's start.
 	retriedStall := false
 	// rejectedTools is set once an account refused the request's tools: a
 	// second refusal fails the request as the caller's.
 	rejectedTools := false
-	// Reasoning at effort max can outrun request_timeout_sec (14 of the 18
-	// timeouts on 2026-12-11 were max), so it gets its own.
-	requestTimeout := s.conf().RequestTimeoutFor(opts.target.ThinkingEffort)
+	requestTimeout := s.requestTimeoutFor(opts.target.ThinkingEffort)
 	requestDeadline := started.Add(requestTimeout)
 	lastRotateErr := ""
 	// lastRotateCause is the setup failure that sent the request to another
@@ -611,7 +609,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// an attempt hit a connection limit: from then on the request waits
 	// whatever stops it, unless waiting cannot help. Waiting requests get
 	// connections in arrival order (quick.Manager.QueueForConnection).
-	queueDeadline := started.Add(s.conf().QueueWait())
+	queueDeadline := started.Add(queueWait)
 	hitLimit := false
 	// unusable names the accounts that failed the request for a reason other
 	// than a full account. Waiting for a connection, it does not try them
@@ -619,12 +617,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	unusable := make(map[string]bool)
 	defer s.manager.LeaveConnectionQueue(id)
 	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
-	// The reply is cut at the output limit the request set only when the
-	// owner asked for it: the estimate can differ from the client's count.
-	maxTokens := 0
-	if s.conf().EnforceMaxTokens {
-		maxTokens = opts.request.MaxTokens
-	}
+	// Quick ignores the output limit the request set, so the reply is cut
+	// there by an estimate of its tokens.
+	maxTokens := opts.request.MaxTokens
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
 		attemptDeadline := time.Now().Add(requestTimeout)
@@ -822,7 +817,7 @@ func (s *Server) waitForConnection(ctx context.Context, id string, exclude map[s
 	recheck := time.NewTicker(5 * time.Second)
 	defer recheck.Stop()
 	var tick <-chan time.Time
-	if interval := s.conf().SSEKeepAliveInterval(); interval > 0 {
+	if interval := s.keepAlive; interval > 0 {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		tick = ticker.C

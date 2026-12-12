@@ -173,25 +173,6 @@ func TestOnboardingModelFiltering(t *testing.T) {
 	}
 }
 
-// public_base_url wins over the request address, and its trailing slash is
-// dropped so the /v1 suffixes stay clean.
-func TestOnboardingPublicBaseURL(t *testing.T) {
-	srv := newTestServer(t)
-	cfg := *srv.conf()
-	cfg.PublicBaseURL = "https://quick.example.com/"
-	srv.cfg.Store(&cfg)
-
-	id := keyID("sk-test-secret")
-	view := decodeOnboarding(t, serve(t, srv, http.MethodGet, "/admin/onboarding?key="+id, "sk-test-admin", "", nil).Body.String())
-	if view.BaseURL != "https://quick.example.com" {
-		t.Fatalf("base_url = %q", view.BaseURL)
-	}
-	if view.Snippets.ClaudeCode.Env["ANTHROPIC_BASE_URL"] != "https://quick.example.com" ||
-		view.Snippets.OpenAI.BaseURL != "https://quick.example.com/v1" {
-		t.Fatalf("snippets = %+v", view.Snippets)
-	}
-}
-
 // Only an administrator reaches the endpoint, and only for a key that exists.
 func TestOnboardingErrors(t *testing.T) {
 	srv := newTestServer(t)

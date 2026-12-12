@@ -152,7 +152,7 @@ func TestRestoreDropsExpiredAndDisabledSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewManager(store, "", true, "", false)
+	manager, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

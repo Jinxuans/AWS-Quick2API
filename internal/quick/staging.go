@@ -5,7 +5,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"quick2api/internal/chat"
 	"quick2api/internal/prompts"
 )
 
@@ -111,16 +110,6 @@ func measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, cu
 		return 0, err
 	}
 	return len(b), nil
-}
-
-// systemPromptBytes is what a system_prompt field adds to a user_message
-// frame, which the frame template leaves out.
-func systemPromptBytes(prompt string) int {
-	if prompt == "" {
-		return 0
-	}
-	encoded, _ := MarshalAIDPInner(prompt)
-	return len(`,"system_prompt":`) + len(encoded)
 }
 
 // PlanTurnFrames decides whether req fits inside a single Quick user_message frame
@@ -431,54 +420,6 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		}
 	}
 	return turns, singleSize, nil
-}
-
-// SetStagingImport sets how a fresh session (path new or import) delivers a
-// message too large for one frame: on (staging_mode import), its earlier
-// parts are imported with the history (stagedHistory); off (staging_mode
-// frames, the default), every part is a user message the model acknowledges.
-func (m *Manager) SetStagingImport(on bool) {
-	m.stagingImport.Store(on)
-}
-
-// StagingImport reports whether a fresh session's oversized message imports
-// its earlier parts with the history instead of sending them as user turns.
-func (m *Manager) StagingImport() bool {
-	return m.stagingImport.Load()
-}
-
-// stagedHistory is the history a fresh session imports for its first turn.
-// With staging import on, a message too large for one frame puts its earlier
-// parts there, each answered with the acknowledgement the model gives in
-// frames mode, as Quick's history alternates user and assistant turns, and
-// keeps the last part, which carries the turn's system prompt, routing and
-// identity text as in frames mode, for the one user message sendTurn sends.
-// Attachments cannot be imported, and after imported tool results the parts
-// would follow a user turn; such a message, like one that does not fit at
-// all, is sent in frames as before, and so is every message of an account in
-// the control cohort (cohort.go).
-func (c *conversation) stagedHistory(req TurnRequest, imported []chat.Message, last chat.Message, importedResults bool) []chat.Message {
-	if !c.mgr.stagingImport.Load() || !c.mgr.experimental(c.acct.ID) || importedResults {
-		return imported
-	}
-	text, images := turnText(req, last, false)
-	if len(images) > 0 {
-		return imported
-	}
-	turns, err := c.planTurn(req, text, nil)
-	if err != nil || len(turns) == 1 {
-		return imported
-	}
-	history := make([]chat.Message, 0, len(imported)+2*(len(turns)-1))
-	history = append(history, imported...)
-	for _, turn := range turns[:len(turns)-1] {
-		history = append(history,
-			chat.Message{Role: "user", Blocks: []chat.Block{{Type: "text", Text: turn.Text}}},
-			chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: prompts.StagedPartAck}}})
-	}
-	c.finalPart = &turns[len(turns)-1]
-	c.partsImported = len(turns) - 1
-	return history
 }
 
 // splitSuffixForInlineCP packs the largest UTF-8/newline-aligned suffix of body into

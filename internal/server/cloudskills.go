@@ -16,8 +16,8 @@ import (
 // Quick round trip per skill, about 50 on a fresh account.
 const cloudSkillsTimeout = 3 * time.Minute
 
-// cloudSkillsSweepInterval re-checks every account with
-// cloud_skills_auto_disable on: Quick releases can add skills that start on.
+// cloudSkillsSweepInterval re-checks every account: Quick releases can add
+// skills that start on.
 const cloudSkillsSweepInterval = 24 * time.Hour
 
 var errNothingToRestore = errors.New("the gateway has not switched off any built-in skill on this account")
@@ -89,10 +89,9 @@ func (q *cloudSkillsQueue) next() (string, bool) {
 	return id, true
 }
 
-// queueCloudSkills hands accounts to the background sweep; a no-op unless
-// cloud_skills_auto_disable is on.
+// queueCloudSkills hands accounts to the background sweep.
 func (s *Server) queueCloudSkills(ids ...string) {
-	if s.conf().CloudSkillsAutoDisable && len(ids) > 0 {
+	if len(ids) > 0 {
 		s.skillSweep.add(ids...)
 	}
 }
@@ -100,12 +99,9 @@ func (s *Server) queueCloudSkills(ids ...string) {
 // StartCloudSkillsSweeper switches off the built-in skills of every enabled
 // account now, of each account added later, and of every account again once
 // a day. Accounts an admin restored are left alone. One account at a time,
-// off the request path. It idles while cloud_skills_auto_disable is off;
-// turning the setting on queues every account (applyConfig).
+// off the request path.
 func (s *Server) StartCloudSkillsSweeper(ctx context.Context) {
-	if s.conf().CloudSkillsAutoDisable {
-		log.Printf("[cloud-skills] auto-disable on: sweeping every account now and every %s", cloudSkillsSweepInterval)
-	}
+	log.Printf("[cloud-skills] switching off built-in skills: every account now and every %s", cloudSkillsSweepInterval)
 	s.queueCloudSkills(s.enabledAccountIDs()...)
 	go func() {
 		ticker := time.NewTicker(cloudSkillsSweepInterval)
@@ -137,7 +133,7 @@ func (s *Server) enabledAccountIDs() []string {
 // Failures are logged and wait for the next sweep.
 func (s *Server) drainCloudSkills(ctx context.Context) {
 	for id, ok := s.skillSweep.next(); ok; id, ok = s.skillSweep.next() {
-		if ctx.Err() != nil || !s.conf().CloudSkillsAutoDisable {
+		if ctx.Err() != nil {
 			return
 		}
 		acct, found := s.store.GetAccount(id)

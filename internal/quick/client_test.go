@@ -66,7 +66,7 @@ func TestProbeProxyAndSanitizeError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +463,7 @@ func TestUploadAndDeliverAttachmentFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

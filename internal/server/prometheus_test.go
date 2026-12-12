@@ -7,26 +7,21 @@ import (
 	"testing"
 )
 
-// The metrics endpoint takes the configured bearer token or administrator
-// credentials; with no token, inference keys still cannot read it.
+// The metrics endpoint takes administrator credentials only: an inference
+// key cannot read it.
 func TestMetricsAuthMatrix(t *testing.T) {
 	srv := newTestServer(t)
 	for _, tc := range []struct {
 		name   string
-		token  string
 		key    string
 		status int
 	}{
-		{"no auth", "metrics-secret", "", http.StatusUnauthorized},
-		{"wrong token", "metrics-secret", "wrong", http.StatusUnauthorized},
-		{"inference key", "metrics-secret", "sk-test-secret", http.StatusUnauthorized},
-		{"token", "metrics-secret", "metrics-secret", http.StatusOK},
-		{"admin key", "metrics-secret", "sk-test-admin", http.StatusOK},
-		{"no token, inference", "", "sk-test-secret", http.StatusUnauthorized},
-		{"no token, admin", "", "sk-test-admin", http.StatusOK},
+		{"no auth", "", http.StatusUnauthorized},
+		{"wrong key", "wrong", http.StatusUnauthorized},
+		{"inference key", "sk-test-secret", http.StatusUnauthorized},
+		{"admin key", "sk-test-admin", http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv.conf().MetricsToken = tc.token
 			w := serve(t, srv, http.MethodGet, "/metrics", tc.key, "", nil)
 			if w.Code != tc.status {
 				t.Fatalf("status = %d, want %d: %s", w.Code, tc.status, w.Body.String())

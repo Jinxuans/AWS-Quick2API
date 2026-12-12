@@ -69,27 +69,6 @@ func TestCleanOutpostsRecordsWhatIsLeft(t *testing.T) {
 	}
 }
 
-// A dry run leaves every record and says so.
-func TestCleanOutpostsDryRunRecordsWhatItWouldRemove(t *testing.T) {
-	fastOutposts(t)
-	gateway := newMockGateway(t)
-	manager := newTestManager(t, gateway.srv.URL)
-	gateway.devices = censusDevices()
-	holdDormantDevice(t, manager)
-	manager.SetOutpostCleanupDryRun(true)
-
-	if _, err := manager.cleanOutposts(context.Background(), "a1"); err != nil {
-		t.Fatal(err)
-	}
-	want := auth.OutpostInfo{Total: 8, Online: 1, Gateway: 4, Empty: 1, Official: 1, Other: 2, Removable: 2, DryRun: true}
-	if got := outpostsOf(t, manager); got != want {
-		t.Fatalf("reading = %+v, want %+v", got, want)
-	}
-	if removed := gateway.removed(); len(removed) != 0 {
-		t.Fatalf("a dry run removed %v", removed)
-	}
-}
-
 // A sweep that stops early leaves the records it did not get to counted as
 // removable.
 func TestCleanOutpostsReadingCountsWhatIsStillToRemove(t *testing.T) {

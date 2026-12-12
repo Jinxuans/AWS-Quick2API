@@ -36,10 +36,8 @@ type dormantSession struct {
 	thread    string
 	outpost   string
 	working   string
-	// device is the device's display name; leased is the pool device the
-	// session keeps for its reattach (devices.go), nil for its own device.
+	// device is the device's display name.
 	device string
-	leased *poolDevice
 	// userMsgs is the number of user messages the session holds in Quick;
 	// a reattach requires at least that many.
 	userMsgs int
@@ -115,12 +113,10 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 		outpost:   c.outpost,
 		working:   c.working,
 		device:    c.deviceName,
-		leased:    c.leased,
 		userMsgs:  c.userMsgs,
 		reason:    reason,
 		since:     time.Now(),
 	}
-	m.holdDevice(rec.leased)
 	var dropped []*dormantSession
 	m.dormantMu.Lock()
 	if previous := m.dormant[key]; previous != nil && previous.thread != rec.thread {
@@ -151,11 +147,9 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 	}
 }
 
-// endDormant gives up a dormant session: its cloud session is deleted and
-// its device freed.
+// endDormant gives up a dormant session: its cloud session is deleted.
 func (m *Manager) endDormant(rec *dormantSession) {
 	m.queueDelete(rec.accountID, rec.thread)
-	m.releaseDevice(rec.leased)
 }
 
 // takeDormant removes and returns the account's dormant session for key.
@@ -233,7 +227,7 @@ func (m *Manager) queueDelete(accountID, thread string) {
 // queueDeleteSince queues a delete that has waited since since; it reports
 // whether the delete was queued.
 func (m *Manager) queueDeleteSince(accountID, thread string, since time.Time) bool {
-	if !m.deleteSession.Load() || thread == "" || accountID == "" {
+	if thread == "" || accountID == "" {
 		return false
 	}
 	m.dormantMu.Lock()
@@ -462,15 +456,12 @@ func (m *Manager) reattach(ctx context.Context, acct auth.Account, req TurnReque
 	}
 	if problem := state.problem(rec.userMsgs); problem != "" {
 		conv.close("reattach_invalid")
-		m.releaseDevice(rec.leased)
 		return nil, route, &staleDormantError{msg: problem}
 	}
 	if err := conv.attachSession(); err != nil {
 		conv.close("attach_failed")
 		return nil, route, err
 	}
-	// The conversation holds the record's device now.
-	m.releaseDevice(rec.leased)
 	conv.userMsgs = state.messages
 	conv.origin = "reattach"
 	conv.stickKey.Store(stickKey)

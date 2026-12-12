@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"quick2api/internal/chat"
-	"quick2api/internal/config"
 	"quick2api/internal/quick"
 	"quick2api/internal/replycache"
 )
@@ -23,7 +22,7 @@ import (
 // with text only. Everything that shapes the reply is part of the key.
 //
 // A hit never hides an outage. It needs an account that could serve the
-// request right now, and an entry older than reply_cache_probe_sec is sent to
+// request right now, and an entry older than replyCacheConfig.Probe is sent to
 // Quick again instead (replycache.Result.Probe); its reply refreshes the entry,
 // and a failure drops it.
 //
@@ -45,15 +44,6 @@ var timeSensitive = regexp.MustCompile(`(?i)\b(today|tonight|tomorrow|yesterday|
 // pointsAtAPage matches a request that names a page or file to fetch: its
 // answer follows what is there, not just the words of the request.
 var pointsAtAPage = regexp.MustCompile(`(?i)\b(https?|ftp|file)://|\bwww\.`)
-
-func (s *Server) applyReplyCache(cfg config.Config) {
-	s.replies.SetConfig(replycache.Config{
-		TTL:      cfg.ReplyCacheTTL(),
-		Probe:    cfg.ReplyCacheProbe(),
-		Variants: cfg.ReplyCacheVariants,
-		Entries:  cfg.ReplyCacheEntries,
-	})
-}
 
 // replyCacheKey returns the key of a request the cache may serve and learn
 // from, and false for every other request.
@@ -81,22 +71,14 @@ func (s *Server) replyCacheKey(opts completionOptions) (string, bool) {
 		text.WriteString(block.Text)
 	}
 	body := strings.TrimSpace(text.String())
-	if body == "" || utf8.RuneCountInString(body) > cfg.ReplyCacheMaxChars || timeSensitive.MatchString(body) || pointsAtAPage.MatchString(body) {
+	if body == "" || utf8.RuneCountInString(body) > replyCacheMaxChars || timeSensitive.MatchString(body) || pointsAtAPage.MatchString(body) {
 		return "", false
 	}
 	return replycache.Key(
 		opts.target.AgentMode, opts.target.ThinkingEffort, opts.target.CanonicalID,
 		req.Model, req.Effort, req.System, body, strconv.Itoa(req.MaxTokens),
-		strings.Join(opts.stops, "\x00"),
-		boolText(cfg.ClaudeIdentity), boolText(cfg.RedactAccountIdentity), cfg.QuickSystemPrompt, cfg.UserLocale, cfg.UserTimezone, cfg.DefaultSurface,
+		strings.Join(opts.stops, "\x00"), cfg.UserLocale, cfg.UserTimezone,
 	), true
-}
-
-func boolText(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
 }
 
 // serveCachedReply writes a cached reply the way a model's would arrive: in

@@ -83,10 +83,8 @@ func (s *Server) handleAdminOutposts(w http.ResponseWriter, r *http.Request) {
 // handleAdminOutpostsClean starts removing an account's dead device records
 // now: {"id"}. A backlog takes minutes (a removal a second), so the answer
 // is 202 with the account's status, which carries `outposts_busy` and the
-// shrinking reading until the work ends; the console polls it. It removes
-// even while outpost_cleanup_dry_run is on, since this is an admin's
-// explicit request. 409 while the account's records are being read or
-// cleaned already.
+// shrinking reading until the work ends; the console polls it. 409 while
+// the account's records are being read or cleaned already.
 func (s *Server) handleAdminOutpostsClean(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.outpostsAccount(w, r)
 	if !ok {

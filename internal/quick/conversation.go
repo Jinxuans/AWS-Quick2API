@@ -36,7 +36,7 @@ const (
 	// stagingTurnTimeout bounds the "OK" acknowledgement of one staged part.
 	stagingTurnTimeout = 180 * time.Second
 	// defaultTurnLimit bounds a turn whose context has no deadline; the HTTP
-	// layer always sets one from request_timeout_sec.
+	// layer always sets one from its request timeout.
 	defaultTurnLimit = 10 * time.Minute
 	// turnDeadlineMargin is how long before the request's deadline a turn
 	// gives up, so the failure is sent while the client still listens.
@@ -97,7 +97,6 @@ type TurnRequest struct {
 	// Conversation state.
 	AgentMode      string
 	ThinkingEffort string
-	SurfaceType    string
 	// UserLocale is the user_locale Quick receives, its fallback reply
 	// language when no user-written message decides it.
 	UserLocale string
@@ -122,11 +121,6 @@ type TurnRequest struct {
 	// (refusal.go). The gateway sets it while it can still retry the
 	// request, so the last attempt's reply passes on as it is.
 	RetryRefusal bool
-	// SystemPrompt is sent as every user message's system_prompt field when
-	// set (config quick_system_prompt, an experiment: Turn drops it for an
-	// account of the control cohort): Quick lets it stand in for part of its
-	// own system prompt, and the model does not read it.
-	SystemPrompt string
 	// Recap marks a request for a summary of the conversation so far, which
 	// Quick's own recap answers without touching the session (recap.go).
 	Recap bool
@@ -172,15 +166,11 @@ type conversation struct {
 	acct auth.Account
 	// actor is the account's QuickSight user ARN, as user-info reported it.
 	actor   string
-	surface string
 	thread  string
 	outpost string
 	// deviceName is the display name of the virtual device, which names the
-	// tools the model sees: the session the conversation started on names
-	// its own device, a pool device has a name of its own. leased is the
-	// pool device it dialed with, nil for a device of its own.
+	// tools the model sees after the session the conversation started on.
 	deviceName string
-	leased     *poolDevice
 	working    string
 	ws         *websocket.Conn
 	registry   *toolRegistry
@@ -204,11 +194,6 @@ type conversation struct {
 	// importedResults marks a fresh session whose history already ended with
 	// tool results; the next turn only asks Quick to continue.
 	importedResults bool
-	// finalPart is the last part of the next turn's staged message when its
-	// earlier parts, partsImported of them, went in with the imported
-	// history (stagedHistory); sendTurn sends only it.
-	finalPart     *stagedTurn
-	partsImported int
 	// stickKey is the account-free key of the history this conversation
 	// currently represents; close() reports its reason there.
 	stickKey atomic.Value // string
@@ -322,10 +307,6 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	if err != nil || tenant.Host == "" {
 		return nil, fmt.Errorf("invalid tenant_url for %s", acct.ID)
 	}
-	surface := req.SurfaceType
-	if surface == "" {
-		surface = m.surfaceType
-	}
 	registry, err := newToolRegistry(req.Tools)
 	if err != nil {
 		return nil, err
@@ -334,20 +315,9 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	thread := NewUUID()
 	working := NewUUID()
 	device := outpostName(thread)
-	var leased *poolDevice
 	if resume := opts.resume; resume != nil {
-		outpost, thread, working, device, leased = resume.outpost, resume.thread, resume.working, resume.device, resume.leased
-		m.holdDevice(leased)
-	} else if leased = m.leaseDevice(acct.ID, registry.fingerprint()); leased != nil {
-		outpost, device = leased.id, leased.name
+		outpost, thread, working, device = resume.outpost, resume.thread, resume.working, resume.device
 	}
-	var conv *conversation
-	defer func() {
-		if conv == nil {
-			// The dial failed before a conversation held the device.
-			m.releaseDevice(leased)
-		}
-	}()
 
 	scheme := "wss"
 	if tenant.Scheme == "http" {
@@ -360,7 +330,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		Path:   "/streaming/quickwork-chat-bidirectional-stream",
 	}
 	query := endpoint.Query()
-	query.Set("surfaceType", surface)
+	query.Set("surfaceType", surfaceType)
 	query.Set("token", acct.AccessToken)
 	query.Set("outpostId", outpost)
 	query.Set("workingSessionId", working)
@@ -378,7 +348,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		return nil, err
 	}
 	headers := http.Header{}
-	headers.Set("User-Agent", "Amazon Quick/"+clientversion.Get())
+	headers.Set("User-Agent", "Amazon Quick/"+clientversion.Version)
 	// The connection comes before any REST call: on a full account the dial
 	// fails at once, without a user-info round trip.
 	slot, err := m.reserveSlot(ctx, acct.ID, req.RequestID, !opts.noEvict, opts.onSlot)
@@ -404,15 +374,13 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	ws.SetReadLimit(wsReadLimit)
 
-	conv = &conversation{
+	conv := &conversation{
 		mgr:        m,
 		acct:       acct,
 		actor:      actor,
-		surface:    surface,
 		thread:     thread,
 		outpost:    outpost,
 		deviceName: device,
-		leased:     leased,
 		working:    working,
 		ws:         ws,
 		registry:   registry,
@@ -421,9 +389,6 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		done:       make(chan struct{}),
 		stop:       make(chan struct{}),
 		chainLen:   -1,
-	}
-	if leased != nil {
-		conv.registeredTools = deviceToolsUnknown
 	}
 	conv.req.Store(req.RequestID)
 	m.liveConvs.Add(1)
@@ -445,9 +410,9 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		"type": "session_connect",
 		"payload": map[string]any{
 			"actor_id":          actor,
-			"surfaceType":       surface,
+			"surfaceType":       surfaceType,
 			"outpostId":         outpost,
-			"appVersion":        clientversion.Get(),
+			"appVersion":        clientversion.Version,
 			"acp_first_text":    1,
 			"user_notification": 1,
 		},
@@ -749,11 +714,9 @@ var (
 // session at all, a device of its own. A request naming neither is taken as
 // this conversation's.
 //
-// A session field decides ownership by itself. A pool device serves several
-// conversations in turn (devices.go), so a device match cannot make a request
-// ours when the request names another conversation: that conversation is
-// still running in Quick, and answering its request here would approve a tool
-// run for a customer who is not watching.
+// A session field decides ownership by itself: a request that names another
+// conversation is that conversation's whatever device it names, and answering
+// it here would approve a tool run for a customer who is not watching.
 func (c *conversation) foreignRequest(payload map[string]any) bool {
 	sessionNamed := false
 	for _, field := range requestSessionFields {
@@ -1011,13 +974,11 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		if c.mgr != nil {
 			c.mgr.untrackLive(c)
 		}
-		deleteQueued := false
-		if deleteSession && c.mgr != nil && c.mgr.deleteSession.Load() {
+		if deleteSession && c.mgr != nil {
 			// Deleting the root deletes every branch of it too.
 			root := c.rootThread()
 			if isClosed(c.done) || c.writeDelete(root) != nil {
 				c.mgr.queueDelete(c.acct.ID, root)
-				deleteQueued = true
 			}
 		}
 		c.writeMu.Lock()
@@ -1034,21 +995,8 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 			go drop()
 			return
 		}
-		c.mgr.cleanup.Go(func() {
-			drop()
-			if deleteQueued {
-				// Quick may still run the session: its delete only goes out
-				// on another socket. A device leased to another conversation
-				// would carry its frames there, so it leaves the pool for
-				// good and the janitor removes the record instead.
-				c.mgr.dropDevice(c.acct.ID, c.leased)
-				return
-			}
-			// Its socket gone, the device may serve another conversation.
-			c.mgr.releaseDevice(c.leased)
-		})
-		if c.registered.Load() && c.leased == nil {
-			// A pool device stays registered for its next lessee.
+		c.mgr.cleanup.Go(drop)
+		if c.registered.Load() {
 			c.mgr.cleanup.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -1152,7 +1100,6 @@ func (c *conversation) register(ctx context.Context) error {
 		return fmt.Errorf("Quick cloud rejected the tool registration (%d)", status)
 	}
 	c.registeredTools = fingerprint
-	c.mgr.noteDeviceTools(c.leased, fingerprint)
 	return nil
 }
 
@@ -1326,9 +1273,9 @@ func (c *conversation) attachSession() error {
 			"session_id":        c.thread,
 			"focus_only":        true,
 			"incognito":         true,
-			"surfaceType":       c.surface,
+			"surfaceType":       surfaceType,
 			"outpostId":         c.outpost,
-			"appVersion":        clientversion.Get(),
+			"appVersion":        clientversion.Version,
 			"acp_first_text":    1,
 			"user_notification": 1,
 		},
@@ -1338,16 +1285,16 @@ func (c *conversation) attachSession() error {
 // userMessage sends the next user turn. With edit it is an edit_message that
 // replaces that earlier user message, which makes Quick branch the session
 // there (branch.go).
-func (c *conversation) userMessage(text, customPrompt, systemPrompt, locale, timezone, agentMode, effort string, edit *forkPoint, attachments []Attachment) error {
+func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMode, effort string, edit *forkPoint, attachments []Attachment) error {
 	c.lastUserID = NewUUID()
 	thread := c.thread
 	if edit != nil {
 		thread = edit.thread
 	}
 	payload := map[string]any{
-		"surfaceType":        c.surface,
+		"surfaceType":        surfaceType,
 		"outpostId":          c.outpost,
-		"appVersion":         clientversion.Get(),
+		"appVersion":         clientversion.Version,
 		"thread_id":          thread,
 		"message_id":         c.lastUserID,
 		"text":               text,
@@ -1361,9 +1308,6 @@ func (c *conversation) userMessage(text, customPrompt, systemPrompt, locale, tim
 	}
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
-	}
-	if systemPrompt != "" {
-		payload["system_prompt"] = systemPrompt
 	}
 	if c.registry != nil && !c.registry.empty() {
 		payload["preload_skills"] = preloadedSkills

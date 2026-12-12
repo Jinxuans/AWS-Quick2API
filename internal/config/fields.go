@@ -23,10 +23,8 @@ var envOverrides = []envOverride{
 	{"admin_password", "QUICK2API_ADMIN_PASSWORD", func(c *Config, v string) bool { c.AdminPassword = v; return true }},
 	{"data_dir", "QUICK2API_DATA_DIR", func(c *Config, v string) bool { c.DataDir = v; return true }},
 	{"tls_cert_file", "QUICK2API_TLS_CERT_FILE", func(c *Config, v string) bool { c.TLSCertFile = v; return true }},
-	{"public_base_url", "QUICK2API_PUBLIC_BASE_URL", func(c *Config, v string) bool { c.PublicBaseURL = v; return true }},
 	{"tls_key_file", "QUICK2API_TLS_KEY_FILE", func(c *Config, v string) bool { c.TLSKeyFile = v; return true }},
 	{"trusted_proxies", "QUICK2API_TRUSTED_PROXIES", func(c *Config, v string) bool { c.TrustedProxies = splitCSV(v); return true }},
-	{"accounts_dir", "QUICK2API_ACCOUNTS_DIR", func(c *Config, v string) bool { c.AccountsDir = v; return true }},
 	{"proxy_url", "QUICK2API_PROXY_URL", func(c *Config, v string) bool { c.ProxyURL = v; return true }},
 	{"debug", "QUICK2API_DEBUG", func(c *Config, v string) bool {
 		if strings.EqualFold(v, "true") || v == "1" {
@@ -35,52 +33,7 @@ var envOverrides = []envOverride{
 		}
 		return false
 	}},
-	{"cloud_skills_auto_disable", "QUICK2API_CLOUD_SKILLS_AUTO_DISABLE", func(c *Config, v string) bool {
-		on, ok := envBool(v)
-		if ok {
-			c.CloudSkillsAutoDisable = on
-		}
-		return ok
-	}},
-	{"claude_identity", "QUICK2API_CLAUDE_IDENTITY", func(c *Config, v string) bool {
-		on, ok := envBool(v)
-		if ok {
-			c.ClaudeIdentity = on
-		}
-		return ok
-	}},
-	{"redact_account_identity", "QUICK2API_REDACT_ACCOUNT_IDENTITY", func(c *Config, v string) bool {
-		on, ok := envBool(v)
-		if ok {
-			c.RedactAccountIdentity = on
-		}
-		return ok
-	}},
-	{"self_update", "QUICK2API_SELF_UPDATE", func(c *Config, v string) bool {
-		on, ok := envBool(v)
-		if ok {
-			c.SelfUpdate = on
-		}
-		return ok
-	}},
-	{"request_log", "QUICK2API_REQUEST_LOG", func(c *Config, v string) bool {
-		on, ok := envBool(v)
-		if ok {
-			c.RequestLog = boolPtr(on)
-		}
-		return ok
-	}},
 	{"request_log_content", "QUICK2API_REQUEST_LOG_CONTENT", func(c *Config, v string) bool { c.RequestLogContent = v; return true }},
-}
-
-func envBool(v string) (on, ok bool) {
-	switch strings.ToLower(v) {
-	case "1", "true":
-		return true, true
-	case "0", "false":
-		return false, true
-	}
-	return false, false
 }
 
 // EnvLocked maps each config key an environment variable overrides to that
@@ -122,10 +75,6 @@ var fields = func() []Field {
 			kind = "string"
 		case reflect.Slice:
 			kind = "list"
-		case reflect.Pointer:
-			if f.Type.Elem().Kind() == reflect.Bool {
-				kind = "bool"
-			}
 		}
 		if kind == "" {
 			panic("config: unsupported field type for " + key)
@@ -148,18 +97,14 @@ func LookupField(key string) (Field, bool) {
 	return Field{}, false
 }
 
-// Get returns the key's value as int, bool, string or []string; an unset
-// *bool reads as its default, true.
+// Get returns the key's value as int, bool, string or []string.
 func (c Config) Get(key string) any {
 	f, ok := LookupField(key)
 	if !ok {
 		return nil
 	}
 	v := reflect.ValueOf(c).Field(f.index)
-	switch {
-	case v.Kind() == reflect.Pointer:
-		return v.IsNil() || v.Elem().Bool()
-	case v.Kind() == reflect.Slice:
+	if v.Kind() == reflect.Slice {
 		return append([]string{}, v.Interface().([]string)...)
 	}
 	return v.Interface()
@@ -235,14 +180,11 @@ func (c Config) ContentWarning() string {
 	if mode == ContentErrors {
 		scope = "failed requests"
 	}
-	days := c.RequestLogContentDays
-	if days <= 0 || (c.LogRetentionDays > 0 && c.LogRetentionDays < days) {
+	days := ContentRetentionDays
+	if c.LogRetentionDays > 0 && c.LogRetentionDays < days {
 		days = c.LogRetentionDays
 	}
-	kept := "forever"
-	if days > 0 {
-		kept = fmt.Sprintf("%d days after their last write", days)
-	}
+	kept := fmt.Sprintf("%d days after their last write", days)
 	return fmt.Sprintf("request_log_content=%s: conversation text (prompts, replies, tool arguments and results) and the images and files of %s are written verbatim, without truncation or redaction, to %s/sessions/*.content.jsonl and %s/media, and kept %s. Only a signed-in admin can read them in the console.",
 		mode, scope, c.RequestLogDir, c.RequestLogDir, kept)
 }

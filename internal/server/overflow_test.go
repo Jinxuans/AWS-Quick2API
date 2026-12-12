@@ -19,7 +19,7 @@ var anthropicTooLong = regexp.MustCompile(`^prompt is too long: (\d+) tokens > (
 func TestContextOverflowErrorText(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
-	srv.conf().SSEKeepAliveSec = -1
+	srv.keepAlive = 0
 	big := strings.Repeat("A", 1_500_000)
 
 	anthropic := postAPI(srv, "/v1/messages",

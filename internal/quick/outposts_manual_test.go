@@ -22,16 +22,14 @@ func waitOutpostsIdle(t *testing.T, manager *Manager) auth.AccountStatus {
 	return auth.AccountStatus{}
 }
 
-// An admin's cleanup returns at once, works in the background, removes the
-// same records the periodic one would, and does so even while the periodic
-// one is in dry-run mode: it was asked for by name.
-func TestStartOutpostCleanupRemovesInBackgroundEvenInDryRun(t *testing.T) {
+// An admin's cleanup returns at once, works in the background and removes
+// the same records the periodic one would.
+func TestStartOutpostCleanupRemovesInBackground(t *testing.T) {
 	fastOutposts(t)
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	gateway.devices = censusDevices()
 	holdDormantDevice(t, manager)
-	manager.SetOutpostCleanupDryRun(true)
 
 	if err := manager.StartOutpostCleanup("a1"); err != nil {
 		t.Fatal(err)
@@ -45,8 +43,8 @@ func TestStartOutpostCleanupRemovesInBackgroundEvenInDryRun(t *testing.T) {
 	if got := outpostsOf(t, manager); got != want {
 		t.Fatalf("reading = %+v, want %+v", got, want)
 	}
-	if st.Outposts == nil || st.Outposts.DryRun {
-		t.Fatalf("the reading of a manual cleanup says dry run: %+v", st.Outposts)
+	if st.Outposts == nil {
+		t.Fatal("the manual cleanup left no reading in the status")
 	}
 }
 

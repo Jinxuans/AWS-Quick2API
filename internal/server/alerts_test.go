@@ -41,8 +41,9 @@ func TestOwnerAlertsForPoolState(t *testing.T) {
 	defer receiver.Close()
 
 	stub := newGatewayStub(t)
-	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
-	srv.conf().AlertPoolMin = 3
+	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2", "a3")
+	// Two usable accounts are fewer than the minimum of three.
+	srv.store.MarkCooldownWithKind("a3", auth.CooldownRateLimited, time.Minute, "throttled")
 	srv.alerts = alerts.New(alerts.Config{URL: receiver.URL, MinInterval: time.Second})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -61,10 +62,10 @@ func TestOwnerAlertsForPoolState(t *testing.T) {
 	}
 	waitAlert(t, received, "pool_exhausted")
 
-	// Two usable accounts are healthy against a minimum of one.
+	// Three usable accounts meet the minimum.
 	srv.store.ResetCooldown("a1")
 	srv.store.ResetCooldown("a2")
-	srv.conf().AlertPoolMin = 1
+	srv.store.ResetCooldown("a3")
 	srv.evaluateAlerts()
 	waitAlert(t, received, "recovered")
 

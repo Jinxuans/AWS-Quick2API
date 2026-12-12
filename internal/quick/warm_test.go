@@ -179,25 +179,6 @@ func TestWarmSpareThatDiedFallsBackToADial(t *testing.T) {
 	}
 }
 
-// A spare dialed for one surface does not serve a request for another.
-func TestWarmSpareIsNotUsedForAnotherSurface(t *testing.T) {
-	gateway, manager := newWarmSetup(t)
-	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) { warmReply(ws, "ok") }
-	runWarmTurn(t, manager, gateway.srv.URL, toolTurn([]chat.Message{userText("first")}, nil))
-	waitUntil(t, "the spare", func() bool { return spareOf(manager, "a1") != nil })
-	spare := spareOf(manager, "a1")
-
-	other := toolTurn([]chat.Message{userText("second")}, nil)
-	other.SurfaceType = "QUICK_WORK_DESKTOP_MAC"
-	route, _ := runWarmTurn(t, manager, gateway.srv.URL, other)
-	if route.Warm || route.Thread == spare.thread {
-		t.Fatalf("route %+v, want a dial for the other surface", route)
-	}
-	if !spare.closed.Load() {
-		t.Fatal("the spare that did not fit must be closed, not kept holding a connection")
-	}
-}
-
 // A frame other than status noise on a spare (here an error) makes it unfit.
 func TestWarmSpareWithAStrayFrameIsNotUsed(t *testing.T) {
 	gateway, manager := newWarmSetup(t)
@@ -343,7 +324,7 @@ func newMultiWarmSetup(t *testing.T, ids ...string) (*mockGateway, *Manager) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	manager, err := NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,20 +359,18 @@ func TestWarmTargetFollowsTheArrivalRate(t *testing.T) {
 		arrivals []time.Time
 		ttl      time.Duration
 		dial     time.Duration
-		limit    int
 		want     int
 	}{
-		{"no arrivals", nil, ttl, 5 * time.Second, 0, 0},
-		{"only arrivals older than a spare lives", ago(5, 400*time.Second), ttl, 5 * time.Second, 0, 0},
-		{"a lone arrival inside the spare's life keeps one", ago(1, 200*time.Second), ttl, 5 * time.Second, 0, 1},
-		{"half a conversation a second covers two dials twice over", ago(30, 10*time.Second), ttl, 5 * time.Second, 0, 5},
-		{"the cap wins", ago(30, 10*time.Second), ttl, 5 * time.Second, 2, 2},
-		{"an unmeasured dial assumes five seconds", ago(30, 10*time.Second), ttl, 0, 0, 5},
-		{"a short spare life shortens the rate window", ago(30, 10*time.Second), 30 * time.Second, 5 * time.Second, 0, 10},
-		{"a slow dial needs more spares", ago(30, 10*time.Second), ttl, 10 * time.Second, 0, 10},
+		{"no arrivals", nil, ttl, 5 * time.Second, 0},
+		{"only arrivals older than a spare lives", ago(5, 400*time.Second), ttl, 5 * time.Second, 0},
+		{"a lone arrival inside the spare's life keeps one", ago(1, 200*time.Second), ttl, 5 * time.Second, 1},
+		{"half a conversation a second covers two dials twice over", ago(30, 10*time.Second), ttl, 5 * time.Second, 5},
+		{"an unmeasured dial assumes five seconds", ago(30, 10*time.Second), ttl, 0, 5},
+		{"a short spare life shortens the rate window", ago(30, 10*time.Second), 30 * time.Second, 5 * time.Second, 10},
+		{"a slow dial needs more spares", ago(30, 10*time.Second), ttl, 10 * time.Second, 10},
 	}
 	for _, c := range cases {
-		if got := warmTargetFor(c.arrivals, now, c.ttl, c.dial, c.limit); got != c.want {
+		if got := warmTargetFor(c.arrivals, now, c.ttl, c.dial); got != c.want {
 			t.Errorf("%s: target %d, want %d", c.name, got, c.want)
 		}
 	}
@@ -411,36 +390,6 @@ func TestWarmSparesLandOnDistinctAccounts(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatalf("spare accounts %v, want one spare on each of three accounts", manager.WarmSpareAccounts())
 	}
-}
-
-// A cap limits the spares held, and lowering it closes the oldest ones.
-func TestWarmSpareMaxCapsAndEvictsTheOldest(t *testing.T) {
-	_, manager := newMultiWarmSetup(t, "a1", "a2", "a3")
-	manager.SetWarmSpareMax(2)
-	seedArrivals(manager, 120)
-	manager.topUpSpares()
-	waitUntil(t, "two spares", func() bool { return manager.WarmSpares() == 2 })
-	time.Sleep(200 * time.Millisecond)
-	if n := manager.WarmSpares(); n != 2 {
-		t.Fatalf("%d spares, want the cap of 2 to hold", n)
-	}
-
-	oldest := manager.WarmSpareAccounts()[0]
-	doomed := spareOf(manager, oldest)
-	manager.SetWarmSpareMax(1)
-	if n := manager.WarmSpares(); n != 1 {
-		t.Fatalf("%d spares after lowering the cap to 1", n)
-	}
-	if !doomed.closed.Load() || spareOf(manager, oldest) != nil {
-		t.Fatal("lowering the cap must close the oldest spare")
-	}
-
-	// Raising the cap, or removing it, lets the arrivals size the pool again:
-	// the dials measured so far were fast, so it takes a busier minute.
-	manager.SetWarmSpareMax(0)
-	seedArrivals(manager, 1200)
-	manager.topUpSpares()
-	waitUntil(t, "three spares again", func() bool { return manager.WarmSpares() == 3 })
 }
 
 // With no arrivals within a spare's life nothing is held.

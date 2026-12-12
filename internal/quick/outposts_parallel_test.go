@@ -55,7 +55,7 @@ func poolManager(t *testing.T, n, perAccount int, withOff bool) (m *Manager, ten
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err = NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	m, err = NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

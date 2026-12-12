@@ -50,7 +50,7 @@ func newOutpostsServer(t *testing.T) (s *Server, mgr *quick.Manager, removals *a
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err = quick.NewManager(store, "QUICK_WORK_DESKTOP_WINDOWS", true, "", false)
+	mgr, err = quick.NewManager(store, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,11 +116,9 @@ func TestAdminOutpostsScanReadsWithoutDeleting(t *testing.T) {
 }
 
 // "Clean now" answers at once, refuses a second caller while it works, and
-// removes the dead records even though the periodic cleanup is set to only
-// count them.
+// removes the dead records.
 func TestAdminOutpostsCleanStartsInBackground(t *testing.T) {
-	_, mgr, removals, call := newOutpostsServer(t)
-	mgr.SetOutpostCleanupDryRun(true)
+	_, _, removals, call := newOutpostsServer(t)
 
 	if w := call(http.MethodGet, "/admin/accounts/outposts/clean", ""); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET: %d, want 405", w.Code)

@@ -245,22 +245,22 @@ type AccountStatus struct {
 	CloudSkillsManual     bool `json:"cloud_skills_manual,omitempty"`
 	// Preload is the account's recent first turns that were watched for the
 	// client-tool skill; unset until one is seen or when the statistics
-	// are off (preload_demote_sec).
+	// are off.
 	Preload *PreloadInfo `json:"preload,omitempty"`
 	// Outposts is the latest reading of the account's device records in
-	// Quick; unset until the gateway has read them (outpost_cleanup_sec, or
+	// Quick; unset until the gateway has read them (the periodic cleanup or
 	// the console's refresh).
 	Outposts *OutpostInfo `json:"outposts,omitempty"`
 	// OutpostsBusy is set while the account's device records are being read
 	// or cleaned, by the console or by the background cleanup.
 	OutpostsBusy bool `json:"outposts_busy,omitempty"`
 	// Isolation is the latest check of the account's agent files and
-	// memories; unset until the gateway has checked (isolation_sweep_sec).
+	// memories; unset until the gateway has checked.
 	Isolation *IsolationInfo `json:"isolation,omitempty"`
 }
 
-// PreloadInfo counts an account's recent first turns, aged by the
-// preload_demote_sec half-life: how many were watched and the percentage of
+// PreloadInfo counts an account's recent first turns, aged by the preload
+// half-life (SetPreloadHalfLife): how many were watched and the percentage of
 // them where Quick did not load the client tools.
 type PreloadInfo struct {
 	Samples     float64 `json:"samples"`
@@ -275,7 +275,7 @@ type PreloadInfo struct {
 // own id and have no tools, Official are Quick's own clients ("device"),
 // Other is the rest. Online counts across the kinds. Removable are the
 // records the cleanup may remove now; Removed counts those it removed since
-// the gateway started. DryRun marks a cleanup that only counts.
+// the gateway started.
 type OutpostInfo struct {
 	CheckedAt int64 `json:"checked_at"`
 	Total     int   `json:"total"`
@@ -286,7 +286,6 @@ type OutpostInfo struct {
 	Other     int   `json:"other"`
 	Removable int   `json:"removable"`
 	Removed   int   `json:"removed"`
-	DryRun    bool  `json:"dry_run,omitempty"`
 }
 
 // IsolationInfo is what the gateway found an account keeping across
@@ -384,8 +383,8 @@ type accountRuntime struct {
 type Store struct {
 	// dir holds one file per account (accountsdir.go).
 	dir string
-	// refreshLead (a time.Duration) and globalProxy (a string) change at
-	// runtime: SetRefreshLead, SetGlobalProxy.
+	// refreshLead (a time.Duration) is set by NewStore; globalProxy (a
+	// string) changes at runtime: SetGlobalProxy.
 	refreshLead atomic.Int64
 	globalProxy atomic.Value
 	baseTr      *http.Transport
@@ -406,11 +405,6 @@ type Store struct {
 	// last read or write by this store: a later difference is an outside
 	// edit (editedOutsideLocked).
 	stamps map[string]time.Time
-	// quotaStopPercent (0 = off) cools an account down at this session or
-	// monthly usage percentage, before Quick itself starts refusing turns.
-	quotaStopPercent atomic.Int32
-	// quotaWeighting is 1 for stagger mode (SetQuotaWeighting), 0 for even.
-	quotaWeighting atomic.Int32
 	// capacity tracks the monthly quota burn seen by this process.
 	capacity capacityTracker
 	// preloadHalfLife (a time.Duration; 0 = off) is how fast first-turn
@@ -425,8 +419,12 @@ type Store struct {
 
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
 
+// RefreshLead is how long before expiry the gateway refreshes a token.
+const RefreshLead = 10 * time.Minute
+
 // NewStore loads the accounts in dir, creating it if missing, and prepares
-// per-proxy OIDC HTTP transports.
+// per-proxy OIDC HTTP transports; refreshLead is how long before expiry a
+// token is refreshed.
 func NewStore(dir string, refreshLead time.Duration, globalProxy string) (*Store, error) {
 	if err := netproxy.Validate(globalProxy); err != nil {
 		return nil, fmt.Errorf("global %w", err)
@@ -995,90 +993,21 @@ const (
 
 // weightLocked is an account's selection weight before connection load: the
 // share of its session quota left times the share of its monthly quota
-// left, so usage evens out across the pool, discounted by recent failures.
-// In stagger mode only monthly quota scales the weight; an account whose
-// session window has not started (or has ended) is a reserve with a small
-// weight, and one that has reached the stop percentage is no better.
+// left, so usage evens out across the pool, discounted by recent failures
+// and first turns that missed their client tools.
 func (s *Store) weightLocked(id string, now time.Time) float64 {
 	rt := s.runtime[id]
 	if rt == nil {
 		return unknownQuotaWeight
 	}
 	weight := unknownQuotaWeight
-	atStop := false
 	if q := rt.quota; q != nil {
-		monthlyLeft := quotaLeftAt(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent, q.MonthlyResetsAt, now)
-		if s.staggerWeighting() {
-			weight = monthlyLeft
-			if !sessionStarted(q, now) {
-				weight *= minPickWeight
-			} else if sessionAtStop(q, int(s.quotaStopPercent.Load())) {
-				// No better than a reserve: only drawn when nothing else is.
-				weight, atStop = 0, true
-			}
-		} else {
-			weight = quotaLeftAt(q.SessionUsed, q.SessionLimit, q.SessionPercent, q.SessionResetsAt, now) * monthlyLeft
-		}
+		weight = quotaLeftAt(q.SessionUsed, q.SessionLimit, q.SessionPercent, q.SessionResetsAt, now) *
+			quotaLeftAt(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent, q.MonthlyResetsAt, now)
 	}
 	weight /= 1 + decayedFailures(rt.failures, rt.failedAt, now)
 	weight *= preloadFactor(decayedPreload(rt, time.Duration(s.preloadHalfLife.Load()), now))
-	if atStop {
-		return 0
-	}
 	return max(weight, minPickWeight)
-}
-
-// StaggerReserve returns the accounts whose session window has not started
-// and that should be held back while a preferred started account can still
-// take a conversation: stagger weighting only, and only when such a started
-// account has a free connection. load reports an account's free connections;
-// nil means no information, so nothing is reserved.
-func (s *Store) StaggerReserve(load LoadFunc, now time.Time) map[string]bool {
-	if !s.staggerWeighting() || load == nil {
-		return nil
-	}
-	type entry struct {
-		id      string
-		reserve bool
-	}
-	var entries []entry
-	s.mu.RLock()
-	stop := int(s.quotaStopPercent.Load())
-	for _, a := range s.accounts {
-		if !a.usable() || !s.availableLocked(a, now) {
-			continue
-		}
-		rt := s.runtime[a.ID]
-		if rt == nil || rt.quota == nil {
-			continue
-		}
-		reserve := !sessionStarted(rt.quota, now) || sessionAtStop(rt.quota, stop)
-		entries = append(entries, entry{id: a.ID, reserve: reserve})
-	}
-	s.mu.RUnlock()
-	startedFree := false
-	for _, e := range entries {
-		if e.reserve {
-			continue
-		}
-		if free, _ := load(e.id); free > 0 {
-			startedFree = true
-			break
-		}
-	}
-	if !startedFree {
-		return nil
-	}
-	reserves := make(map[string]bool)
-	for _, e := range entries {
-		if e.reserve {
-			reserves[e.id] = true
-		}
-	}
-	if len(reserves) == 0 {
-		return nil
-	}
-	return reserves
 }
 
 // quotaLeftAt is quotaLeft for a window whose reset time may have passed: a
@@ -1089,26 +1018,6 @@ func quotaLeftAt(used, limit, percent int, resetsAt int64, now time.Time) float6
 		return 1
 	}
 	return quotaLeft(used, limit, percent)
-}
-
-// sessionStarted reports whether an account's session window has seen use
-// and has not ended since; a reading taken before a reset describes the old
-// window, which is no reason to prefer the account.
-func sessionStarted(q *QuotaInfo, now time.Time) bool {
-	return q != nil && q.SessionUsed > 0 && !(q.SessionResetsAt > 0 && now.Unix() >= q.SessionResetsAt)
-}
-
-// sessionAtStop reports session usage at or past the quota stop percentage,
-// or 95% when the stop is off, which stagger mode treats as no longer
-// preferred.
-func sessionAtStop(q *QuotaInfo, stop int) bool {
-	if q == nil {
-		return false
-	}
-	if stop <= 0 {
-		stop = 95
-	}
-	return q.SessionPercent >= stop || (q.SessionLimit > 0 && q.SessionUsed*100 >= stop*q.SessionLimit)
 }
 
 // quotaLeft is the unused share of a quota window, from whichever of
@@ -1770,39 +1679,6 @@ func (s *Store) findLocked(id string) *Account {
 	return nil
 }
 
-// SetQuotaStopPercent sets the usage percentage at which UpdateQuota cools an
-// account down as if its session or monthly quota were exhausted; 0 disables it.
-func (s *Store) SetQuotaStopPercent(percent int) {
-	s.quotaStopPercent.Store(int32(percent))
-}
-
-// SetQuotaWeighting selects how new conversations weigh an account's session
-// window: "even" (the default) shares traffic by session quota left;
-// "stagger" prefers accounts whose window has started, keeps unstarted
-// windows as a reserve and weighs only monthly quota left.
-func (s *Store) SetQuotaWeighting(mode string) {
-	if mode == "stagger" {
-		s.quotaWeighting.Store(1)
-		return
-	}
-	s.quotaWeighting.Store(0)
-}
-
-func (s *Store) staggerWeighting() bool { return s.quotaWeighting.Load() == 1 }
-
-// QuotaWeighting reports the selection mode, "even" or "stagger".
-func (s *Store) QuotaWeighting() string {
-	if s.staggerWeighting() {
-		return "stagger"
-	}
-	return "even"
-}
-
-// SetRefreshLead sets how long before expiry a token is refreshed.
-func (s *Store) SetRefreshLead(lead time.Duration) {
-	s.refreshLead.Store(int64(lead))
-}
-
 // SetGlobalProxy sets the egress proxy of accounts without their own.
 func (s *Store) SetGlobalProxy(proxyURL string) error {
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -1847,8 +1723,7 @@ func (s *Store) SetQuotaObserver(obs QuotaObserver) {
 }
 
 // UpdateQuota records the latest Quick profile/usage snapshot and proactively applies
-// quota-appropriate cooldowns when monthly, session, or free-trial limits are exhausted,
-// or when monthly/session usage reaches the configured quota stop percentage.
+// quota-appropriate cooldowns when monthly, session, or free-trial limits are exhausted.
 func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Duration) {
 	if q == nil {
 		return "", 0
@@ -1859,7 +1734,6 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		qc.UpdatedAt = now.Unix()
 	}
 
-	stop := int(s.quotaStopPercent.Load())
 	monthlyFull := qc.MonthlyLimit > 0 && (qc.MonthlyUsed >= qc.MonthlyLimit || qc.MonthlyPercent >= 100)
 	sessionFull := qc.SessionLimit > 0 && (qc.SessionUsed >= qc.SessionLimit || qc.SessionPercent >= 100)
 	var reason string
@@ -1869,7 +1743,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		dur = 24 * time.Hour
 		reason = fmt.Sprintf("subscription trial status=%s", qc.TrialStatus)
 
-	case monthlyFull || reachedQuotaStop(qc.MonthlyUsed, qc.MonthlyLimit, qc.MonthlyPercent, stop):
+	case monthlyFull:
 		kind = CooldownMonthlyQuota
 		dur = 6 * time.Hour
 		if qc.MonthlyResetsAt > now.Unix() {
@@ -1881,9 +1755,9 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 			}
 			dur = untilReset
 		}
-		reason = quotaCooldownReason("monthly", qc.MonthlyUsed, qc.MonthlyLimit, monthlyFull, stop)
+		reason = fmt.Sprintf("monthly quota exhausted (%d/%d)", qc.MonthlyUsed, qc.MonthlyLimit)
 
-	case sessionFull || reachedQuotaStop(qc.SessionUsed, qc.SessionLimit, qc.SessionPercent, stop):
+	case sessionFull:
 		kind = CooldownSessionQuota
 		dur = 30 * time.Minute
 		if qc.SessionResetsAt > now.Unix() {
@@ -1903,7 +1777,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 			}
 			dur = d
 		}
-		reason = quotaCooldownReason("session", qc.SessionUsed, qc.SessionLimit, sessionFull, stop)
+		reason = fmt.Sprintf("session quota exhausted (%d/%d)", qc.SessionUsed, qc.SessionLimit)
 	}
 
 	known := false
@@ -1947,19 +1821,6 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 // quotaRecheck is the most a quota cooldown lasts once a usage snapshot shows
 // quota left.
 const quotaRecheck = 5 * time.Minute
-
-// reachedQuotaStop reports usage at or past stop percent. Quick may omit the
-// percentage, so used/limit counts as well when the limit is known.
-func reachedQuotaStop(used, limit, percent, stop int) bool {
-	return stop > 0 && (percent >= stop || (limit > 0 && used*100 >= stop*limit))
-}
-
-func quotaCooldownReason(window string, used, limit int, exhausted bool, stop int) string {
-	if exhausted {
-		return fmt.Sprintf("%s quota exhausted (%d/%d)", window, used, limit)
-	}
-	return fmt.Sprintf("%s quota reached quota_stop_percent=%d (%d/%d)", window, stop, used, limit)
-}
 
 // StartBackgroundRefresher periodically refreshes tokens before expiry.
 func (s *Store) StartBackgroundRefresher(ctx context.Context) {

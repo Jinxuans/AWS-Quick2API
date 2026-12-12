@@ -17,16 +17,16 @@ func TestSetFieldsRewritesOnlyTheEditedLines(t *testing.T) {
 		"listen_addrs:",
 		"  - 127.0.0.1:18082",
 		"",
-		"session_ttl_sec: 300 # five minutes",
+		"max_concurrent_turns: 300 # per host",
 		"",
 		"# trailing keys",
 		"debug: false",
 		"",
 	}, "\r\n")
 	out, err := SetFields([]byte(src), map[string]any{
-		"listen_addrs":    []string{"127.0.0.1:1", "0.0.0.0:2"},
-		"session_ttl_sec": 900,
-		"user_timezone":   "Asia/Shanghai",
+		"listen_addrs":         []string{"127.0.0.1:1", "0.0.0.0:2"},
+		"max_concurrent_turns": 900,
+		"user_timezone":        "Asia/Shanghai",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func TestSetFieldsRewritesOnlyTheEditedLines(t *testing.T) {
 		"  - 127.0.0.1:1",
 		"  - 0.0.0.0:2",
 		"",
-		"session_ttl_sec: 900 # five minutes",
+		"max_concurrent_turns: 900 # per host",
 		"",
 		"# trailing keys",
 		"debug: false",
@@ -50,7 +50,7 @@ func TestSetFieldsRewritesOnlyTheEditedLines(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
 	}
 	cfg, err := Parse(out, "edited")
-	if err != nil || cfg.SessionTTLSec != 900 || cfg.UserTimezone != "Asia/Shanghai" || len(cfg.ListenAddrs) != 2 {
+	if err != nil || cfg.MaxConcurrentTurn != 900 || cfg.UserTimezone != "Asia/Shanghai" || len(cfg.ListenAddrs) != 2 {
 		t.Fatalf("edited file reads back as %+v, %v", cfg, err)
 	}
 }
@@ -60,7 +60,7 @@ func TestSetFieldsOnTheExampleConfigTouchesNothingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := SetFields(src, map[string]any{"dormant_ttl_sec": 60, "api_keys": []string{}, "proxy_url": "socks5h://127.0.0.1:1080"})
+	out, err := SetFields(src, map[string]any{"log_retention_days": 7, "api_keys": []string{}, "proxy_url": "socks5h://127.0.0.1:1080"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestSetFieldsOnTheExampleConfigTouchesNothingElse(t *testing.T) {
 			changed = append(changed, after[j])
 		}
 	}
-	want := []string{"api_keys: []", `proxy_url: socks5h://127.0.0.1:1080`, "dormant_ttl_sec: 60"}
+	want := []string{"api_keys: []", `proxy_url: socks5h://127.0.0.1:1080`, "log_retention_days: 7"}
 	if strings.Join(changed, "|") != strings.Join(want, "|") {
 		t.Fatalf("changed lines = %q, want %q", changed, want)
 	}
@@ -106,10 +106,9 @@ func TestEnvLockedNamesTheOverridingVariable(t *testing.T) {
 // save must not append it: v1.3.0 decodes config.yaml with KnownFields and
 // would refuse to start on a key it has never heard of.
 func TestSetFieldsSkipsAbsentKeysAtTheirDefaults(t *testing.T) {
-	src := []byte("# mine\nsession_ttl_sec: 300\n")
-	// quota_weighting is new in this build; both it and dormant_ttl_sec are
-	// at their defaults here.
-	out, err := SetFields(src, map[string]any{"quota_weighting": "even", "dormant_ttl_sec": 1800})
+	src := []byte("# mine\nmax_concurrent_turns: 300\n")
+	// Both keys are absent and at their defaults here.
+	out, err := SetFields(src, map[string]any{"log_retention_days": 14, "debug": false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,16 +120,16 @@ func TestSetFieldsSkipsAbsentKeysAtTheirDefaults(t *testing.T) {
 // An absent key the admin changed is still written, even though the file did
 // not mention it; rollback needs the key removed first.
 func TestSetFieldsAppendsAbsentKeyWithNonDefaultValue(t *testing.T) {
-	src := []byte("session_ttl_sec: 300\n")
-	out, err := SetFields(src, map[string]any{"quota_weighting": "stagger"})
+	src := []byte("max_concurrent_turns: 300\n")
+	out, err := SetFields(src, map[string]any{"log_retention_days": 7})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), "quota_weighting: stagger\n") {
+	if !strings.Contains(string(out), "log_retention_days: 7\n") {
 		t.Fatalf("changed absent key not appended:\n%s", out)
 	}
 	cfg, err := Parse(out, "edited")
-	if err != nil || cfg.QuotaWeighting != "stagger" || cfg.SessionTTLSec != 300 {
+	if err != nil || cfg.LogRetentionDays != 7 || cfg.MaxConcurrentTurn != 300 {
 		t.Fatalf("edited file reads back as %+v, %v", cfg, err)
 	}
 }
@@ -138,12 +137,12 @@ func TestSetFieldsAppendsAbsentKeyWithNonDefaultValue(t *testing.T) {
 // A key the file already carries is rewritten even when the new value equals
 // the default.
 func TestSetFieldsUpdatesPresentKeyToDefault(t *testing.T) {
-	src := []byte("quota_weighting: stagger\n")
-	out, err := SetFields(src, map[string]any{"quota_weighting": "even"})
+	src := []byte("log_retention_days: 7\n")
+	out, err := SetFields(src, map[string]any{"log_retention_days": 14})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out) != "quota_weighting: even\n" {
+	if string(out) != "log_retention_days: 14\n" {
 		t.Fatalf("present key not rewritten:\n%s", out)
 	}
 }

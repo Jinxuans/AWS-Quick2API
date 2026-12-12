@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"fmt"
 	"io"
 	"net/http"
@@ -143,8 +141,8 @@ func (p *promMetrics) countAlert(event string) {
 	p.alerts[event]++
 }
 
-// handleMetrics serves GET /metrics: a bearer metrics_token, or an
-// administrator session or admin key. With no token only administrators pass.
+// handleMetrics serves GET /metrics to an administrator session or an admin
+// key; an inference key never reads it.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -154,7 +152,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if !s.metricsAuthorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
 		writeOpenAIError(w, http.StatusUnauthorized, "metrics_auth_required", "authentication_error",
-			"Metrics require the metrics token or an administrator.")
+			"Metrics require an administrator: a console session or an admin API key.")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -163,17 +161,6 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) metricsAuthorized(r *http.Request) bool {
-	if token := s.conf().MetricsToken; token != "" {
-		if got := requestAPIKey(r); got != "" {
-			// Compare digests so the comparison time does not depend on where
-			// the strings differ, or on their lengths.
-			gotHash := sha256.Sum256([]byte(got))
-			wantHash := sha256.Sum256([]byte(token))
-			if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1 {
-				return true
-			}
-		}
-	}
 	if _, _, ok := s.sessionFromRequest(r); ok {
 		return true
 	}
