@@ -306,11 +306,12 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 其余变化：
 
 - 实验（`device_pool`、`staging_mode`、`quick_system_prompt`、`prompt_affinity_sec`、`experiment_percent`）、`quota_weighting: stagger`、`quota_stop_percent` 和 `outpost_cleanup_dry_run` 已移除；请求日志不再记录 `cohort` 与 `staging_mode`。
-- 回复缓存与 `max_tokens` 截断总是开启。
+- 回复缓存与 `max_tokens` 截断总是开启，以前默认关闭。
+- 空闲会话保持连接 10 分钟，以前默认 5 分钟（`session_ttl_sec: 300`）。
 - `/metrics` 只接受管理 Key 或控制台登录，原来的 `metrics_token` 不再有效。
 - `max_concurrent_turns` 的默认值从 8 改为 200。
-- 告警的消息格式按 Webhook 地址识别。
-- 控制台的一键更新在程序文件所在目录可写时即可使用；官方 Docker 镜像里程序文件不可写，仍用拉取新镜像升级。
+- 告警的消息格式按 Webhook 地址识别，`alert_webhook_format` 不再有效。
+- 控制台的一键更新不再需要 `self_update`，程序文件所在目录对运行用户可写时即可使用；不想允许在线更新时，让运行用户对程序目录只读。官方 Docker 镜像里程序文件不可写，仍用拉取新镜像升级。
 
 ### 反向代理与客户端 IP
 
