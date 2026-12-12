@@ -637,7 +637,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				// The client left, so the failure says nothing about the
 				// account: no rotation, no failure counted against it.
 				s.recordChatMetrics(chatMetrics{
-					id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+					id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 					status: "client_gone", httpStatus: 499,
 					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 				})
@@ -709,7 +709,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			}
 			log.Printf("[chat] request failed req=%s account=%s code=%s: %s", id, acct.ID, errCode, raw)
 			s.recordChatMetrics(chatMetrics{
-				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: errCode, httpStatus: status,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
@@ -783,7 +783,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				ttft = directive.firstOut.Sub(started)
 			}
 			s.recordChatMetrics(chatMetrics{
-				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
+				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
 				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),

@@ -492,7 +492,7 @@ func TestWebUIRoutesAndTelemetryEndpoints(t *testing.T) {
 
 	// Record one chat completion metric and verify /admin/metrics + reset.
 	srv.recordChatMetrics(chatMetrics{
-		id: "chatcmpl-m1", model: "quick-opus-5.5", account: "t1", stream: true,
+		id: "chatcmpl-m1", model: "quick-opus-5.5", catalogModel: "quick-smart", account: "t1", stream: true,
 		started: time.Now().Add(-250 * time.Millisecond), status: "ok", httpStatus: http.StatusOK,
 		usage: &quick.TurnUsage{
 			InputTokens:     500,
@@ -519,7 +519,7 @@ func TestWebUIRoutesAndTelemetryEndpoints(t *testing.T) {
 	if err := json.Unmarshal(wm.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Totals.Requests != 1 || snap.Totals.ToolCallRequests != 1 || len(snap.ByModel) != 1 || snap.ByModel[0].Model != "quick-opus-5.5" {
+	if snap.Totals.Requests != 1 || snap.Totals.ToolCallRequests != 1 || len(snap.ByModel) != 1 || snap.ByModel[0].Model != "quick-smart" {
 		t.Fatalf("unexpected metrics snapshot: %+v", snap)
 	}
 

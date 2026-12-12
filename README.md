@@ -600,7 +600,9 @@ scrape_configs:
       - targets: ["127.0.0.1:18082"]
 ```
 
-指标：`quick2api_build_info`、`quick2api_requests_total`（protocol/status/code/model，模型标签在 Quick 报告实际模型时用它，否则用请求的模型，标签值会截断清洗）、`quick2api_request_duration_seconds` 与 `quick2api_ttft_seconds`（按 protocol 的直方图，桶 0.5–600 秒）、`quick2api_tokens_total`（kind=input/cache_read/cache_write/output, model）、`quick2api_accounts{state}`、`quick2api_connections_active`、`quick2api_capacity_monthly_units_left` / `_burn_per_hour` / `_runway_hours`（未知时不输出该样本）、`quick2api_alerts_sent_total{event}`。请求计数只覆盖进入完成流程的请求；在 `internal/quick` 里没有新增计数器。
+指标：`quick2api_build_info`、`quick2api_requests_total`（protocol/status/code/model，模型标签在 Quick 报告实际模型时用它，否则用请求解析到的档位 ID（如 `quick-smart`），两者都没有时用 `unknown`；绝不使用客户端自己写的模型名，标签值会截断清洗）、`quick2api_request_duration_seconds` 与 `quick2api_ttft_seconds`（按 protocol 的直方图，桶 0.5–600 秒）、`quick2api_tokens_total`（kind=input/cache_read/cache_write/output, model）、`quick2api_accounts{state}`、`quick2api_connections_active`、`quick2api_capacity_monthly_units_left` / `_burn_per_hour` / `_runway_hours`（未知时不输出该样本）、`quick2api_alerts_sent_total{event}`。请求计数只覆盖进入完成流程的请求；在 `internal/quick` 里没有新增计数器。
+
+计数器在请求结束时记录，与是否设置 `metrics_token` 无关（token 只决定谁能抓取）。`POST /admin/metrics/reset` 清空控制台的统计与请求列表，但**不清空** Prometheus 计数器：它们是只增不减的累计值，由 Prometheus 自己按抓取区间求速率，重启进程后才从零开始。
 
 示例告警规则：
 

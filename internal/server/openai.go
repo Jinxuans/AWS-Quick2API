@@ -794,18 +794,23 @@ type retryDirective struct {
 
 // chatMetrics is one finished request as the metrics feed records it.
 type chatMetrics struct {
-	id         string
-	model      string
-	account    string
-	stream     bool
-	started    time.Time
-	status     string
-	httpStatus int
-	usage      *quick.TurnUsage
-	toolCalls  int
-	ttft       time.Duration // 0 when no reply output reached the client
-	sessionID  string
-	sessionNew bool
+	id string
+	// model is the name the client asked for, kept for display only: a key
+	// holder can vary it per request, so it never labels a counter or a map.
+	model string
+	// catalogModel is the tier the request resolved to, the model label when
+	// Quick reported no served model.
+	catalogModel string
+	account      string
+	stream       bool
+	started      time.Time
+	status       string
+	httpStatus   int
+	usage        *quick.TurnUsage
+	toolCalls    int
+	ttft         time.Duration // 0 when no reply output reached the client
+	sessionID    string
+	sessionNew   bool
 	// apiKey is the inference key the request used, "" for the console.
 	apiKey string
 	// cached marks a request answered from the reply cache.
@@ -814,12 +819,27 @@ type chatMetrics struct {
 	warm bool
 }
 
+// modelLabel is the model a turn is recorded under: the served model when
+// Quick reported one, else the catalog tier the request resolved to, else
+// "unknown". Never the client's string, which a key holder can vary per
+// request and so grow every table keyed by model. clientModelName names both
+// forms, so one model never splits into two rows.
+func (m chatMetrics) modelLabel() string {
+	if id := servedModelID(m.usage); id != "" {
+		return clientModelName(id)
+	}
+	if m.catalogModel != "" {
+		return clientModelName(m.catalogModel)
+	}
+	return "unknown"
+}
+
 func (s *Server) recordChatMetrics(m chatMetrics) {
 	s.prom.observeTurn(m)
 	rec := telemetry.RequestRecord{
 		ID:         m.id,
 		Timestamp:  time.Now().Unix(),
-		Model:      m.model,
+		Model:      m.modelLabel(),
 		AccountID:  m.account,
 		Stream:     m.stream,
 		ToolCalls:  m.toolCalls,
@@ -856,11 +876,7 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 	}
 	s.chargeKey(m.apiKey, int64(rec.TotalTokens))
 	if m.apiKey != "" && (rec.ServedModel != "" || rec.TotalTokens > 0) {
-		model := clientModelName(rec.ServedModel)
-		if model == "" {
-			model = rec.Model
-		}
-		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), model,
+		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), m.modelLabel(),
 			int64(rec.InputTokens), int64(rec.CacheReadTokens), int64(rec.CacheWriteTokens), int64(rec.OutputTokens))
 	}
 }

@@ -119,7 +119,7 @@ func (s *Server) serveCachedReply(w http.ResponseWriter, r *http.Request, opts c
 	// tokens, account or session, and the log says so.
 	rl.observe(quick.StreamEvent{Kind: "complete", Reply: &chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: reply}}}})
 	s.recordChatMetrics(chatMetrics{
-		id: id, model: opts.modelEcho, stream: opts.stream, started: started,
+		id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, stream: opts.stream, started: started,
 		status: "ok", httpStatus: http.StatusOK, ttft: time.Since(started),
 		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 		cached: true,
