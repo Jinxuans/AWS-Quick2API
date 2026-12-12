@@ -184,6 +184,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/accounts/probe-proxy", s.withAdminAuth(s.handleAdminProbeProxy))
 	s.mux.HandleFunc("/admin/accounts/reset-cooldown", s.withAdminAuth(s.handleAdminResetCooldown))
 	s.mux.HandleFunc("/admin/accounts/toggle", s.withAdminAuth(s.handleAdminAccountToggle))
+	s.mux.HandleFunc("/admin/accounts/meta", s.withAdminAuth(s.handleAdminAccountMeta))
 	s.mux.HandleFunc("/admin/accounts/delete", s.withAdminAuth(s.handleAdminAccountDelete))
 	s.mux.HandleFunc("/admin/accounts/cloud-skills", s.withAdminAuth(s.handleAdminCloudSkills))
 	s.mux.HandleFunc("/admin/accounts/outposts", s.withAdminAuth(s.handleAdminOutposts))

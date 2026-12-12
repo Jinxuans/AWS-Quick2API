@@ -16,7 +16,7 @@ var exportColumns = []string{
 	"session_used", "session_limit", "session_percent",
 	"subscription", "cooldown_kind", "cooldown_until", "last_error",
 	"access_expires_in_sec", "refresh_expires_in_sec", "has_refresh_token",
-	"preload_miss_percent", "id",
+	"preload_miss_percent", "trial_ends_utc", "tags", "note", "id",
 }
 
 // csvText stops a spreadsheet from running an account-controlled string as a
@@ -29,11 +29,14 @@ func csvText(v string) string {
 }
 
 func exportRecord(row accountRow) []string {
-	var mu, ml, mp, su, sl, sp, sub string
+	var mu, ml, mp, su, sl, sp, sub, trialEnds string
 	if q := row.Quota; q != nil {
 		mu, ml, mp = strconv.Itoa(q.MonthlyUsed), strconv.Itoa(q.MonthlyLimit), strconv.Itoa(q.MonthlyPercent)
 		su, sl, sp = strconv.Itoa(q.SessionUsed), strconv.Itoa(q.SessionLimit), strconv.Itoa(q.SessionPercent)
 		sub = strings.Join(nonEmpty(q.SubscriptionType, q.TrialStatus), " ")
+		if q.TrialExpiresAt > 0 {
+			trialEnds = formatUTC(q.TrialExpiresAt)
+		}
 	}
 	miss := ""
 	if row.Preload != nil {
@@ -44,7 +47,8 @@ func exportRecord(row accountRow) []string {
 		mu, ml, mp, su, sl, sp,
 		csvText(sub), row.CooldownKind, row.CooldownUntil, csvText(row.LastError),
 		strconv.FormatInt(row.AccessExpiresInSec, 10), strconv.FormatInt(row.RefreshExpiresInSec, 10),
-		strconv.FormatBool(row.HasRefreshToken), miss, csvText(row.ID),
+		strconv.FormatBool(row.HasRefreshToken), miss, trialEnds,
+		csvText(strings.Join(row.Tags, ";")), csvText(row.Note), csvText(row.ID),
 	}
 }
 

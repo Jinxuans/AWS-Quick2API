@@ -4,6 +4,12 @@ package config
 // config.yaml has no comment above them (a key not in the file shows its
 // default). A comment in the file wins. They follow config.example.yaml.
 var defaultComments = map[string]string{
+	"max_effort_request_timeout_sec": "思考强度为 max（含 xhigh）的请求的最大超时（秒），取它与 request_timeout_sec 的较大值；< 0 时同样用 request_timeout_sec。" +
+		"max 的推理可能跑过 10 分钟。反代的 proxy_read_timeout 和 new-api 的渠道超时要不小于它。保存即生效。",
+	"isolation_sweep_sec": "定期删除每个账号的 Agent Files（跨对话保留的文件，同账号的客户互相读得到）并清掉 Quick 从对话里提取的记忆，" +
+		"间隔秒数（默认 1800，最小 300）；模型用过 Quick 自带工具的那一轮结束几秒后也会检查该账号。< 0 关闭。清空的文件夹会留下。",
+	"client_version":   "向 Quick 报告的桌面客户端版本（登录链接和对话帧），形如 1.2.4759。Quick 按版本开放协议功能，改后新发的帧即生效。",
+	"alert_trial_days": "账号的免费试用在这么多天内到期时告警，0 关闭。到期后账号不再有额度，月度重置也不会恢复。",
 	"public_base_url": "对外地址，如 https://quick.example.com：控制台的「客户端接入」用它生成可直接粘贴的 Claude Code / Codex / OpenAI 配置。" +
 		"留空则用管理员浏览器访问控制台时的协议和主机（本机反代透传 https 时按 https）；填了就不要带结尾斜杠或查询参数。",
 	"client_ip_header": "只在直连对端属于 trusted_proxies 时采信的转发头，默认 X-Forwarded-For：从右往左读，跳过 trusted_proxies 里的跳，" +

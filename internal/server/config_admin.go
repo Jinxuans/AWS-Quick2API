@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"quick2api/internal/clientversion"
+
 	"quick2api/internal/config"
 )
 
@@ -210,6 +212,10 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.manager.SetOutpostCleanupDryRun(next.OutpostCleanupDryRun)
 		case "outpost_cleanup_parallel":
 			s.manager.SetOutpostCleanupWorkers(next.OutpostCleanupWorkers())
+		case "isolation_sweep_sec":
+			s.manager.SetIsolationInterval(next.IsolationSweepInterval())
+		case "client_version":
+			clientversion.Set(next.ClientVersion)
 		case "refresh_lead_sec":
 			s.store.SetRefreshLead(next.RefreshLead())
 		case "debug":

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"quick2api/internal/clientversion"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -178,6 +180,66 @@ func TestLoadOutpostCleanup(t *testing.T) {
 	cfg, err := Load(writeConfig(t, "outpost_cleanup_dry_run: true\n"))
 	if err != nil || !cfg.OutpostCleanupDryRun {
 		t.Fatalf("outpost_cleanup_dry_run: true loaded as %v, err %v", cfg.OutpostCleanupDryRun, err)
+	}
+}
+
+// A request at effort max gets max_effort_request_timeout_sec when that is
+// longer than request_timeout_sec; every other effort, and max with the key
+// below 0, gets request_timeout_sec.
+func TestRequestTimeoutForEffort(t *testing.T) {
+	for _, tc := range []struct {
+		yaml, effort string
+		want         time.Duration
+	}{
+		{"# unset\n", "max", 30 * time.Minute},
+		{"# unset\n", "high", 10 * time.Minute},
+		{"# unset\n", "", 10 * time.Minute},
+		{"max_effort_request_timeout_sec: 300\n", "max", 10 * time.Minute},
+		{"max_effort_request_timeout_sec: -1\n", "max", 10 * time.Minute},
+		{"request_timeout_sec: 2400\n", "max", 40 * time.Minute},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.RequestTimeoutFor(tc.effort) != tc.want {
+			t.Fatalf("%q effort %q: timeout = %v, err %v; want %v", tc.yaml, tc.effort, cfg.RequestTimeoutFor(tc.effort), err, tc.want)
+		}
+	}
+}
+
+func TestLoadIsolationSweep(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"# unset\n", 30 * time.Minute},
+		{"isolation_sweep_sec: 600\n", 10 * time.Minute},
+		{"isolation_sweep_sec: -1\n", 0},
+	} {
+		cfg, err := Load(writeConfig(t, tc.yaml))
+		if err != nil || cfg.IsolationSweepInterval() != tc.want {
+			t.Fatalf("%q: interval = %v, err %v; want %v", tc.yaml, cfg.IsolationSweepInterval(), err, tc.want)
+		}
+	}
+	if _, err := Load(writeConfig(t, "isolation_sweep_sec: 60\n")); err == nil || !strings.Contains(err.Error(), "isolation_sweep_sec") {
+		t.Fatalf("an interval under five minutes must be rejected, got %v", err)
+	}
+}
+
+func TestLoadClientVersion(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "# unset\n"))
+	if err != nil || cfg.ClientVersion != clientversion.Default {
+		t.Fatalf("default client_version = %q, err %v", cfg.ClientVersion, err)
+	}
+	cfg, err = Load(writeConfig(t, "client_version: \" 1.2.4800 \"\n"))
+	if err != nil || cfg.ClientVersion != "1.2.4800" {
+		t.Fatalf("client_version 1.2.4800 loaded as %q, err %v", cfg.ClientVersion, err)
+	}
+	for _, bad := range []string{"client_version: \"1.2\"\n", "client_version: \"v1.2.4759\"\n", "client_version: \"1.2.4759 beta\"\n"} {
+		if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "client_version") {
+			t.Fatalf("%q must be rejected naming the key, got %v", bad, err)
+		}
+	}
+	if _, err := Load(writeConfig(t, "alert_trial_days: -1\n")); err == nil || !strings.Contains(err.Error(), "alert_trial_days") {
+		t.Fatalf("a negative alert_trial_days must be rejected, got %v", err)
 	}
 }
 

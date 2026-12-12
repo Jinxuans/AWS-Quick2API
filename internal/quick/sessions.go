@@ -751,6 +751,13 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		defer idleTimer.Stop()
 	}
 	var activity turnActivity
+	defer func() {
+		if activity.quickTools > 0 {
+			// One of Quick's own tools may have written agent files,
+			// which every client of the account could read (isolation.go).
+			c.mgr.noteQuickTools(c.acct.ID)
+		}
+	}()
 	resetIdle := func() {
 		if idleTimer == nil {
 			return
@@ -767,6 +774,32 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		}
 		idleTimer.Reset(idleAfter)
 	}
+	// haveCalls is set by the reply's first client tool call; from then the
+	// reply ends once the step's calls have all come (toolstep.go), or
+	// toolSettle after the last of them when one never does.
+	haveCalls := false
+	var firstCall time.Time
+	var settleTimer *time.Timer
+	var settleCh <-chan time.Time
+	defer func() {
+		if settleTimer != nil {
+			settleTimer.Stop()
+		}
+	}()
+	armSettle := func() {
+		if settleTimer == nil {
+			settleTimer = time.NewTimer(toolSettle)
+			settleCh = settleTimer.C
+			return
+		}
+		if !settleTimer.Stop() {
+			select {
+			case <-settleTimer.C:
+			default:
+			}
+		}
+		settleTimer.Reset(toolSettle)
+	}
 	finished := false
 	for !finished {
 		select {
@@ -774,6 +807,15 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			send(errorEvent(ctx.Err()))
 			c.leave(forkKey)
 			return
+		case <-settleCh:
+			// The step announced a call Quick has not dispatched: the reply
+			// ends with the calls it has, and a late one comes with the next.
+			missing := c.step.waiting()
+			log.Printf("[quick-ws] tool step settled %s calls=%d missing=%d", c.logTag(), len(c.pending), missing)
+			send(StreamEvent{Kind: "diagnostic", Diag: c.toolStepDiag(firstCall, missing)})
+			c.step = toolStep{}
+			translator.finishTools()
+			finished = true
 		case <-hardDeadline.C:
 			fail(requestTimedOut("Quick cloud reply did not finish within the request timeout"))
 			return
@@ -789,12 +831,16 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				fail(connectionLost("Quick cloud connection closed before the reply completed"))
 				return
 			}
-			if activity.observe(batch) {
+			if activity.observe(batch, c.clientToolNames()) {
 				resetIdle()
 			}
 			called := false
+			stepEvent := false
 			for _, event := range batch {
 				c.noteInbound(event.kind)
+				if c.noteToolStep(event) {
+					stepEvent = true
+				}
 				if err := c.checkPreload(event); err != nil {
 					fail(err)
 					return
@@ -840,6 +886,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 							return
 						}
 						called = true
+						c.step.dispatched()
+						if !haveCalls {
+							haveCalls, firstCall = true, time.Now()
+						}
 						c.pending = append(c.pending, translated.Tool.ID)
 					}
 					if !send(translated) {
@@ -853,9 +903,17 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 					finished = true
 				}
 			}
-			if called && !finished {
-				translator.finishTools()
-				finished = true
+			if haveCalls && !finished {
+				if c.step.complete() {
+					if len(c.pending) > 1 {
+						send(StreamEvent{Kind: "diagnostic", Diag: c.toolStepDiag(firstCall, 0)})
+					}
+					c.step = toolStep{}
+					translator.finishTools()
+					finished = true
+				} else if called || stepEvent || settleCh == nil {
+					armSettle()
+				}
 			}
 		}
 	}
@@ -955,11 +1013,14 @@ type turnActivity struct {
 	// tool_id. Such a tool sends nothing while it runs (a 150 s script ran
 	// 165–188 s between frames), so the watchdog pauses while one does.
 	tools map[string]int
+	// quickTools counts the starts of Quick's own tools in the turn.
+	quickTools int
 }
 
 // observe records a batch of frames and reports whether any shows the reply
-// progressing.
-func (a *turnActivity) observe(batch []inbound) bool {
+// progressing. client names the conversation's own tools: their tool_start
+// announces a call the client runs, which the watchdog keeps timing.
+func (a *turnActivity) observe(batch []inbound, client map[string]bool) bool {
 	progress := false
 	for _, event := range batch {
 		if idleNoise[event.kind] {
@@ -969,6 +1030,10 @@ func (a *turnActivity) observe(batch []inbound) bool {
 		id, _ := event.payload["tool_id"].(string)
 		switch event.kind {
 		case "tool_start":
+			if name, _ := event.payload["tool_name"].(string); client[name] {
+				continue
+			}
+			a.quickTools++
 			if a.tools == nil {
 				a.tools = make(map[string]int)
 			}

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"quick2api/internal/clientversion"
 )
 
 const (
@@ -87,7 +89,7 @@ func signInParts(t *testing.T, flow *Flow) (nonce, port string) {
 		t.Fatalf("sign-in link %q", flow.URL())
 	}
 	parts := strings.Split(u.Query().Get("qwSurface"), ":")
-	if len(parts) != 4 || parts[0] != "desktop" || parts[3] != appVersion {
+	if len(parts) != 4 || parts[0] != "desktop" || parts[3] != clientversion.Get() {
 		t.Fatalf("qwSurface %q", u.Query().Get("qwSurface"))
 	}
 	return parts[1], parts[2]

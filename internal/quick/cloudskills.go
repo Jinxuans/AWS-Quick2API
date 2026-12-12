@@ -24,15 +24,25 @@ const maxAPIResponseBytes = 8 << 20
 // and returns the route's JSON body. The tunnel answers HTTP 200 for routes
 // that failed, so the api_response status inside it decides.
 func (m *Manager) invokeAgent(ctx context.Context, acct auth.Account, method, path string, body any) (json.RawMessage, error) {
+	return m.invokeAgentQuery(ctx, acct, method, path, nil, body)
+}
+
+// invokeAgentQuery is invokeAgent with the route's own query parameters,
+// such as the name of the agent file a request is about.
+func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, method, path string, query map[string]string, body any) (json.RawMessage, error) {
 	if body == nil {
 		body = map[string]any{}
+	}
+	params := map[string]string{"_method": method, "surfaceType": m.surfaceType}
+	for key, value := range query {
+		params[key] = value
 	}
 	rawBody, err := json.Marshal(map[string]any{
 		"eventType": "invokeAgent",
 		"eventBody": map[string]any{
 			"invokeAgent": map[string]any{
 				"path":        path,
-				"queryParams": map[string]string{"_method": method, "surfaceType": m.surfaceType},
+				"queryParams": params,
 				"body":        body,
 			},
 		},

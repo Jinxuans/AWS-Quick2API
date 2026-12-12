@@ -87,6 +87,9 @@ func (s *Server) evaluateAlerts() {
 	if cfg.AlertRunwayHours > 0 {
 		s.alertRunway(s.store.Capacity(now), cfg)
 	}
+	if cfg.AlertTrialDays > 0 {
+		s.alertTrials(s.store.TrialsEndingWithin(now, time.Duration(cfg.AlertTrialDays)*24*time.Hour), cfg)
+	}
 	snap := s.metrics.Snapshot()
 	s.alertSamples = append(s.alertSamples, alertSample{at: now, requests: snap.Totals.Requests, success: snap.Totals.Success})
 	cutoff := now.Add(-6 * time.Minute)
@@ -151,6 +154,23 @@ func (s *Server) alertRunway(capacity auth.Capacity, cfg *config.Config) {
 		"next_reset_units":   capacity.NextResetUnits,
 		"alert_runway_hours": cfg.AlertRunwayHours,
 	}, 6*time.Hour)
+}
+
+// alertTrials raises trial_ending while usable accounts' free trials end
+// within alert_trial_days: after that they have no quota, and their monthly
+// reset restores none. It repeats at most once a day.
+func (s *Server) alertTrials(ending auth.TrialsEnding, cfg *config.Config) {
+	if ending.Accounts == 0 {
+		return
+	}
+	message := fmt.Sprintf("%d accounts' free trials end within %d days, the first at %s; %d monthly units are left on them.",
+		ending.Accounts, cfg.AlertTrialDays, time.Unix(ending.FirstEnds, 0).UTC().Format("2006-01-02 15:04 MST"), ending.UnitsLeft)
+	s.alerts.NotifyKeyedEvery("trial_ending", "trial_ending", "warning", message, map[string]any{
+		"accounts":         ending.Accounts,
+		"first_ends":       ending.FirstEnds,
+		"units_left":       ending.UnitsLeft,
+		"alert_trial_days": cfg.AlertTrialDays,
+	}, 24*time.Hour)
 }
 
 func (s *Server) usableAccounts() int {

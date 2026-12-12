@@ -16,6 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	"quick2api/internal/clientversion"
+	"quick2api/internal/instancelock"
+
 	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
 	"quick2api/internal/buildinfo"
@@ -114,6 +117,13 @@ func main() {
 		log.Printf("[quick2api] config: %s", path)
 	}
 	log.Printf("[quick2api] data dir: %s", cfg.DataDir)
+	// One process per data directory: a second would run the same accounts.
+	dirLock, err := instancelock.Acquire(cfg.DataDir, dirLockWait)
+	if err != nil {
+		log.Fatalf("[quick2api] %v", err)
+	}
+	defer dirLock.Release()
+	clientversion.Set(cfg.ClientVersion)
 	adminPass, generatedPass := cfg.EnsureAdminPassword()
 	if generatedPass {
 		// Print generated password only to stderr (never into the in-memory /admin/logs buffer).
@@ -182,6 +192,7 @@ func main() {
 	manager.StartQuotaRefresher(bgCtx, cfg.QuotaRefreshInterval())
 	manager.SetOutpostCleanupWorkers(cfg.OutpostCleanupWorkers())
 	manager.StartOutpostJanitor(bgCtx, cfg.OutpostCleanupInterval(), cfg.OutpostCleanupDryRun)
+	manager.StartIsolationSweeper(bgCtx, cfg.IsolationSweepInterval())
 	// Best-effort startup backfill: discover email/display_name for any enabled account missing it.
 	go func() {
 		select {
@@ -341,11 +352,17 @@ func main() {
 	log.Printf("[quick2api] shutdown complete")
 	if restart {
 		// Starting the new program replaces this process, which skips deferred
-		// calls: close what they would.
+		// calls: close what they would. The new program locks the data
+		// directory as it starts, while this process may still be ending.
 		requestLog.Close()
+		_ = dirLock.Release()
 		restartProgram(handler.Executable())
 	}
 }
+
+// dirLockWait is how long a start waits for the data directory's previous
+// process to exit before it gives up.
+const dirLockWait = 15 * time.Second
 
 // signalDrain is what a signal drain does to the API server: turn new requests
 // away, wait for the admitted ones, and cancel whatever outlives the grace.

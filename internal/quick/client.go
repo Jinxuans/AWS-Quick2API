@@ -268,8 +268,14 @@ type Manager struct {
 	// being read or cleaned.
 	outpostMu   sync.Mutex
 	outpostBusy map[string]bool
-	idleTimeout time.Duration
-	baseTr      *http.Transport
+	// isolationEvery steers the agent files and memory guard (isolation.go);
+	// isolationBusy holds the accounts being checked, isolationQueued those
+	// waiting for the check after a turn with Quick's own tools.
+	isolationEvery  atomic.Int64 // time.Duration
+	isolationBusy   sync.Map
+	isolationQueued sync.Map
+	idleTimeout     time.Duration
+	baseTr          *http.Transport
 
 	clientMu    sync.Mutex
 	httpClients map[string]*http.Client // keyed by effective resolved proxy URL
@@ -696,6 +702,13 @@ func ParseQuota(raw map[string]any) *auth.QuotaInfo {
 			if st, ok := ft["status"].(string); ok {
 				q.TrialStatus = st
 				hasAny = true
+			}
+			// expiry_date is Unix seconds (1799578158 on 2026-12-12).
+			if at := toInt64(ft["expiry_date"]); at > 0 {
+				if at > 1e12 {
+					at /= 1000
+				}
+				q.TrialExpiresAt = at
 			}
 		}
 	}

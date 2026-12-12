@@ -81,6 +81,14 @@ type mockGateway struct {
 	// usage answers profile/usage; usageFetches counts the requests.
 	usage        map[string]any
 	usageFetches int
+	// agentFiles are the account's agent files ("dir/" names a folder),
+	// which DELETE removes and notes in deletedFiles; agentFileLists counts
+	// listings. memories answer api/memory; memoryResets counts resets.
+	agentFiles     []string
+	deletedFiles   []string
+	agentFileLists int
+	memories       []map[string]any
+	memoryResets   int
 
 	onUserMessage func(ws *websocket.Conn, payload map[string]any)
 	// noPreloadConfirm stops the gateway from confirming skill preloads, as
@@ -334,6 +342,26 @@ func newMockGateway(t *testing.T) *mockGateway {
 				method, _ = params["_method"].(string)
 			}
 			switch {
+			case method == "GET" && path == "api/agent-files/SYSTEM/files":
+				g.agentFileLists++
+				body, _ := json.Marshal(map[string]any{"entries": agentFileEntries(g.agentFiles)})
+				response = map[string]any{"type": "api_response", "status": 200, "body": string(body)}
+			case method == "DELETE" && path == "api/agent-files/SYSTEM/file":
+				name, _ := invoke["queryParams"].(map[string]any)["name"].(string)
+				if i := slices.Index(g.agentFiles, name); i >= 0 && !strings.HasSuffix(name, "/") {
+					g.agentFiles = slices.Delete(g.agentFiles, i, i+1)
+					g.deletedFiles = append(g.deletedFiles, name)
+					response = map[string]any{"type": "api_response", "status": 200, "body": `{"success":true}`}
+				} else {
+					response = map[string]any{"type": "api_response", "status": 404, "body": `{"error":"File not found"}`}
+				}
+			case method == "GET" && path == "api/memory":
+				body, _ := json.Marshal(map[string]any{"total": len(g.memories), "memories": g.memories})
+				response = map[string]any{"type": "api_response", "status": 200, "body": string(body)}
+			case method == "POST" && path == "api/memory/reset":
+				g.memoryResets++
+				g.memories = nil
+				response = map[string]any{"type": "api_response", "status": 200, "body": `{"success":true}`}
 			case method == "GET" && path == "profile/usage":
 				g.usageFetches++
 				body, _ := json.Marshal(g.usage)

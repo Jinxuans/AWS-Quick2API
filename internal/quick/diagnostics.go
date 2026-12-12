@@ -16,7 +16,7 @@ import (
 // error frames it sent. It never reaches the API client. Detail holds sizes,
 // ids and Quick's own fields, never tool arguments.
 type Diagnostic struct {
-	// Event is "permission", "upstream_error" or "soft_refusal".
+	// Event is "permission", "upstream_error", "soft_refusal" or "tool_step".
 	Event  string
 	Detail map[string]any
 }
@@ -176,6 +176,18 @@ func (c *conversation) refusalDiag(r *refusalCheck) *Diagnostic {
 		"chars":           r.chars,
 		"pattern":         truncateBytes(r.pattern, maxDiagString),
 		"retried":         r.failed,
+	}}
+}
+
+// toolStepDiag describes a reply that carried several tool calls of one step
+// or ended without one the step announced (toolstep.go): how many calls it
+// has, how long it waited after the first, and how many never came.
+func (c *conversation) toolStepDiag(firstCall time.Time, missing int) *Diagnostic {
+	return &Diagnostic{Event: "tool_step", Detail: map[string]any{
+		"thread":  c.thread,
+		"calls":   len(c.pending),
+		"wait_ms": time.Since(firstCall).Milliseconds(),
+		"missing": missing,
 	}}
 }
 

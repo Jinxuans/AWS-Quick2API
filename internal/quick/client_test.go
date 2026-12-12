@@ -36,6 +36,8 @@ func TestParseQuota(t *testing.T) {
 			"subscription_type": "FREE_TRIAL",
 			"free_trial_metadata": map[string]any{
 				"status": "ACTIVE",
+				// As profile/usage sent it on 2026-12-12: Unix seconds.
+				"expiry_date": float64(1799578158),
 			},
 		},
 	}
@@ -49,8 +51,12 @@ func TestParseQuota(t *testing.T) {
 	if q.SessionUsed != 100 || q.SessionLimit != 100 || q.SessionResumeMin != 18 || q.SessionResetsAt != 1777777777 {
 		t.Fatalf("unexpected session quota: %+v", q)
 	}
-	if q.SubscriptionType != "FREE_TRIAL" || q.TrialStatus != "ACTIVE" {
+	if q.SubscriptionType != "FREE_TRIAL" || q.TrialStatus != "ACTIVE" || q.TrialExpiresAt != 1799578158 {
 		t.Fatalf("unexpected subscription metadata: %+v", q)
+	}
+	raw["subscription"].(map[string]any)["free_trial_metadata"].(map[string]any)["expiry_date"] = float64(1799578158000)
+	if q := ParseQuota(raw); q.TrialExpiresAt != 1799578158 {
+		t.Fatalf("expiry in milliseconds read as %d", q.TrialExpiresAt)
 	}
 }
 

@@ -87,6 +87,10 @@ delete_session: true
 # 单次完整请求最大超时（秒），也是一轮 Quick 回复最长可运行的时间；超时返回 504 request_timeout。
 request_timeout_sec: 600
 
+# 思考强度为 max（含 xhigh）的请求的最大超时（秒），取它与 request_timeout_sec 的较大值；< 0 时与其它请求一样用 request_timeout_sec。
+# max 的推理可能跑过 10 分钟：线上一天的 18 次 request_timeout 里 14 次是 max。反代的 proxy_read_timeout 和 new-api 的渠道超时要不小于它。
+max_effort_request_timeout_sec: 1800
+
 # 回复没有任何进展时的空闲超时（秒），< 0 关闭。Quick 的保活帧和其他会话的状态帧不算进展；Quick 自带工具运行期间不计时。
 stream_idle_timeout_sec: 120
 
@@ -222,6 +226,14 @@ outpost_cleanup_dry_run: false
 # 日志里出现 stopped early: throttled 说明被限流了，调小它。
 outpost_cleanup_parallel: 4
 
+# 定期删除每个账号的 Agent Files（模型的文件工具写在账号里、跨对话保留的文件）并清掉 Quick 从对话里提取的记忆的间隔（秒，默认 1800，最小 300）；< 0 关闭。
+# 无痕会话读不到记忆，但读得到 Agent Files：一个客户存进去的文件，同账号的其他客户能列出、读出。
+# 模型用过 Quick 自带工具（写文件、跑代码等）的那一轮结束几秒后，还会单独检查一次该账号。Quick 的接口只能删文件，清空的文件夹会留下。
+isolation_sweep_sec: 1800
+
+# 向 Quick 报告的桌面客户端版本，用在登录链接和对话帧里。Quick 按版本开放协议功能，默认是最近核对过的 Windows 桌面版。
+client_version: 1.2.4759
+
 # 在后台自动关闭所有账号的 Quick 内置技能（网关用不到，关闭后每轮少约 1.2 万 token），默认开启：
 # 启动时、新增账号（OAuth 登录 / 导入 / 热重载 / 重新启用）时、每天一次。
 # 在控制台手动「还原」过的账号不再自动处理，直到再点「全部关闭」。
@@ -263,6 +275,9 @@ alert_pool_min: 3
 # 按最近 6 小时的月度用量估算，剩余额度可支撑的小时数低于该值时告警（pool_runway_low）；
 # 至少需要 1 小时的读数，同一告警最多每 6 小时发一次，不受 alert_min_interval_sec 影响。0 关闭。
 alert_runway_hours: 24
+
+# 账号的免费试用在这么多天内到期时告警（trial_ending，列出个数和最早到期日）；0 关闭。到期后账号不再有额度，月度重置也不会恢复。
+alert_trial_days: 7
 
 # Prometheus 抓取 /metrics 用的 Bearer Token。留空时只有管理员会话或管理 Key 能读取；
 # 设置后抓取端用 Authorization: Bearer <token> 即可，无需管理员凭据。

@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"quick2api/internal/clientversion"
+
 	"github.com/gorilla/websocket"
 
 	"quick2api/internal/auth"
@@ -26,9 +28,9 @@ import (
 )
 
 const (
-	// appVersion and surface mirror the official desktop client. Quick's cloud
-	// gateway gates parts of the agent protocol on them.
-	appVersion  = "1.2.4308"
+	// channelName mirrors the official desktop client, as the version does
+	// (internal/clientversion): Quick's cloud gateway gates parts of the
+	// agent protocol on them.
 	channelName = "prod"
 
 	// stagingTurnTimeout bounds the "OK" acknowledgement of one staged part.
@@ -184,6 +186,12 @@ type conversation struct {
 
 	pending    []string
 	textPrefix string
+	// step counts the client tool calls of the model's current step, which
+	// can outlast a reply (toolstep.go); clientNames caches the names the
+	// model sees for clientNamesOf's tools. All three belong to runTurn.
+	step          toolStep
+	clientNames   map[string]bool
+	clientNamesOf *toolRegistry
 	// registered is read by close() from any goroutine.
 	registered atomic.Bool
 	// registeredTools fingerprints the capability last accepted by putOutpost.
@@ -366,7 +374,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		return nil, err
 	}
 	headers := http.Header{}
-	headers.Set("User-Agent", "Amazon Quick/"+appVersion)
+	headers.Set("User-Agent", "Amazon Quick/"+clientversion.Get())
 	// The connection comes before any REST call: on a full account the dial
 	// fails at once, without a user-info round trip.
 	slot, err := m.reserveSlot(ctx, acct.ID, req.RequestID, !opts.noEvict, opts.onSlot)
@@ -435,7 +443,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 			"actor_id":          actor,
 			"surfaceType":       surface,
 			"outpostId":         outpost,
-			"appVersion":        appVersion,
+			"appVersion":        clientversion.Get(),
 			"acp_first_text":    1,
 			"user_notification": 1,
 		},
@@ -1316,7 +1324,7 @@ func (c *conversation) attachSession() error {
 			"incognito":         true,
 			"surfaceType":       c.surface,
 			"outpostId":         c.outpost,
-			"appVersion":        appVersion,
+			"appVersion":        clientversion.Get(),
 			"acp_first_text":    1,
 			"user_notification": 1,
 		},
@@ -1335,7 +1343,7 @@ func (c *conversation) userMessage(text, customPrompt, systemPrompt, locale, tim
 	payload := map[string]any{
 		"surfaceType":        c.surface,
 		"outpostId":          c.outpost,
-		"appVersion":         appVersion,
+		"appVersion":         clientversion.Get(),
 		"thread_id":          thread,
 		"message_id":         c.lastUserID,
 		"text":               text,

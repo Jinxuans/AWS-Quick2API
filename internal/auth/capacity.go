@@ -94,6 +94,40 @@ func monthlyBurnDelta(prev, next *QuotaInfo) int64 {
 	return int64(next.MonthlyUsed - prev.MonthlyUsed)
 }
 
+// TrialsEnding describes the usable accounts whose free trial ends within
+// the window: how many, the earliest end, and the monthly units left on them,
+// which are lost unless used before then.
+type TrialsEnding struct {
+	Accounts  int   `json:"accounts"`
+	FirstEnds int64 `json:"first_ends,omitempty"`
+	UnitsLeft int64 `json:"units_left"`
+}
+
+// TrialsEndingWithin reports the accounts whose trial ends in (now, now+window].
+func (s *Store) TrialsEndingWithin(now time.Time, window time.Duration) TrialsEnding {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out TrialsEnding
+	from, until := now.Unix(), now.Add(window).Unix()
+	for _, a := range s.accounts {
+		if !a.usable() {
+			continue
+		}
+		rt := s.runtime[a.ID]
+		if rt == nil || rt.quota == nil || !rt.quota.trialEndsBy(until) || rt.quota.trialEndsBy(from) {
+			continue
+		}
+		out.Accounts++
+		if ends := rt.quota.TrialExpiresAt; out.FirstEnds == 0 || ends < out.FirstEnds {
+			out.FirstEnds = ends
+		}
+		if left := int64(rt.quota.MonthlyLimit) - int64(rt.quota.MonthlyUsed); left > 0 && !monthlyExhausted(rt.quota) {
+			out.UnitsLeft += left
+		}
+	}
+	return out
+}
+
 // Capacity reports the pool's monthly runway as of now.
 func (s *Store) Capacity(now time.Time) Capacity {
 	s.mu.RLock()
@@ -112,6 +146,11 @@ func (s *Store) capacityLocked(now time.Time) Capacity {
 			(monthlyExhausted(rt.quota) ||
 				(now.Before(rt.cooldownUntil) && rt.cooldownKind == CooldownMonthlyQuota))
 	}
+	// An account whose trial has ended keeps no quota, and one whose trial
+	// ends before its monthly reset gets nothing back from the reset.
+	restores := func(rt *accountRuntime) bool {
+		return exhausted(rt) && !rt.quota.trialEndsBy(rt.quota.MonthlyResetsAt)
+	}
 	for _, a := range s.accounts {
 		if !a.usable() {
 			continue
@@ -121,12 +160,15 @@ func (s *Store) capacityLocked(now time.Time) Capacity {
 			out.AccountsWithoutReading++
 			continue
 		}
+		if rt.quota.trialEndsBy(now.Unix()) {
+			continue
+		}
 		if !exhausted(rt) {
 			if left := int64(rt.quota.MonthlyLimit) - int64(rt.quota.MonthlyUsed); left > 0 {
 				out.MonthlyUnitsLeft += left
 			}
 		}
-		if exhausted(rt) && rt.quota.MonthlyResetsAt > now.Unix() {
+		if restores(rt) && rt.quota.MonthlyResetsAt > now.Unix() {
 			at := rt.quota.MonthlyResetsAt
 			if out.NextResetAt == 0 || at < out.NextResetAt {
 				out.NextResetAt = at
@@ -141,7 +183,7 @@ func (s *Store) capacityLocked(now time.Time) Capacity {
 				continue
 			}
 			rt := s.runtime[a.ID]
-			if !exhausted(rt) {
+			if !restores(rt) {
 				continue
 			}
 			at := rt.quota.MonthlyResetsAt

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"quick2api/internal/netproxy"
 	"quick2api/internal/tempfiles"
@@ -78,6 +79,74 @@ type Account struct {
 	// AuthState is AuthRevoked or AuthSuspended once the sign-in service has
 	// refused this account's refresh token for good; empty otherwise.
 	AuthState string `json:"auth_state,omitempty"`
+	// Tags group accounts for the console (a purchase batch, a supplier);
+	// Note is the administrator's free text. Neither changes routing.
+	Tags []string `json:"tags,omitempty"`
+	Note string   `json:"note,omitempty"`
+}
+
+// Limits of an account's tags and note.
+const (
+	MaxAccountTags    = 8
+	MaxAccountTagLen  = 32
+	MaxAccountNoteLen = 500
+)
+
+// NormalizeTags trims, drops empties and repeats (case-insensitively, first
+// spelling kept) and checks the limits.
+func NormalizeTags(tags []string) ([]string, error) {
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			continue
+		}
+		if utf8.RuneCountInString(tag) > MaxAccountTagLen || strings.ContainsAny(tag, ",\r\n\t") {
+			return nil, fmt.Errorf("tag %q: at most %d characters, without commas or line breaks", tag, MaxAccountTagLen)
+		}
+		key := strings.ToLower(tag)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, tag)
+	}
+	if len(out) > MaxAccountTags {
+		return nil, fmt.Errorf("at most %d tags per account, got %d", MaxAccountTags, len(out))
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// SetAccountMeta replaces an account's tags and note and saves its file.
+func (s *Store) SetAccountMeta(id string, tags []string, note string) (AccountStatus, error) {
+	tags, err := NormalizeTags(tags)
+	if err != nil {
+		return AccountStatus{}, err
+	}
+	note = strings.TrimSpace(note)
+	if utf8.RuneCountInString(note) > MaxAccountNoteLen {
+		return AccountStatus{}, fmt.Errorf("note: at most %d characters", MaxAccountNoteLen)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.findLocked(id)
+	if target == nil {
+		return AccountStatus{}, fmt.Errorf("account %q not found", id)
+	}
+	oldTags, oldNote := target.Tags, target.Note
+	if slices.Equal(oldTags, tags) && oldNote == note {
+		return s.statusLocked(target, time.Now()), nil
+	}
+	target.Tags, target.Note = tags, note
+	if err := s.persistLocked(target); err != nil {
+		target.Tags, target.Note = oldTags, oldNote
+		return AccountStatus{}, fmt.Errorf("persist account: %w", err)
+	}
+	return s.statusLocked(target, time.Now()), nil
 }
 
 // CloudSkillsRestore names what the gateway switched off, by the call that
@@ -136,7 +205,15 @@ type QuotaInfo struct {
 	SessionResumeMin int    `json:"session_resume_in_minutes,omitempty"`
 	SubscriptionType string `json:"subscription_type,omitempty"`
 	TrialStatus      string `json:"trial_status,omitempty"`
-	UpdatedAt        int64  `json:"updated_at"`
+	// TrialExpiresAt is when the free trial ends (Unix seconds): the
+	// account has no quota after it, and a monthly reset later restores none.
+	TrialExpiresAt int64 `json:"trial_expires_at,omitempty"`
+	UpdatedAt      int64 `json:"updated_at"`
+}
+
+// trialEndsBy reports a free trial that ends at or before at.
+func (q *QuotaInfo) trialEndsBy(at int64) bool {
+	return q != nil && q.TrialExpiresAt > 0 && q.TrialExpiresAt <= at
 }
 
 // AccountStatus is a secret-free status snapshot for /healthz and /admin/status.
@@ -145,6 +222,8 @@ type AccountStatus struct {
 	Email                string     `json:"email,omitempty"`
 	DisplayName          string     `json:"display_name,omitempty"`
 	Disabled             bool       `json:"disabled"`
+	Tags                 []string   `json:"tags,omitempty"`
+	Note                 string     `json:"note,omitempty"`
 	Region               string     `json:"region"`
 	TenantHost           string     `json:"tenant_host"`
 	Proxy                string     `json:"proxy,omitempty"`
@@ -175,6 +254,9 @@ type AccountStatus struct {
 	// OutpostsBusy is set while the account's device records are being read
 	// or cleaned, by the console or by the background cleanup.
 	OutpostsBusy bool `json:"outposts_busy,omitempty"`
+	// Isolation is the latest check of the account's agent files and
+	// memories; unset until the gateway has checked (isolation_sweep_sec).
+	Isolation *IsolationInfo `json:"isolation,omitempty"`
 }
 
 // PreloadInfo counts an account's recent first turns, aged by the
@@ -205,6 +287,42 @@ type OutpostInfo struct {
 	Removable int   `json:"removable"`
 	Removed   int   `json:"removed"`
 	DryRun    bool  `json:"dry_run,omitempty"`
+}
+
+// IsolationInfo is what the gateway found an account keeping across
+// conversations. Agent files are the model's per-account files, which every
+// client of the account could read: FilesRemoved counts those the gateway
+// deleted since it started, EmptyFolders the folders left (Quick's API
+// deletes files only). MemoriesReset counts resets of memories Quick drew
+// from conversations; Quick's seed facts are not counted.
+type IsolationInfo struct {
+	CheckedAt     int64 `json:"checked_at"`
+	FilesRemoved  int   `json:"files_removed"`
+	FilesFailed   int   `json:"files_failed,omitempty"`
+	EmptyFolders  int   `json:"empty_folders"`
+	MemoriesReset int   `json:"memories_reset"`
+}
+
+// SetIsolation records one isolation check of an account.
+func (s *Store) SetIsolation(id string, removed, failed, emptyFolders int, memoryReset bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rt := s.runtime[id]
+	if rt == nil {
+		return
+	}
+	info := IsolationInfo{}
+	if rt.isolation != nil {
+		info = *rt.isolation
+	}
+	info.CheckedAt = time.Now().Unix()
+	info.FilesRemoved += removed
+	info.FilesFailed = failed
+	info.EmptyFolders = emptyFolders
+	if memoryReset {
+		info.MemoriesReset++
+	}
+	rt.isolation = &info
 }
 
 // ReloadResult summarizes what a hot reload of the accounts directory changed.
@@ -257,6 +375,9 @@ type accountRuntime struct {
 	// outpostsBusy marks an account whose device records are being read or
 	// cleaned (Manager.lockOutposts); it is not persisted.
 	outpostsBusy bool
+	// isolation is the latest check of what the account keeps across
+	// conversations (quick/isolation.go), totals since the gateway started.
+	isolation *IsolationInfo
 }
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
@@ -739,6 +860,8 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		Email:                a.Email,
 		DisplayName:          a.DisplayName,
 		Disabled:             a.Disabled,
+		Tags:                 slices.Clone(a.Tags),
+		Note:                 a.Note,
 		AuthState:            a.AuthState,
 		Region:               a.Region,
 		TenantHost:           host,
@@ -765,6 +888,10 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 			st.Outposts = &info
 		}
 		st.OutpostsBusy = rt.outpostsBusy
+		if rt.isolation != nil {
+			info := *rt.isolation
+			st.Isolation = &info
+		}
 	}
 	return st
 }

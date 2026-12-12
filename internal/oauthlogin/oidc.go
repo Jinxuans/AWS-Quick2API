@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 
+	"quick2api/internal/clientversion"
+
 	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 )
@@ -30,16 +32,15 @@ const (
 	clientName = "AmazonQuick-Desktop"
 	// discoveryBase is Amazon Quick's sign-in entry point for every account.
 	discoveryBase = "https://quick.aws.com/sn"
-	// appVersion is advertised in qwSurface, as the desktop app does.
-	appVersion = "1.2.4660"
 )
 
 // discoveryURL is the sign-in link: qwSurface=desktop:<nonce>:<port>:<version>
 // makes quick.aws.com redirect to localhost:<port>/callback once it knows the
-// account.
+// account. The version is the one the gateway reports everywhere
+// (internal/clientversion).
 func discoveryURL(nonce string, port int) string {
 	q := url.Values{}
-	q.Set("qwSurface", fmt.Sprintf("desktop:%s:%d:%s", nonce, port, appVersion))
+	q.Set("qwSurface", fmt.Sprintf("desktop:%s:%d:%s", nonce, port, clientversion.Get()))
 	return discoveryBase + "?" + q.Encode()
 }
 

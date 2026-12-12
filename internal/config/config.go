@@ -13,6 +13,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"quick2api/internal/clientversion"
+
 	// Embedded zone data so user_timezone validates on hosts without a
 	// system zoneinfo database (Windows without Go, minimal containers).
 	_ "time/tzdata"
@@ -79,16 +82,21 @@ type Config struct {
 	UserLocale string `yaml:"user_locale"`
 	// UserTimezone is the user_timezone reported to Quick, an IANA zone such
 	// as "Asia/Tokyo": the model's notion of the user's local date and time.
-	UserTimezone          string `yaml:"user_timezone"`
-	DeleteSession         *bool  `yaml:"delete_session"`
-	RequestTimeoutSec     int    `yaml:"request_timeout_sec"`
-	StreamIdleTimeoutSec  int    `yaml:"stream_idle_timeout_sec"`
-	SSEKeepAliveSec       int    `yaml:"sse_keepalive_sec"`
-	MaxBodyMB             int    `yaml:"max_body_mb"`
-	RefreshLeadSec        int    `yaml:"refresh_lead_sec"`
-	MaxConcurrentTurn     int    `yaml:"max_concurrent_turns"`
-	SessionTTLSec         int    `yaml:"session_ttl_sec"`
-	MaxSessionsPerAccount int    `yaml:"max_sessions_per_account"`
+	UserTimezone      string `yaml:"user_timezone"`
+	DeleteSession     *bool  `yaml:"delete_session"`
+	RequestTimeoutSec int    `yaml:"request_timeout_sec"`
+	// MaxEffortRequestTimeoutSec is the request timeout of a request at
+	// effort max (xhigh), whose reasoning can outrun request_timeout_sec:
+	// the larger of the two applies. < 0 gives such requests
+	// request_timeout_sec as well.
+	MaxEffortRequestTimeoutSec int `yaml:"max_effort_request_timeout_sec"`
+	StreamIdleTimeoutSec       int `yaml:"stream_idle_timeout_sec"`
+	SSEKeepAliveSec            int `yaml:"sse_keepalive_sec"`
+	MaxBodyMB                  int `yaml:"max_body_mb"`
+	RefreshLeadSec             int `yaml:"refresh_lead_sec"`
+	MaxConcurrentTurn          int `yaml:"max_concurrent_turns"`
+	SessionTTLSec              int `yaml:"session_ttl_sec"`
+	MaxSessionsPerAccount      int `yaml:"max_sessions_per_account"`
 	// MaxConnectionsPerAccount caps Quick WebSockets per account (Quick
 	// allows 5, shared with the account's other clients).
 	MaxConnectionsPerAccount int `yaml:"max_connections_per_account"`
@@ -122,6 +130,15 @@ type Config struct {
 	// once (1-16): the device API limits each account separately, so
 	// accounts do not wait for each other.
 	OutpostCleanupParallel int `yaml:"outpost_cleanup_parallel"`
+	// IsolationSweepSec is how often every account's agent files are deleted
+	// and the memories Quick drew from conversations reset: both outlast a
+	// conversation, so a pool account's clients would share them. An
+	// account is also checked a few seconds after a turn that ran one of
+	// Quick's own tools. < 0 turns both off.
+	IsolationSweepSec int `yaml:"isolation_sweep_sec"`
+	// ClientVersion is the desktop client version reported to Quick in the
+	// sign-in link and the conversation frames.
+	ClientVersion string `yaml:"client_version"`
 	// PreloadDemoteSec is how long a first turn whose client-tool skill Quick
 	// did not load counts against its account: the half-life of the miss
 	// statistics that lower the account's share of new conversations. < 0
@@ -239,6 +256,9 @@ type Config struct {
 	// AlertRunwayHours makes pool_runway_low fire when the estimated monthly
 	// runway is shorter than this many hours; 0 turns it off.
 	AlertRunwayHours int `yaml:"alert_runway_hours"`
+	// AlertTrialDays makes trial_ending fire when accounts' free trials end
+	// within this many days; 0 turns it off.
+	AlertTrialDays int `yaml:"alert_trial_days"`
 	// MetricsToken authorizes GET /metrics as a bearer token; empty leaves
 	// the endpoint to administrator credentials.
 	MetricsToken string `yaml:"metrics_token"`
@@ -260,54 +280,58 @@ func boolPtr(b bool) *bool { return &b }
 // Default returns safe loopback-only defaults.
 func Default() Config {
 	return Config{
-		ListenAddrs:              []string{"127.0.0.1:18082"},
-		DataDir:                  "data",
-		AccountsDir:              "accounts",
-		APIKeyFile:               "api_key.txt",
-		APIKeyPolicyFile:         "api_key_policies.json",
-		DefaultSurface:           "QUICK_WORK_DESKTOP_WINDOWS",
-		UserLocale:               "en-US",
-		UserTimezone:             "UTC",
-		DeleteSession:            boolPtr(true),
-		RequestTimeoutSec:        600,
-		StreamIdleTimeoutSec:     120,
-		SSEKeepAliveSec:          15,
-		MaxBodyMB:                64,
-		RefreshLeadSec:           600,
-		MaxConcurrentTurn:        8,
-		SessionTTLSec:            300,
-		MaxSessionsPerAccount:    4,
-		MaxConnectionsPerAccount: 5,
-		QuotaRefreshSec:          600,
-		QuotaWeighting:           "even",
-		OutpostCleanupSec:        1800,
-		OutpostCleanupParallel:   4,
-		PreloadDemoteSec:         3600,
-		DormantTTLSec:            1800,
-		QueueWaitSec:             60,
-		ShutdownGraceSec:         60,
-		RequestLog:               boolPtr(true),
-		RequestLogDir:            "logs",
-		LogRetentionDays:         14,
-		RequestLogContent:        ContentOff,
-		RequestLogContentDays:    3,
-		CloudSkillsAutoDisable:   true,
-		WarmSpareSec:             300,
-		PendingToolRetireSec:     240,
-		StagingMode:              StagingFrames,
-		ExperimentPercent:        100,
-		ReplyCacheProbeSec:       600,
-		ReplyCacheVariants:       3,
-		ReplyCacheMaxChars:       200,
-		ReplyCacheEntries:        512,
-		ClaudeIdentity:           true,
-		RedactAccountIdentity:    true,
-		AlertWebhookFormat:       "generic",
-		AlertMinIntervalSec:      900,
-		AlertPoolMin:             3,
-		AlertRunwayHours:         24,
-		TrustedProxies:           []string{"127.0.0.1/32", "::1/128"},
-		ClientIPHeader:           DefaultClientIPHeader,
+		ListenAddrs:                []string{"127.0.0.1:18082"},
+		DataDir:                    "data",
+		AccountsDir:                "accounts",
+		APIKeyFile:                 "api_key.txt",
+		APIKeyPolicyFile:           "api_key_policies.json",
+		DefaultSurface:             "QUICK_WORK_DESKTOP_WINDOWS",
+		UserLocale:                 "en-US",
+		UserTimezone:               "UTC",
+		DeleteSession:              boolPtr(true),
+		RequestTimeoutSec:          600,
+		MaxEffortRequestTimeoutSec: 1800,
+		StreamIdleTimeoutSec:       120,
+		SSEKeepAliveSec:            15,
+		MaxBodyMB:                  64,
+		RefreshLeadSec:             600,
+		MaxConcurrentTurn:          8,
+		SessionTTLSec:              300,
+		MaxSessionsPerAccount:      4,
+		MaxConnectionsPerAccount:   5,
+		QuotaRefreshSec:            600,
+		QuotaWeighting:             "even",
+		OutpostCleanupSec:          1800,
+		OutpostCleanupParallel:     4,
+		IsolationSweepSec:          1800,
+		ClientVersion:              clientversion.Default,
+		PreloadDemoteSec:           3600,
+		DormantTTLSec:              1800,
+		QueueWaitSec:               60,
+		ShutdownGraceSec:           60,
+		RequestLog:                 boolPtr(true),
+		RequestLogDir:              "logs",
+		LogRetentionDays:           14,
+		RequestLogContent:          ContentOff,
+		RequestLogContentDays:      3,
+		CloudSkillsAutoDisable:     true,
+		WarmSpareSec:               300,
+		PendingToolRetireSec:       240,
+		StagingMode:                StagingFrames,
+		ExperimentPercent:          100,
+		ReplyCacheProbeSec:         600,
+		ReplyCacheVariants:         3,
+		ReplyCacheMaxChars:         200,
+		ReplyCacheEntries:          512,
+		ClaudeIdentity:             true,
+		RedactAccountIdentity:      true,
+		AlertWebhookFormat:         "generic",
+		AlertMinIntervalSec:        900,
+		AlertPoolMin:               3,
+		AlertRunwayHours:           24,
+		AlertTrialDays:             7,
+		TrustedProxies:             []string{"127.0.0.1/32", "::1/128"},
+		ClientIPHeader:             DefaultClientIPHeader,
 	}
 }
 
@@ -449,6 +473,22 @@ func Parse(data []byte, name string) (Config, error) {
 	if cfg.OutpostCleanupParallel < 1 || cfg.OutpostCleanupParallel > maxOutpostCleanupParallel {
 		return cfg, fmt.Errorf("outpost_cleanup_parallel must be between 1 and %d, got %d", maxOutpostCleanupParallel, cfg.OutpostCleanupParallel)
 	}
+	if cfg.IsolationSweepSec == 0 {
+		cfg.IsolationSweepSec = 1800
+	}
+	if cfg.IsolationSweepSec > 0 && cfg.IsolationSweepSec < 300 {
+		return cfg, fmt.Errorf("isolation_sweep_sec must be at least 300, or < 0 to keep agent files and memories, got %d", cfg.IsolationSweepSec)
+	}
+	cfg.ClientVersion = strings.TrimSpace(cfg.ClientVersion)
+	if cfg.ClientVersion == "" {
+		cfg.ClientVersion = clientversion.Default
+	}
+	if err := clientversion.Valid(cfg.ClientVersion); err != nil {
+		return cfg, err
+	}
+	if cfg.MaxEffortRequestTimeoutSec == 0 {
+		cfg.MaxEffortRequestTimeoutSec = 1800
+	}
 	if cfg.PreloadDemoteSec == 0 {
 		cfg.PreloadDemoteSec = 3600
 	}
@@ -547,6 +587,9 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.AlertRunwayHours < 0 {
 		return cfg, fmt.Errorf("alert_runway_hours must be 0 (off) or positive, got %d", cfg.AlertRunwayHours)
+	}
+	if cfg.AlertTrialDays < 0 {
+		return cfg, fmt.Errorf("alert_trial_days must be 0 (off) or positive, got %d", cfg.AlertTrialDays)
 	}
 	cfg.MetricsToken = strings.TrimSpace(cfg.MetricsToken)
 	cfg.TLSCertFile = strings.TrimSpace(cfg.TLSCertFile)
@@ -762,6 +805,28 @@ func (c Config) ShutdownGrace() time.Duration {
 
 func (c Config) RequestTimeout() time.Duration {
 	return time.Duration(c.RequestTimeoutSec) * time.Second
+}
+
+// RequestTimeoutFor is the request timeout of a request at effort (as
+// models.NormalizeReasoningEffort names it): max_effort_request_timeout_sec
+// for "max" when that is longer, request_timeout_sec otherwise.
+func (c Config) RequestTimeoutFor(effort string) time.Duration {
+	base := c.RequestTimeout()
+	if effort == "max" && c.MaxEffortRequestTimeoutSec > 0 {
+		if long := time.Duration(c.MaxEffortRequestTimeoutSec) * time.Second; long > base {
+			return long
+		}
+	}
+	return base
+}
+
+// IsolationSweepInterval is how often every account's agent files and
+// conversation memories are cleared; 0 when isolation_sweep_sec turns it off.
+func (c Config) IsolationSweepInterval() time.Duration {
+	if c.IsolationSweepSec < 0 {
+		return 0
+	}
+	return time.Duration(c.IsolationSweepSec) * time.Second
 }
 
 func (c Config) StreamIdleTimeout() time.Duration {

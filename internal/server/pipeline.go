@@ -598,7 +598,10 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// rejectedTools is set once an account refused the request's tools: a
 	// second refusal fails the request as the caller's.
 	rejectedTools := false
-	requestDeadline := started.Add(s.conf().RequestTimeout())
+	// Reasoning at effort max can outrun request_timeout_sec (14 of the 18
+	// timeouts on 2026-12-11 were max), so it gets its own.
+	requestTimeout := s.conf().RequestTimeoutFor(opts.target.ThinkingEffort)
+	requestDeadline := started.Add(requestTimeout)
 	lastRotateErr := ""
 	// lastRotateCause is the setup failure that sent the request to another
 	// account, the failure to report when no account is left to try.
@@ -624,7 +627,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	}
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
-		attemptDeadline := time.Now().Add(s.conf().RequestTimeout())
+		attemptDeadline := time.Now().Add(requestTimeout)
 		if retriedStall {
 			attemptDeadline = requestDeadline
 		}

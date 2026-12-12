@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -81,22 +82,26 @@ func (s *Server) newAccountRow(st auth.AccountStatus, slim bool) accountRow {
 	return accountRow{AccountStatus: st, State: accountState(st), Cohort: s.manager.Cohort(st.ID)}
 }
 
-// accountFilter selects accounts by free text, state and region. Empty
+// accountFilter selects accounts by free text, state, region and tag. Empty
 // fields match everything; list fields match any of their entries.
 type accountFilter struct {
 	Q      string `json:"q"`
 	State  string `json:"state"`
 	Region string `json:"region"`
+	Tag    string `json:"tag"`
 }
 
 func (f accountFilter) empty() bool {
-	return strings.TrimSpace(f.Q) == "" && strings.TrimSpace(f.State) == "" && strings.TrimSpace(f.Region) == ""
+	return strings.TrimSpace(f.Q) == "" && strings.TrimSpace(f.State) == "" && strings.TrimSpace(f.Region) == "" &&
+		strings.TrimSpace(f.Tag) == ""
 }
 
 type compiledFilter struct {
 	q       string
 	states  map[string]bool
 	regions map[string]bool
+	// tags holds the lowercased tags an account must have one of.
+	tags map[string]bool
 }
 
 // compile validates the filter. A state the console does not know is an
@@ -118,7 +123,22 @@ func (f accountFilter) compile() (compiledFilter, error) {
 		}
 		c.regions[r] = true
 	}
+	for _, tag := range splitList(f.Tag) {
+		if c.tags == nil {
+			c.tags = map[string]bool{}
+		}
+		c.tags[strings.ToLower(tag)] = true
+	}
 	return c, nil
+}
+
+func (c compiledFilter) matchTags(tags []string) bool {
+	for _, tag := range tags {
+		if c.tags[strings.ToLower(tag)] {
+			return true
+		}
+	}
+	return false
 }
 
 func (c compiledFilter) match(row accountRow) bool {
@@ -128,11 +148,19 @@ func (c compiledFilter) match(row accountRow) bool {
 	if c.regions != nil && !c.regions[row.Region] {
 		return false
 	}
+	if c.tags != nil && !c.matchTags(row.Tags) {
+		return false
+	}
 	if c.q == "" {
 		return true
 	}
-	for _, field := range [...]string{row.Email, row.DisplayName, row.ID, row.Proxy, row.Region, row.LastError} {
+	for _, field := range [...]string{row.Email, row.DisplayName, row.ID, row.Proxy, row.Region, row.LastError, row.Note} {
 		if strings.Contains(strings.ToLower(field), c.q) {
+			return true
+		}
+	}
+	for _, tag := range row.Tags {
+		if strings.Contains(strings.ToLower(tag), c.q) {
 			return true
 		}
 	}
@@ -153,9 +181,42 @@ type badRequest string
 
 func (e badRequest) Error() string { return string(e) }
 
+// handleAdminAccountMeta replaces an account's tags and note.
+func (s *Server) handleAdminAccountMeta(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
+		return
+	}
+	var req struct {
+		ID   string   `json:"id"`
+		Tags []string `json:"tags"`
+		Note string   `json:"note"`
+	}
+	if err := decodeStrictJSON(r, 16<<10, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "Account `id` is required.")
+		return
+	}
+	st, err := s.store.SetAccountMeta(req.ID, req.Tags, req.Note)
+	if err != nil {
+		code := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			code = http.StatusNotFound
+		}
+		writeOpenAIError(w, code, "meta_failed", "invalid_request_error", err.Error())
+		return
+	}
+	log.Printf("[admin] set account=%s tags=%v note=%d chars", req.ID, st.Tags, len([]rune(st.Note)))
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "account": s.newAccountRow(st, false)})
+}
+
 func filterFromQuery(r *http.Request) accountFilter {
 	q := r.URL.Query()
-	return accountFilter{Q: q.Get("q"), State: q.Get("state"), Region: q.Get("region")}
+	return accountFilter{Q: q.Get("q"), State: q.Get("state"), Region: q.Get("region"), Tag: q.Get("tag")}
 }
 
 // selectRows returns the filtered rows in the requested order.
@@ -259,13 +320,19 @@ type poolAlert struct {
 
 // accountsSummary describes the whole pool, not the filtered page.
 type accountsSummary struct {
-	Total               int            `json:"total"`
-	States              map[string]int `json:"states"`
-	Quota               quotaSummary   `json:"quota"`
-	Regions             map[string]int `json:"regions"`
+	Total   int            `json:"total"`
+	States  map[string]int `json:"states"`
+	Quota   quotaSummary   `json:"quota"`
+	Regions map[string]int `json:"regions"`
+	// Tags counts the accounts carrying each tag, for the console's filter.
+	Tags                map[string]int `json:"tags"`
 	NextResetAt         int64          `json:"next_reset_at,omitempty"`
 	NextRetryAt         int64          `json:"next_retry_at,omitempty"`
 	RefreshExpiringSoon int            `json:"refresh_expiring_soon"`
+	// TrialEndingSoon counts the enabled accounts whose free trial ends
+	// within trialEndingWindow; TrialEndsAt is the earliest of those ends.
+	TrialEndingSoon int   `json:"trial_ending_soon"`
+	TrialEndsAt     int64 `json:"trial_ends_at,omitempty"`
 	// OutpostsBusy counts accounts whose device records are being read or
 	// cleaned right now (queued bulk cleanups included).
 	OutpostsBusy int         `json:"outposts_busy,omitempty"`
@@ -284,11 +351,16 @@ type poolSummaryResponse struct {
 
 const refreshExpiringWindow = 72 * 3600
 
+// trialEndingWindow is how far ahead the console counts trials that end:
+// after a trial ends the account has no quota and no monthly reset.
+const trialEndingWindow = 7 * 24 * 3600
+
 func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
 	sum := accountsSummary{
 		Total:       len(statuses),
 		States:      make(map[string]int, len(stateOrder)),
 		Regions:     map[string]int{},
+		Tags:        map[string]int{},
 		GeneratedAt: now.Unix(),
 	}
 	for _, s := range stateOrder {
@@ -314,6 +386,9 @@ func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
 		if st.Region != "" {
 			sum.Regions[st.Region]++
 		}
+		for _, tag := range st.Tags {
+			sum.Tags[tag]++
+		}
 		if st.Disabled {
 			continue
 		}
@@ -325,6 +400,10 @@ func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
 			sum.Quota.SessionLimit += int64(q.SessionLimit)
 			if state == stateMonthlyQuota {
 				nextReset = earliest(nextReset, q.MonthlyResetsAt)
+			}
+			if ends := q.TrialExpiresAt; ends > now.Unix() && ends <= now.Unix()+trialEndingWindow {
+				sum.TrialEndingSoon++
+				sum.TrialEndsAt = earliest(sum.TrialEndsAt, ends)
 			}
 		}
 		if st.CooldownUntil != "" {
@@ -405,6 +484,10 @@ func poolAlerts(sum accountsSummary, preloadMisses int) []poolAlert {
 	}
 	if n := sum.RefreshExpiringSoon; n > 0 {
 		add(poolAlert{ID: "refresh_expiring", Level: "info", Title: strconv.Itoa(n) + " 个账号的刷新令牌 72 小时内到期", Count: n})
+	}
+	if n := sum.TrialEndingSoon; n > 0 {
+		add(poolAlert{ID: "trial_ending", Level: "info", Title: strconv.Itoa(n) + " 个账号的免费试用 7 天内到期",
+			Detail: "最早 " + formatUTC(sum.TrialEndsAt) + " UTC 到期，到期后不再有额度，月度重置也不恢复", Count: n})
 	}
 	if preloadMisses > 0 {
 		add(poolAlert{ID: "preload_misses", Level: "info", Title: strconv.Itoa(preloadMisses) + " 个账号首轮技能装载经常落空", Count: preloadMisses})
