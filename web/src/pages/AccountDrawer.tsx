@@ -134,12 +134,22 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
           {a.last_error && <pre className="errbox">{a.last_error}</pre>}
         </section>
 
+        <MetaEditor key={`${a.id}|${(a.tags ?? []).join(",")}|${a.note ?? ""}`} account={a} busy={busy}
+          onSave={(tags, note) => run("meta", async () => { await api("/admin/accounts/meta", { body: { id: a.id, tags, note } }); }, "已保存标签和备注")} />
+
         <section>
           <h3 className="section-title">配额</h3>
           {q ? (
             <div className="quota-pair">
               <QuotaRow label="月度" used={q.monthly_used} limit={q.monthly_limit} foot={q.monthly_resets_at ? `重置 ${fmtFullDateTime(q.monthly_resets_at)}` : "本月已用"} />
               <QuotaRow label="会话" used={q.session_used} limit={q.session_limit} foot={q.session_resume_in_minutes ? `${q.session_resume_in_minutes} 分钟后恢复` : q.session_resets_at ? `重置 ${fmtClock(q.session_resets_at)}` : "当前窗口"} />
+              {q.trial_expires_at ? (
+                <p className={`detail-line${q.trial_expires_at - now / 1000 < 7 * 86400 ? " t-warn" : ""}`}>
+                  免费试用 {fmtFullDateTime(q.trial_expires_at)} 到期
+                  {q.trial_expires_at > now / 1000 ? `（剩 ${fmtDuration(Math.floor(q.trial_expires_at - now / 1000))}）` : "（已到期）"}
+                  {q.monthly_resets_at && q.trial_expires_at < q.monthly_resets_at ? "，早于下次月度重置，届时不会恢复额度" : ""}
+                </p>
+              ) : null}
               <p className="field-hint">配额同步于 {fmtClock(q.updated_at)}</p>
             </div>
           ) : (
@@ -214,6 +224,19 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
         </section>
 
         <section>
+          <h3 className="section-title">跨对话数据</h3>
+          <p className="detail-line">
+            {a.isolation
+              ? `已删除 Agent Files ${fmtNum(a.isolation.files_removed)} 个${a.isolation.files_failed ? ` · 删除失败 ${fmtNum(a.isolation.files_failed)} 个` : ""} · 留下空文件夹 ${fmtNum(a.isolation.empty_folders)} 个${a.isolation.memories_reset ? ` · 清空对话记忆 ${fmtNum(a.isolation.memories_reset)} 次` : ""}`
+              : "还没检查"}
+          </p>
+          <p className="field-hint">
+            模型的 Agent Files 跨对话保留，同账号的客户会互相读到：网关按 isolation_sweep_sec 定期删除，用过 Quick 自带工具的那一轮结束后也会检查。Quick 从对话里提取的记忆一出现就清空（账号自带的种子条目不算）。
+            {a.isolation ? ` 上次检查 ${fmtClock(a.isolation.checked_at)}。` : ""}
+          </p>
+        </section>
+
+        <section>
           <h3 className="section-title">内置技能</h3>
           <p className="detail-line">
             {busy.startsWith("skills") ? "处理中，约需 1 分钟…" : cs ? (cs.enabled.length === 0 ? `已全部关闭 · 共 ${cs.total} 个` : `开启 ${cs.enabled.length} / ${cs.total}：${cs.enabled.join("、")}`) : "未检查"}
@@ -284,6 +307,31 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
         }}
       />
     </>
+  );
+}
+
+/** Tags and note of an account; its key resets it when the saved values change. */
+function MetaEditor({ account, busy, onSave }: { account: Account; busy: string; onSave: (tags: string[], note: string) => void }) {
+  const saved = (account.tags ?? []).join(", ");
+  const [tags, setTags] = useState(saved);
+  const [note, setNote] = useState(account.note ?? "");
+  const changed = tags.trim() !== saved || note.trim() !== (account.note ?? "");
+  const parsed = tags.split(/[,，\n]/).map((t) => t.trim()).filter(Boolean);
+  return (
+    <section>
+      <h3 className="section-title">标签与备注</h3>
+      <label className="field-label" htmlFor="acct-tags">标签</label>
+      <input id="acct-tags" className="input sm" name="tags" value={tags} maxLength={300}
+        placeholder="用逗号分隔，如 12月批次, 供应商A" onChange={(e) => setTags(e.target.value)} />
+      <label className="field-label" htmlFor="acct-note" style={{ marginTop: 8, display: "block" }}>备注</label>
+      <textarea id="acct-note" className="textarea" name="note" rows={2} value={note} maxLength={500}
+        placeholder="只有管理员能看到" onChange={(e) => setNote(e.target.value)} />
+      <p className="field-hint">最多 8 个标签，每个 32 字以内；列表里点标签只看这一批，批量操作随筛选生效。不影响调度。</p>
+      <div className="btn-row" style={{ marginTop: 6 }}>
+        <Button size="sm" variant="primary" disabled={!changed || !!busy} loading={busy === "meta"} onClick={() => onSave(parsed, note.trim())}>保存</Button>
+        {changed && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => { setTags(saved); setNote(account.note ?? ""); }}>撤销</Button>}
+      </div>
+    </section>
   );
 }
 

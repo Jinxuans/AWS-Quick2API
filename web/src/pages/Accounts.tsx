@@ -27,6 +27,7 @@ interface Query {
   q: string;
   state: AccountState[];
   region: string;
+  tag: string;
   sort: string;
   order: "asc" | "desc";
   page: number;
@@ -39,6 +40,7 @@ function readQuery(p: URLSearchParams): Query {
     q: p.get("q") ?? "",
     state: (p.get("state") ?? "").split(",").filter((s): s is AccountState => valid.has(s)),
     region: p.get("region") ?? "",
+    tag: p.get("tag") ?? "",
     sort: SORTS.some((s) => s.value === p.get("sort")) ? p.get("sort")! : "state",
     order: p.get("order") === "desc" ? "desc" : "asc",
     page: Math.max(1, Number(p.get("page")) || 1),
@@ -51,10 +53,11 @@ function filterParams(q: Query): URLSearchParams {
   if (q.q) p.set("q", q.q);
   if (q.state.length) p.set("state", q.state.join(","));
   if (q.region) p.set("region", q.region);
+  if (q.tag) p.set("tag", q.tag);
   return p;
 }
 
-type Target = { ids: string[] } | { filter: { q: string; state: string; region: string } };
+type Target = { ids: string[] } | { filter: { q: string; state: string; region: string; tag: string } };
 
 export function Accounts() {
   const app = useApp();
@@ -133,6 +136,7 @@ export function Accounts() {
     const parts: string[] = [];
     if (query.state.length) parts.push(query.state.map((s) => STATE_LABEL[s]).join("、"));
     if (query.region) parts.push(query.region);
+    if (query.tag) parts.push(`标签“${query.tag}”`);
     if (query.q) parts.push(`含“${query.q}”`);
     return parts.length ? `当前筛选：${parts.join(" · ")}` : "当前没有筛选，即全部账号";
   };
@@ -153,8 +157,8 @@ export function Accounts() {
 
   const resolveTarget = async (action: string): Promise<Target> => {
     if (!allMatching) return { ids: [...selected] };
-    const f = { q: query.q, state: query.state.join(","), region: query.region };
-    if (action === "refresh-usage" || (action === "delete" && !f.q && !f.state && !f.region)) return { ids: await allMatchingIds() };
+    const f = { q: query.q, state: query.state.join(","), region: query.region, tag: query.tag };
+    if (action === "refresh-usage" || (action === "delete" && !f.q && !f.state && !f.region && !f.tag)) return { ids: await allMatchingIds() };
     return { filter: f };
   };
 
@@ -282,7 +286,8 @@ export function Accounts() {
   };
 
   const regions = summary ? Object.keys(summary.regions).sort() : [];
-  const filtering = query.q || query.state.length || query.region;
+  const tags = summary?.tags ? Object.keys(summary.tags).sort((a, b) => a.localeCompare(b)) : [];
+  const filtering = query.q || query.state.length || query.region || query.tag;
   const sortBy = (key: string) =>
     patchParams({ sort: key, order: query.sort === key && query.order === "asc" ? "desc" : "asc" });
   const pages = data?.pages ?? 1;
@@ -321,7 +326,14 @@ export function Accounts() {
 
       <section className="card table-card" aria-label="账号列表">
         <div className="toolbar">
-          <SearchInput value={text} onChange={setText} placeholder="搜索邮箱、名称、ID、代理或错误" label="搜索账号" />
+          <SearchInput value={text} onChange={setText} placeholder="搜索邮箱、名称、ID、代理、标签、备注或错误" label="搜索账号" />
+          {(tags.length > 0 || query.tag) && (
+            <select className="select sm" name="tag" value={query.tag} onChange={(e) => patchParams({ tag: e.target.value })} aria-label="标签">
+              <option value="">全部标签</option>
+              {query.tag && !tags.includes(query.tag) && <option value={query.tag}>{query.tag}</option>}
+              {tags.map((t) => <option key={t} value={t}>{t}（{summary!.tags![t]}）</option>)}
+            </select>
+          )}
           {regions.length > 1 && (
             <select className="select sm" name="region" value={query.region} onChange={(e) => patchParams({ region: e.target.value })} aria-label="区域">
               <option value="">全部区域</option>
@@ -381,6 +393,14 @@ export function Accounts() {
                     <td>
                       <div className="cell-main truncate acct-name" title={a.id}><button type="button" className="name-btn" onClick={() => patchParams({ acct: a.id }, false)}>{accountName(a)}</button></div>
                       <div className="cell-sub truncate acct-name">{a.email && a.display_name ? a.display_name : a.region}</div>
+                      {(a.tags?.length ?? 0) > 0 && (
+                        <div className="tag-row">
+                          {a.tags!.map((t) => (
+                            <button key={t} type="button" className="tag-chip" title={`只看标签“${t}”`}
+                              onClick={(e) => { e.stopPropagation(); patchParams({ tag: t }); }}>{t}</button>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <StateBadge state={a.state} />

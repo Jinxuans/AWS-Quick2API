@@ -21,7 +21,18 @@ export interface QuotaInfo {
   session_resume_in_minutes?: number;
   subscription_type?: string;
   trial_status?: string;
+  /** When the free trial ends (Unix seconds); no quota after it. */
+  trial_expires_at?: number;
   updated_at: number;
+}
+
+/** What the gateway found an account keeping across conversations. */
+export interface IsolationInfo {
+  checked_at: number;
+  files_removed: number;
+  files_failed?: number;
+  empty_folders: number;
+  memories_reset: number;
 }
 
 export interface CloudSkills {
@@ -69,6 +80,9 @@ export interface Account {
   outposts?: OutpostInfo;
   /** True while the gateway reads or cleans this account's device records. */
   outposts_busy?: boolean;
+  isolation?: IsolationInfo;
+  tags?: string[];
+  note?: string;
   state: AccountState;
 }
 
@@ -106,6 +120,11 @@ export interface PoolSummary {
   next_reset_at?: number;
   next_retry_at?: number;
   refresh_expiring_soon: number;
+  /** Accounts whose free trial ends within 7 days, and the earliest end. */
+  trial_ending_soon?: number;
+  trial_ends_at?: number;
+  /** Accounts per tag. */
+  tags?: Record<string, number>;
   /** Accounts whose device records are being read or cleaned right now. */
   outposts_busy?: number;
   alerts: PoolAlert[];
