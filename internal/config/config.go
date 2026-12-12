@@ -131,8 +131,8 @@ type Config struct {
 	// accounts do not wait for each other.
 	OutpostCleanupParallel int `yaml:"outpost_cleanup_parallel"`
 	// IsolationSweepSec is how often every account's agent files are deleted
-	// and the memories Quick drew from conversations reset: both outlast a
-	// conversation, so a pool account's clients would share them. An
+	// and its memories reset when one came from a conversation: both outlast
+	// a conversation, so a pool account's clients would share them. An
 	// account is also checked a few seconds after a turn that ran one of
 	// Quick's own tools. < 0 turns both off.
 	IsolationSweepSec int `yaml:"isolation_sweep_sec"`

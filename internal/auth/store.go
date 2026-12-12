@@ -293,8 +293,8 @@ type OutpostInfo struct {
 // conversations. Agent files are the model's per-account files, which every
 // client of the account could read: FilesRemoved counts those the gateway
 // deleted since it started, EmptyFolders the folders left (Quick's API
-// deletes files only). MemoriesReset counts resets of memories Quick drew
-// from conversations; Quick's seed facts are not counted.
+// deletes files only). MemoriesReset counts the memory resets, each made
+// because a memory had come from a conversation.
 type IsolationInfo struct {
 	CheckedAt     int64 `json:"checked_at"`
 	FilesRemoved  int   `json:"files_removed"`

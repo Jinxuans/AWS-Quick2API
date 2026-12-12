@@ -22,8 +22,9 @@ import (
 // pool account the clients would share them, so the guard deletes them,
 // shortly after a turn in which one of Quick's own tools ran and in a sweep
 // over the pool. Quick's API deletes files only; an emptied folder stays,
-// and is counted. The sweep also resets memories Quick drew from a
-// conversation, which incognito should never let it write.
+// and is counted. The sweep also resets the account's memories once one of
+// them came from a conversation, which incognito should never let Quick
+// write. The reset is account-wide: Quick's reset call takes no memory ids.
 
 // agentFilesOwner is the agent whose files the gateway's conversations use:
 // they all talk to Quick's default agent.
@@ -124,7 +125,7 @@ func (m *Manager) conversationMemories(ctx context.Context, acct auth.Account) (
 }
 
 // CheckIsolation deletes the account's agent files and, with memories set,
-// resets the memories Quick drew from conversations.
+// resets the account's memories when any came from a conversation.
 func (m *Manager) CheckIsolation(ctx context.Context, acct auth.Account, memories bool) (IsolationResult, error) {
 	var result IsolationResult
 	files, folders, err := m.agentFiles(ctx, acct)

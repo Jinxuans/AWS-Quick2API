@@ -234,7 +234,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
               : "还没检查"}
           </p>
           <p className="field-hint">
-            模型的 Agent Files 跨对话保留，同账号的客户会互相读到：网关按 isolation_sweep_sec 定期删除，用过 Quick 自带工具的那一轮结束后也会检查。Quick 从对话里提取的记忆一出现就清空（账号自带的种子条目不算）。
+            模型的 Agent Files 跨对话保留，同账号的客户会互相读到：网关按 isolation_sweep_sec 定期删除，用过 Quick 自带工具的那一轮结束后也会检查。定期检查时若出现 Quick 从对话里提取的记忆，会重置该账号的全部记忆（只有账号自带的种子条目时不动）。
             {a.isolation ? ` 上次检查 ${fmtClock(a.isolation.checked_at)}。` : ""}
           </p>
         </section>
