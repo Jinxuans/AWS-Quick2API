@@ -15,6 +15,7 @@ type ChatCompletionRequest struct {
 	ToolChoice           json.RawMessage            `json:"tool_choice,omitempty"`
 	Functions            []FunctionDef              `json:"functions,omitempty"` // legacy OpenAI functions
 	FunctionCall         json.RawMessage            `json:"function_call,omitempty"`
+	ParallelToolCalls    *bool                      `json:"parallel_tool_calls,omitempty"`
 	ReasoningEffort      string                     `json:"reasoning_effort,omitempty"`
 	ReasoningEffortCamel string                     `json:"reasoningEffort,omitempty"`
 	Reasoning            json.RawMessage            `json:"reasoning,omitempty"`

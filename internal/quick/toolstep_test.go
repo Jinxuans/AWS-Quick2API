@@ -49,10 +49,14 @@ func stepUsage(ws *websocket.Conn) {
 // tool_step diagnostics, the error events and how long the reply took.
 func stepTurn(t *testing.T, manager *Manager, gateway *mockGateway, messages []chat.Message) (calls []string, diags []*Diagnostic, errs []StreamEvent, took time.Duration) {
 	t.Helper()
+	return stepTurnRequest(t, manager, gateway, TurnRequest{AgentMode: "fast", Messages: messages, Tools: readTools})
+}
+
+// stepTurnRequest is stepTurn for a request of the test's own.
+func stepTurnRequest(t *testing.T, manager *Manager, gateway *mockGateway, req TurnRequest) (calls []string, diags []*Diagnostic, errs []StreamEvent, took time.Duration) {
+	t.Helper()
 	started := time.Now()
-	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), TurnRequest{
-		AgentMode: "fast", Messages: messages, Tools: readTools,
-	})
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), req)
 	if err != nil {
 		t.Fatalf("turn failed: %v (route %+v)", err, route)
 	}
@@ -206,6 +210,59 @@ func TestToolStepLateCallComesWithTheNextRequest(t *testing.T) {
 	}
 	if took >= time.Second {
 		t.Fatalf("second reply took %s; the queued late call should end it at once", took)
+	}
+}
+
+// A client that asked for one tool call per reply gets the step's calls one
+// reply at a time: the first reply ends at the first call without waiting
+// for the second, which comes with the next request.
+func TestToolStepOneCallPerReplyWhenParallelIsOff(t *testing.T) {
+	shortSettle(t, 5*time.Second)
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	first, second := "55555555-0000-4000-8000-000000000001", "55555555-0000-4000-8000-000000000002"
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		gateway.announce(ws, "tooluse_a", "read_file")
+		gateway.announce(ws, "tooluse_b", "read_file")
+		stepUsage(ws)
+		dispatch(ws, first, "read_file", "a.go")
+		time.Sleep(60 * time.Millisecond)
+		dispatch(ws, second, "read_file", "b.go")
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["tool_call_id"] == second {
+			_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Both read."}})
+		}
+	}
+	turn := func(messages []chat.Message) ([]string, time.Duration) {
+		t.Helper()
+		calls, _, errs, took := stepTurnRequest(t, manager, gateway, TurnRequest{
+			AgentMode: "fast", Messages: messages, Tools: readTools, NoParallelTools: true,
+		})
+		if len(errs) > 0 {
+			t.Fatalf("errors: %+v", errs)
+		}
+		return calls, took
+	}
+
+	calls, took := turn([]chat.Message{userText("read two files")})
+	if len(calls) != 1 || calls[0] != first {
+		t.Fatalf("first reply: calls %v, want only %s", calls, first)
+	}
+	if took >= toolSettle {
+		t.Fatalf("first reply took %s: it waited for the step instead of ending at the first call", took)
+	}
+	history := []chat.Message{
+		userText("read two files"),
+		{Role: "assistant", Blocks: []chat.Block{{Type: "tool_use", ID: first, Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)}}},
+		{Role: "user", Blocks: []chat.Block{{Type: "tool_result", ToolUseID: first, Content: []chat.Block{{Type: "text", Text: "package a"}}}}},
+	}
+	calls, took = turn(history)
+	if len(calls) != 1 || calls[0] != second {
+		t.Fatalf("second reply: calls %v, want the step's second call %s", calls, second)
+	}
+	if took >= time.Second {
+		t.Fatalf("second reply took %s; the queued call should end it at once", took)
 	}
 }
 

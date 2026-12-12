@@ -130,6 +130,10 @@ type TurnRequest struct {
 	// Recap marks a request for a summary of the conversation so far, which
 	// Quick's own recap answers without touching the session (recap.go).
 	Recap bool
+	// NoParallelTools ends a reply at its first client tool call even when
+	// the step announced more (toolstep.go): the client asked for one call
+	// per reply, and the step's other calls come with the next requests.
+	NoParallelTools bool
 
 	// Staging inputs, derived by Turn for oversized frames.
 	ThreadID               string

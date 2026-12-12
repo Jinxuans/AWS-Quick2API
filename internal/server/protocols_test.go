@@ -548,6 +548,64 @@ func TestUnreadableMessageImageFailsRequest(t *testing.T) {
 	}
 }
 
+// parallel_tool_calls: false and Anthropic's disable_parallel_tool_use ask
+// for one tool call per reply; leaving them out, or allowing parallel calls,
+// does not.
+func TestParallelToolCallsOptOut(t *testing.T) {
+	const (
+		openaiTools    = `"messages":[{"role":"user","content":"read"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`
+		anthropicTools = `"max_tokens":64,"messages":[{"role":"user","content":"read"}],"tools":[{"name":"read","input_schema":{"type":"object"}}]`
+		responsesTools = `"input":[{"type":"message","role":"user","content":"read"}],"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]`
+	)
+	parse := map[string]func(body []byte) (chat.Request, error){
+		"openai": func(body []byte) (chat.Request, error) {
+			var request prompt.ChatCompletionRequest
+			if err := json.Unmarshal(body, &request); err != nil {
+				return chat.Request{}, err
+			}
+			return prompt.Build(request)
+		},
+		"anthropic": func(body []byte) (chat.Request, error) {
+			var request anthropicRequest
+			if err := json.Unmarshal(body, &request); err != nil {
+				return chat.Request{}, err
+			}
+			return parseAnthropicRequest(request)
+		},
+		"responses": func(body []byte) (chat.Request, error) {
+			var request responsesRequest
+			if err := json.Unmarshal(body, &request); err != nil {
+				return chat.Request{}, err
+			}
+			parsed, err := parseResponsesRequest(request)
+			return parsed.request, err
+		},
+	}
+	cases := []struct {
+		protocol, body string
+		want           bool
+	}{
+		{"openai", `{"model":"quick-fast",` + openaiTools + `,"parallel_tool_calls":false}`, true},
+		{"openai", `{"model":"quick-fast",` + openaiTools + `,"parallel_tool_calls":true}`, false},
+		{"openai", `{"model":"quick-fast",` + openaiTools + `}`, false},
+		{"anthropic", `{"model":"quick-fast",` + anthropicTools + `,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`, true},
+		{"anthropic", `{"model":"quick-fast",` + anthropicTools + `,"tool_choice":{"type":"any","disable_parallel_tool_use":true}}`, true},
+		{"anthropic", `{"model":"quick-fast",` + anthropicTools + `,"tool_choice":{"type":"auto"}}`, false},
+		{"anthropic", `{"model":"quick-fast",` + anthropicTools + `}`, false},
+		{"responses", `{"model":"quick-fast",` + responsesTools + `,"parallel_tool_calls":false}`, true},
+		{"responses", `{"model":"quick-fast",` + responsesTools + `}`, false},
+	}
+	for _, tc := range cases {
+		converted, err := parse[tc.protocol]([]byte(tc.body))
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.protocol, tc.body, err)
+		}
+		if converted.NoParallelTools != tc.want {
+			t.Errorf("%s %s: NoParallelTools = %v, want %v", tc.protocol, tc.body, converted.NoParallelTools, tc.want)
+		}
+	}
+}
+
 func TestToolResultImagesSurviveParsing(t *testing.T) {
 	anthropic, err := parseAnthropicRequest(anthropicRequest{
 		Model: "quick-opus-5.5",

@@ -120,12 +120,13 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 		return chat.Request{}, err
 	}
 	out := chat.Request{
-		Model:     strings.TrimSpace(request.Model),
-		MaxTokens: request.MaxTokens,
-		System:    anthropicSystem(request.System),
-		Choice:    anthropicToolChoice(request.ToolChoice),
-		Images:    images,
-		Directive: anthropicFormatDirective(request.OutputConfig),
+		Model:           strings.TrimSpace(request.Model),
+		MaxTokens:       request.MaxTokens,
+		System:          anthropicSystem(request.System),
+		Choice:          anthropicToolChoice(request.ToolChoice),
+		NoParallelTools: anthropicNoParallel(request.ToolChoice),
+		Images:          images,
+		Directive:       anthropicFormatDirective(request.OutputConfig),
 	}
 	seenTools := make(map[string]bool)
 	for _, tools := range [][]anthropicTool{request.Tools, addedTools} {
@@ -631,6 +632,15 @@ func anthropicToolChoice(raw json.RawMessage) chat.ToolChoice {
 		}
 	}
 	return chat.ToolChoice{Mode: chat.ChoiceAuto}
+}
+
+// anthropicNoParallel reads tool_choice.disable_parallel_tool_use, which any
+// tool_choice type may carry.
+func anthropicNoParallel(raw json.RawMessage) bool {
+	var choice struct {
+		DisableParallelToolUse bool `json:"disable_parallel_tool_use"`
+	}
+	return len(raw) > 0 && json.Unmarshal(raw, &choice) == nil && choice.DisableParallelToolUse
 }
 
 // anthropicFormatDirective turns output_config.format (structured outputs)

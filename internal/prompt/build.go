@@ -21,9 +21,10 @@ func Build(req ChatCompletionRequest) (chat.Request, error) {
 		return chat.Request{}, fmt.Errorf("messages must be a non-empty array")
 	}
 	out := chat.Request{
-		Model:     strings.TrimSpace(req.Model),
-		MaxTokens: maxTokens(req),
-		Choice:    parseToolChoice(req.ToolChoice, req.FunctionCall),
+		Model:           strings.TrimSpace(req.Model),
+		MaxTokens:       maxTokens(req),
+		Choice:          parseToolChoice(req.ToolChoice, req.FunctionCall),
+		NoParallelTools: req.ParallelToolCalls != nil && !*req.ParallelToolCalls,
 	}
 	tools := collectTools(req)
 	if out.Choice.Mode == chat.ChoiceNone {

@@ -776,7 +776,8 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 	// haveCalls is set by the reply's first client tool call; from then the
 	// reply ends once the step's calls have all come (toolstep.go), or
-	// toolSettle after the last of them when one never does.
+	// toolSettle after the last of them when one never does. A client that
+	// asked for one call per reply gets the reply ended at the first.
 	haveCalls := false
 	var firstCall time.Time
 	var settleTimer *time.Timer
@@ -904,7 +905,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				}
 			}
 			if haveCalls && !finished {
-				if c.step.complete() {
+				if req.NoParallelTools || c.step.complete() {
 					if len(c.pending) > 1 {
 						send(StreamEvent{Kind: "diagnostic", Diag: c.toolStepDiag(firstCall, 0)})
 					}

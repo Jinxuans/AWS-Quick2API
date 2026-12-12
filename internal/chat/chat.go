@@ -103,6 +103,11 @@ type Request struct {
 	Messages  []Message
 	Tools     []Tool
 	Choice    ToolChoice
+	// NoParallelTools is set when the client asked for at most one tool call
+	// per reply (parallel_tool_calls: false, Anthropic's
+	// tool_choice.disable_parallel_tool_use). The model may still call tools
+	// in parallel; the gateway then hands the calls out one reply at a time.
+	NoParallelTools bool
 	// MaxTokens is the output limit the request set (max_tokens,
 	// max_completion_tokens or max_output_tokens), 0 when it set none.
 	// Quick ignores it; the gateway cuts a reply there with

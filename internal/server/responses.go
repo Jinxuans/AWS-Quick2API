@@ -269,6 +269,7 @@ func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 	parsed.request.Images = images
 	parsed.request.Tools = tools
 	parsed.request.Choice = responsesToolChoice(request.ToolChoice)
+	parsed.request.NoParallelTools = request.ParallelToolCalls != nil && !*request.ParallelToolCalls
 	if len(tools) == 0 && (parsed.request.Choice.Mode == chat.ChoiceRequired || parsed.request.Choice.Mode == chat.ChoiceNamed) {
 		parsed.request.Choice = chat.ToolChoice{Mode: chat.ChoiceAuto}
 	}
