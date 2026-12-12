@@ -144,10 +144,13 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
               <QuotaRow label="月度" used={q.monthly_used} limit={q.monthly_limit} foot={q.monthly_resets_at ? `重置 ${fmtFullDateTime(q.monthly_resets_at)}` : "本月已用"} />
               <QuotaRow label="会话" used={q.session_used} limit={q.session_limit} foot={q.session_resume_in_minutes ? `${q.session_resume_in_minutes} 分钟后恢复` : q.session_resets_at ? `重置 ${fmtClock(q.session_resets_at)}` : "当前窗口"} />
               {q.trial_expires_at ? (
-                <p className={`detail-line${q.trial_expires_at - now / 1000 < 7 * 86400 ? " t-warn" : ""}`}>
-                  免费试用 {fmtFullDateTime(q.trial_expires_at)} 到期
-                  {q.trial_expires_at > now / 1000 ? `（剩 ${fmtDuration(Math.floor(q.trial_expires_at - now / 1000))}）` : "（已到期）"}
-                  {q.monthly_resets_at && q.trial_expires_at < q.monthly_resets_at ? "，早于下次月度重置，届时不会恢复额度" : ""}
+                // .detail-line sets its own color, so the warning sits on a span.
+                <p className="detail-line">
+                  <span className={q.trial_expires_at - now / 1000 < 7 * 86400 ? "t-warn" : ""}>
+                    免费试用 {fmtFullDateTime(q.trial_expires_at)} 到期
+                    {q.trial_expires_at > now / 1000 ? `（剩 ${fmtDuration(Math.floor(q.trial_expires_at - now / 1000))}）` : "（已到期）"}
+                    {q.monthly_resets_at && q.trial_expires_at < q.monthly_resets_at ? "，早于下次月度重置，届时不会恢复额度" : ""}
+                  </span>
                 </p>
               ) : null}
               <p className="field-hint">配额同步于 {fmtClock(q.updated_at)}</p>
