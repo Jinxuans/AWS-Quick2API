@@ -1,5 +1,7 @@
 package server
 
+import "strings"
+
 // clientErrorText is the message an API client sees when a request fails
 // upstream. Upstream text — Quick frames, Quick and AWS REST bodies, STS and
 // token-refresh errors — never leaves the gateway: it can name the provider or
@@ -32,4 +34,12 @@ func clientErrorText(code, requestID string) string {
 		text = "The upstream model failed to answer this request."
 	}
 	return text + " (request id: " + requestID + ")"
+}
+
+// attachmentsRefusedText is the message for a request none of whose
+// attachments can be sent (quick.CheckAttachments). Its reasons come from the
+// gateway's own checks of the caller's bytes, never from upstream, so it says
+// what to fix.
+func attachmentsRefusedText(reasons []string, requestID string) string {
+	return "None of the attachments in the last message can be used: " + strings.Join(reasons, "; ") + ". (request id: " + requestID + ")"
 }

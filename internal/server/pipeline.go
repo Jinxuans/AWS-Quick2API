@@ -508,6 +508,10 @@ type completionOptions struct {
 // serveCompletion runs the account-selection/retry loop shared by every
 // protocol and delegates rendering to the sink.
 func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts completionOptions) {
+	if refused := quick.CheckAttachments(opts.request); len(refused) > 0 {
+		s.refuseAttachments(w, r, opts, refused)
+		return
+	}
 	// The turn counts toward its key's daily requests, its rolling-minute
 	// request rate and its concurrency; a concurrent request may have used the
 	// last one since withKeyAuth checked.
@@ -797,6 +801,30 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	const raw = "Quick cloud did not complete the request after retries."
 	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw})
 	fail(http.StatusBadGateway, "upstream_error", clientErrorText("upstream_error", id))
+}
+
+// refuseAttachments answers a request none of whose attachments can reach
+// Quick (quick.CheckAttachments) with a 400 that names each one and why. The
+// reasons are the gateway's own checks of the caller's bytes, with no upstream
+// text in them, so unlike other failures the caller reads them. The request is
+// logged and counted like any failed one, but it takes no account, connection
+// or turn slot and, like any request refused as invalid, does not count
+// toward its key's limits.
+func (s *Server) refuseAttachments(w http.ResponseWriter, r *http.Request, opts completionOptions, refused []string) {
+	started := time.Now()
+	id := requestIDOrNew(r.Context(), opts.idPrefix)
+	w.Header().Set("X-Request-Id", id)
+	rl := s.beginRequestLog(r, id, opts, started)
+	raw := "none of the attachments can be sent: " + strings.Join(refused, "; ")
+	log.Printf("[chat] request refused req=%s: %s", id, raw)
+	s.recordChatMetrics(chatMetrics{
+		id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, stream: opts.stream, started: started,
+		status: "invalid_request", httpStatus: http.StatusBadRequest,
+		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+	})
+	rl.end(r.Context(), turnOutcome{status: "invalid_request", httpStatus: http.StatusBadRequest, errMsg: raw})
+	opts.newSink(newSSEWriter(w), id, started.Unix(), opts.modelEcho).
+		Fail(http.StatusBadRequest, "invalid_request", attachmentsRefusedText(refused, id))
 }
 
 // waitForConnection waits in the connection queue until a connection may be
