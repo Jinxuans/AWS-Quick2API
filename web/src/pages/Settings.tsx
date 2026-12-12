@@ -3,6 +3,7 @@ import { api, errMessage, ApiError } from "../api";
 import { useApp, usePoll } from "../store";
 import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
 import { Modal } from "../components/Modal";
+import { Icon } from "../components/Icon";
 import { Button, ErrorLine, Field, IconButton, Pill, SearchInput, copyText } from "../components/ui";
 import { OnboardingSection } from "../components/Onboarding";
 
@@ -39,14 +40,16 @@ interface ConfigView {
   hash: string;
   error?: string;
   fields: ConfigField[];
-  retired?: { key: string; note: string }[];
+  retired?: RetiredKey[];
   api_keys: KeyList;
   admin_api_keys: KeyList;
   admin_password?: { locked_by?: string };
 }
+/** A retired key config.yaml still sets, or a retired environment variable still set (env). */
+interface RetiredKey { key: string; note: string; env?: boolean }
 interface ConfigResult { applied?: string[]; restart?: string[] }
 interface UpdateInfo {
-  current?: string; current_known?: boolean; platform?: string; latest?: string; available?: boolean;
+  current?: string; current_known?: boolean; platform?: string; repo?: string; latest?: string; available?: boolean;
   has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; error?: string; error_code?: string;
   notes?: string; url?: string; published_at?: string; checked_at?: number;
 }
@@ -57,10 +60,22 @@ const APPLY: Record<ConfigField["apply"], [string, "ok" | "info" | "muted"]> = {
   restart: ["重启后生效", "muted"],
 };
 const BLOCKED: Record<string, string> = { expired: "已过期", daily_requests: "今日请求已用完", total_tokens: "Token 已用完" };
-const UPDATE_HINT: Record<string, string> = {
-  no_release: "仓库还没有发布过版本。",
-  rate_limited: "GitHub 暂时限制了请求次数，过几分钟再检查。",
-  check_failed: "无法连接 GitHub，检查服务器的网络或在设置里配置 proxy_url。",
+/** Why a check found no release: a short label, then what it means for the operator. */
+const UPDATE_ERROR: Record<string, { label: string; hint: (u: UpdateInfo) => string; raw?: boolean }> = {
+  no_release: { label: "没有发布版本", hint: () => "仓库还没有发布过正式版本。" },
+  repo_unreachable: {
+    label: "看不到仓库",
+    hint: (u) => `GitHub 不公开显示 ${u.repo || "发布仓库"}：它是私有仓库，或者改了名、删除了。这里没法检查和下载更新，需要手动替换程序。`,
+  },
+  rate_limited: { label: "请求太频繁", hint: () => "GitHub 暂时限制了请求次数，过几分钟再检查。" },
+  check_failed: { label: "连不上 GitHub", hint: () => "检查服务器的网络，或在下面的配置项里设置 proxy_url。", raw: true },
+};
+/** Shown in an empty text setting: what leaving it empty means. */
+const EMPTY_MEANS: Record<string, string> = {
+  tls_cert_file: "留空不启用 HTTPS",
+  tls_key_file: "留空不启用 HTTPS",
+  proxy_url: "留空直连，例如 http://127.0.0.1:7890",
+  alert_webhook_url: "留空不发告警",
 };
 
 function describeChange(r: ConfigResult): string {
@@ -165,14 +180,7 @@ export function Settings() {
           <Button size="sm" onClick={() => void reloadFromFile()} title="手工改过文件后用它让改动生效（Windows 没有 SIGHUP）">从文件重新加载</Button>
         </div>
         {view.error && <div className="card-body"><ErrorLine>config.yaml 现在无法通过校验，保存前请先修正文件：{view.error}</ErrorLine></div>}
-        {!!view.retired?.length && (
-          <div className="card-body">
-            <p className="field-hint">下面这些是旧版本的配置项，已经停用、不再生效，可以从 config.yaml 里删掉：</p>
-            <ul className="retired-list">
-              {view.retired.map((r) => <li key={r.key}><span className="mono">{r.key}</span>：{r.note}</li>)}
-            </ul>
-          </div>
-        )}
+        {!!view.retired?.length && <RetiredNotice items={view.retired} hash={view.hash} onDone={() => { cfg.reload(); reloadInfo(); }} onError={onError} />}
         <div className="toolbar"><SearchInput value={filter} onChange={setFilter} placeholder="搜索配置项或说明" label="搜索配置项" /><span className="toolbar-meta">{fields.length} / {view.fields.length} 项</span></div>
         <div className="cfg-rows">
           {fields.length === 0 && <p className="empty-title" style={{ padding: 24, textAlign: "center" }}>没有匹配的配置项</p>}
@@ -244,6 +252,56 @@ export function Settings() {
   );
 }
 
+/* ───────── retired keys ───────── */
+
+function RetiredNotice({ items, hash, onDone, onError }: {
+  items: RetiredKey[]; hash: string; onDone: () => void; onError: (e: unknown, what: string) => Promise<void>;
+}) {
+  const { toast, confirm } = useApp();
+  const [busy, setBusy] = useState(false);
+  const inFile = items.filter((r) => !r.env).length;
+  const inEnv = items.length - inFile;
+  const where = [inFile && `config.yaml 里还有 ${inFile} 个`, inEnv && `环境变量里还有 ${inEnv} 个`].filter(Boolean).join("，");
+
+  const remove = async () => {
+    const ok = await confirm({
+      title: "删除旧配置项",
+      body: `从 config.yaml 删掉这 ${inFile} 个已停用的配置项和写在它们上面的注释，其余内容原样保留。它们已经不生效，删除不影响现在的运行。`,
+      confirmLabel: "删除",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api("/admin/config/retired", { body: { hash } });
+      toast(`已从 config.yaml 删除 ${inFile} 个旧配置项`);
+      onDone();
+    } catch (e) {
+      await onError(e, "删除旧配置项");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card-body">
+      <div className="alert alert-info retired-alert">
+        <Icon name="info" size={16} />
+        <div className="alert-text">
+          <span className="alert-title">{where}旧版本的配置项</span>
+          <span className="alert-detail">已经停用、不再生效{inEnv ? "；环境变量要在启动命令或 compose 文件里删掉" : ""}。</span>
+        </div>
+        {inFile > 0 && <Button size="sm" loading={busy} onClick={() => void remove()}>从 config.yaml 删除</Button>}
+      </div>
+      <details className="retired-more">
+        <summary>查看每一项现在的固定行为</summary>
+        <ul className="retired-list">
+          {items.map((r) => <li key={r.key}><span className="mono">{r.key}</span>{r.env ? "（环境变量）" : ""}：{r.note}</li>)}
+        </ul>
+      </details>
+    </div>
+  );
+}
+
 /* ───────── config controls ───────── */
 
 function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown; onChange: (v: unknown) => void }) {
@@ -269,29 +327,38 @@ function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown;
           </select>
         );
       }
-      return <input className="input sm mono-input" name={label} aria-label={label} disabled={disabled} value={String(value ?? "")} onChange={(e) => onChange(e.target.value)} />;
+      return <input className="input sm mono-input" name={label} aria-label={label} disabled={disabled} value={String(value ?? "")} placeholder={EMPTY_MEANS[f.key]} onChange={(e) => onChange(e.target.value)} />;
   }
 }
 
 /* ───────── keys ───────── */
 
-function limitsLine(l?: KeyLimits) {
+/** A key's limits on one line (with what each has used) and its usage on the next. */
+function keyUsage(l?: KeyLimits) {
   if (!l) return null;
   const p = l.policy;
   const u = l.usage ?? {};
-  const parts: string[] = [];
-  if (!p) parts.push("不限");
-  if (p?.name) parts.push(p.name);
-  if (p?.models?.length) parts.push("模型 " + p.models.join(", "));
-  if (p?.expires_at) parts.push("到期 " + fmtFullDateTime(p.expires_at));
-  parts.push(`今日 ${fmtNum(u.day_requests)}${p?.daily_requests ? " / " + fmtNum(p.daily_requests) : ""} 次`);
-  parts.push(`Token ${fmtCompact(u.tokens)}${p?.total_tokens ? " / " + fmtCompact(p.total_tokens) : ""}`);
-  if (p?.max_concurrent) parts.push(`并发 ${p.max_concurrent}`);
-  if (p?.rpm) parts.push(`${p.rpm} RPM`);
-  if (l.today) parts.push(`今日 ${fmtNum(l.today.requests ?? 0)} 次 · ${fmtCompact(l.today.total_tokens ?? 0)} Token`);
-  if (l.month) parts.push(`本月 ${fmtNum(l.month.requests ?? 0)} 次 · ${fmtCompact(l.month.total_tokens ?? 0)} Token`);
+  const rules: string[] = [];
+  if (p?.name) rules.push(p.name);
+  if (p?.models?.length) rules.push("模型 " + p.models.join(", "));
+  if (p?.expires_at) rules.push("到期 " + fmtFullDateTime(p.expires_at));
+  if (p?.daily_requests) rules.push(`每日 ${fmtNum(u.day_requests)} / ${fmtNum(p.daily_requests)} 次`);
+  if (p?.total_tokens) rules.push(`Token ${fmtCompact(u.tokens)} / ${fmtCompact(p.total_tokens)}`);
+  if (p?.max_concurrent) rules.push(`并发 ${p.max_concurrent}`);
+  if (p?.rpm) rules.push(`每分钟 ${p.rpm} 次`);
+  if (p?.allowed_ips?.length) rules.push(`限 ${p.allowed_ips.length} 个 IP / 网段`);
+  const used = [
+    `今日 ${fmtNum(l.today?.requests ?? 0)} 次，${fmtCompact(l.today?.total_tokens ?? 0)} Token`,
+    `本月 ${fmtNum(l.month?.requests ?? 0)} 次，${fmtCompact(l.month?.total_tokens ?? 0)} Token`,
+  ];
+  if (!p?.total_tokens) used.push(`累计 ${fmtCompact(u.tokens)} Token`);
   const blocked = l.blocked ? BLOCKED[l.blocked] : "";
-  return <span className={`key-limits${blocked ? " is-blocked" : ""}`}>{blocked ? blocked + " · " : ""}{parts.join(" · ")}</span>;
+  return (
+    <>
+      <span className={`key-limits${blocked ? " is-blocked" : ""}`}>{blocked ? blocked + " · " : ""}{rules.length ? rules.join(" · ") : "不限"}</span>
+      <span className="key-limits">{used.join(" · ")}</span>
+    </>
+  );
 }
 
 function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLimit }: {
@@ -311,7 +378,7 @@ function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLim
           <div key={k.id} className="key-row">
             <div className="key-main">
               <span className="mono">{k.masked} <span className="t-muted">#{k.id}</span></span>
-              {inference && limitsLine(k.limits)}
+              {inference && keyUsage(k.limits)}
             </div>
             <div className="btn-row">
               {inference && <Button size="sm" variant="ghost" onClick={() => onLimit(k.id)} title="可用模型、过期时间、每日请求数、总 Token 数、并发与每分钟请求数">限制</Button>}
@@ -461,6 +528,18 @@ function PasswordCard({ view, onDone, onError }: { view: ConfigView; onDone: () 
 
 /* ───────── version and self-update ───────── */
 
+/** A failed check: what went wrong in a word, what it means, and the raw error when it helps. */
+function UpdateError({ u }: { u: UpdateInfo }) {
+  const known = UPDATE_ERROR[u.error_code ?? ""];
+  return (
+    <>
+      <Pill tone="warn">{known?.label ?? "检查失败"}</Pill>
+      {known && <span className="t-caption"> {known.hint(u)}</span>}
+      {(!known || known.raw) && <span className="t-caption mono"> {u.error}</span>}
+    </>
+  );
+}
+
 const UPDATE_WAIT_MS = 3 * 60 * 1000;
 
 function UpdatePanel({ onApplied }: { onApplied: () => void }) {
@@ -539,7 +618,7 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
             <dd><span className="mono t-strong">{u.current || "-"}</span> {!u.current_known && <span className="t-caption">自编译或未标注版本，无法与发布版本比较</span>}</dd>
             {u.platform && <><dt>平台</dt><dd className="mono">{u.platform}</dd></>}
             {u.error ? (
-              <><dt>检查结果</dt><dd><Pill tone="warn">{UPDATE_HINT[u.error_code ?? ""] ?? "出错"}</Pill> <span className="t-caption">{u.error}</span></dd></>
+              <><dt>检查结果</dt><dd><UpdateError u={u} /></dd></>
             ) : u.latest ? (
               <><dt>最新版本</dt><dd>
                 <span className="mono t-strong">{u.url && /^https:\/\//i.test(u.url) ? <a href={u.url} target="_blank" rel="noopener noreferrer">{u.latest}</a> : u.latest}</span>{" "}

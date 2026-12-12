@@ -502,7 +502,8 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: [{ id: "k1", masked: "sk-q2a…9f3a", limits: { usage: { day_requests: 41, requests: 1200, tokens: 9100000 } } }, { id: "k2", masked: "sk-q2a…02bc", limits: { policy: { name: "ci", models: ["quick-fast"], daily_requests: 500, total_tokens: 0, expires_at: 0 }, usage: { day_requests: 500, requests: 800, tokens: 1000 }, blocked: "daily_requests" } }] }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
   }
   if (p === "/admin/update/check") return json(res, 200, { current: "v0.9.0-mock", current_known: true, latest: "v0.9.1", available: true, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
-  if (p === "/admin/playground/models") return json(res, 200, { data: [{ id: "quick-smart(high)" }, { id: "quick-fast" }] });
+  if (p === "/admin/config/retired") return json(res, 200, { hash: "h2", applied: [], restart: [] });
+  if (p === "/admin/playground/models") return json(res, 200, { data: [{ id: "quick-fast", max_reasoning_effort: "high" }, { id: "quick-balanced", max_reasoning_effort: "high" }, { id: "quick-smart", max_reasoning_effort: "max" }] });
   if (p === "/admin/requests/detail") {
     const id = url.searchParams.get("id") || "";
     const t = Date.now();

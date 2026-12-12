@@ -144,6 +144,13 @@ table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 
 @media (max-width: 640px) { .logrow { grid-template-columns: 1fr; gap: 0; padding: 4px 12px; } .log-seq { display: none; } }
 
 /* ───── playground ───── */
+/* The reply box takes the request card's height; the actions sit at its foot. */
+.pg-split { align-items: stretch; }
+.pg-split > .card { display: flex; flex-direction: column; }
+.pg-split > .card > .card-body { flex: 1; }
+.pg-split .reply { flex: 1; }
+.pg-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; margin-top: auto; }
+.pg-actions .check { white-space: nowrap; }
 .reply { margin: 0; min-height: 260px; max-height: 60dvh; overflow: auto; padding: 12px; border-radius: var(--radius); background: var(--card-2); border: 1px solid var(--border); font-family: var(--mono); font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .think { border: 1px solid var(--border); border-radius: var(--radius); }
 .think summary { padding: 8px 12px; font-size: 12px; font-weight: 600; color: var(--text-2); cursor: pointer; }
@@ -151,16 +158,23 @@ table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 
 
 /* ───── settings ───── */
 .cfg-rows { display: flex; flex-direction: column; }
-.cfg-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(180px, 1fr) minmax(0, 1fr); gap: 8px 16px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+/* Each row is its own grid, so the badge column is a fixed width (two pills) to keep the controls aligned. */
+.cfg-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(200px, 1fr) 150px; gap: 8px 16px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .cfg-row:last-child { border-bottom: 0; }
 .cfg-row.dirty { background: var(--primary-8); }
 .cfg-key .field-hint { margin-top: 2px; max-width: 64ch; }
+.retired-alert { flex-wrap: wrap; }
+.retired-alert .alert-text { flex: 1 1 240px; }
+.retired-more { margin-top: 8px; }
+.retired-more summary { width: fit-content; font-size: 12px; color: var(--text-3); cursor: pointer; }
+.retired-more summary:hover { color: var(--text-2); }
 .retired-list { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-3); line-height: 1.6; }
 .cfg-badges { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 @media (max-width: 900px) { .cfg-row { grid-template-columns: 1fr; } .cfg-badges { justify-content: flex-start; } }
-.key-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.key-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .key-row:last-of-type { border-bottom: 0; }
-.key-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; }
+/* Narrower than the usage lines plus the actions, the actions move under them. */
+.key-main { display: flex; flex-direction: column; gap: 2px; flex: 1 1 320px; min-width: 0; font-size: 13px; }
 .key-limits { font-size: 12px; color: var(--text-3); }
 .key-limits.is-blocked { color: var(--danger); }
 .pass-form { max-width: 560px; }
