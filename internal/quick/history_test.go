@@ -89,7 +89,7 @@ func TestHistoryRejectsUnrepresentableShapes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, imported := historyEvents(tc.messages, "thread-1")
+			_, imported := historyEvents(tc.messages, "thread-1", outpostName("thread-1"))
 			for stage, err := range map[string]error{"import": imported, "validate": validateHistory(tc.messages)} {
 				var invalid *InvalidRequestError
 				if !errors.As(err, &invalid) {
@@ -118,7 +118,7 @@ func TestHistoryDropsThinkingBlocks(t *testing.T) {
 		{Role: "assistant", Blocks: []chat.Block{{Type: "thinking", Text: "only reasoning"}}},
 		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "next"}}},
 	}
-	events, err := historyEvents(messages, "thread-1")
+	events, err := historyEvents(messages, "thread-1", outpostName("thread-1"))
 	if err != nil {
 		t.Fatalf("history with thinking blocks failed to import: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestHistoryDropsReplayedThinkingText(t *testing.T) {
 		{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: "Wrap it as <thinking>x</thinking>."}}},
 		{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "next"}}},
 	}
-	events, err := historyEvents(messages, "thread-1")
+	events, err := historyEvents(messages, "thread-1", outpostName("thread-1"))
 	if err != nil {
 		t.Fatalf("history with replayed thinking failed to import: %v", err)
 	}
@@ -165,6 +165,31 @@ func TestHistoryDropsReplayedThinkingText(t *testing.T) {
 	}
 }
 
+// Conversation markers a client got before the filter knew them are not
+// replayed: the model would learn to repeat them. Quoted ones stay.
+func TestHistoryDropsLeakedConversationMarkers(t *testing.T) {
+	marker := "⟨assistant msg-4a8fdcc9-c3 | Thu. 12 Nov 2026, 2:10 PM CST⟩"
+	quoted := "Hello\n```\n" + marker + "\n```"
+	messages := []chat.Message{
+		userText("hi"), assistantText(marker + marker + quoted),
+		userText("again"), assistantText(marker),
+		userText("next"),
+	}
+	events, err := historyEvents(messages, "thread-1", outpostName("thread-1"))
+	if err != nil {
+		t.Fatalf("history with leaked markers failed to import: %v", err)
+	}
+	var contents []any
+	for _, event := range events {
+		if event["type"] == "message_assistant_complete" {
+			contents = append(contents, event["data"].(map[string]any)["full_content"])
+		}
+	}
+	if len(contents) != 2 || contents[0] != quoted || contents[1] != "" {
+		t.Fatalf("assistant contents = %q, want %q and an empty one", contents, quoted)
+	}
+}
+
 // An image-only user turn has no replayable bytes; it keeps a marker instead
 // of being refused or vanishing from the transcript.
 func TestHistoryMarksImageOnlyUserTurn(t *testing.T) {
@@ -172,7 +197,7 @@ func TestHistoryMarksImageOnlyUserTurn(t *testing.T) {
 		{Role: "user", Blocks: []chat.Block{{Type: "image", Digest: "d1"}}},
 		{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: "a cat"}}},
 	}
-	events, err := historyEvents(messages, "thread-1")
+	events, err := historyEvents(messages, "thread-1", outpostName("thread-1"))
 	if err != nil {
 		t.Fatalf("image-only user turn failed to import: %v", err)
 	}
@@ -191,7 +216,7 @@ func TestHistoryAllowsToolIDReuseAcrossTurns(t *testing.T) {
 		{Role: "assistant", Blocks: []chat.Block{toolUse("call_0", "read")}},
 		{Role: "user", Blocks: []chat.Block{toolResult("call_0", "two")}},
 	}
-	if _, err := historyEvents(messages, "thread-1"); err != nil {
+	if _, err := historyEvents(messages, "thread-1", outpostName("thread-1")); err != nil {
 		t.Fatalf("tool id reused across turns failed to import: %v", err)
 	}
 }

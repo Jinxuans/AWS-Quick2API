@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"quick2api/internal/tempfiles"
 )
 
 // The statistics live in memory; Save and Load keep them across a restart in
@@ -190,6 +192,7 @@ func (m *Metrics) Save(path string) error {
 // not an error: loaded is false and nothing changes. A file that cannot be
 // read leaves the statistics as they were. Call it before traffic starts.
 func (m *Metrics) Load(path string) (loaded bool, err error) {
+	_, _ = tempfiles.Sweep(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp", tempfiles.StaleAge)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil

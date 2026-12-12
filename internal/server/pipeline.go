@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -27,7 +29,8 @@ type turnSink interface {
 	Usage(usage *quick.TurnUsage)
 	KeepAlive()
 	// Finish ends the reply. reason is one of "stop", "tool_calls",
-	// "stop_sequence" or "content_filter".
+	// "stop_sequence", "length" (the request's output limit, with
+	// enforce_max_tokens) or "content_filter".
 	Finish(reason string)
 	// Fail writes a protocol error: an HTTP error while headers are not yet
 	// committed, a stream error event after.
@@ -47,6 +50,74 @@ func estimateOutputTokens(bytes int) int {
 	return (bytes + 3) / 4
 }
 
+// withUnreportedOutput bills output that reached the client but that Quick's
+// last usage report does not cover: what it reported plus an estimate of the
+// bytes since, which is how a reply cut by its request is billed.
+func withUnreportedOutput(lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
+	if unreported <= 0 {
+		return lastUsage
+	}
+	usage := quick.TurnUsage{}
+	if lastUsage != nil {
+		usage = *lastUsage
+	}
+	estimate := estimateOutputTokens(unreported)
+	usage.OutputTokens += estimate
+	usage.TotalTokens += estimate
+	return &usage
+}
+
+// clientGoneUsage is what a request the client cancelled is billed. What Quick
+// reported stays, plus an estimate of the reply text it did not cover. When it
+// reported nothing at all the prompt is estimated too: the input was sent and
+// part of the reply reached the client, so neither is free.
+func clientGoneUsage(request chat.Request, lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
+	if lastUsage != nil {
+		return withUnreportedOutput(lastUsage, unreported)
+	}
+	input := estimateRequestTokens(request)
+	usage := &quick.TurnUsage{InputTokens: input, TotalTokens: input}
+	if estimate := estimateOutputTokens(unreported); estimate > 0 {
+		usage.OutputTokens = estimate
+		usage.TotalTokens += estimate
+	}
+	return usage
+}
+
+// estimateRequestTokens prices a request the way count_tokens does
+// (tokencount.go): the system prompt, the message content, tool arguments and
+// tool results, and the tool definitions.
+func estimateRequestTokens(request chat.Request) int {
+	tokens := estimateText(request.System)
+	for _, message := range request.Messages {
+		tokens += estimateBlockTokens(message.Blocks)
+	}
+	for _, tool := range request.Tools {
+		tokens += estimateText(tool.Name) + estimateText(tool.Description) + estimateText(compactJSON(tool.Schema))
+	}
+	return max(1, tokens)
+}
+
+// estimateBlockTokens prices content blocks by the same rule estimateContent
+// prices their JSON in a Messages request.
+func estimateBlockTokens(blocks []chat.Block) int {
+	tokens := 0
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			tokens += estimateText(block.Text)
+		case "image", "document":
+			tokens += imageTokens
+		case "tool_use":
+			// The block carries no text: its content is the JSON arguments.
+			tokens += estimateText(compactJSON(block.Input))
+		case "tool_result":
+			tokens += estimateBlockTokens(block.Content)
+		}
+	}
+	return tokens
+}
+
 // queuedToolCallUsage is the usage reported with a tool call that came from
 // Quick's queue, where no model turn ran. See localReplyUsage for why it is
 // small instead of zero, and why the output is one token: the response that
@@ -55,32 +126,45 @@ func queuedToolCallUsage() *quick.TurnUsage {
 	return &quick.TurnUsage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2}
 }
 
-// pumpTurn consumes one upstream turn and drives a protocol sink. Retry
+// pumpTurn consumes one upstream turn and drives a protocol sink; protocol
+// words the error a client sees in its own API's terms. Retry
 // directives are returned to the caller so the request can be retried or
 // rotated without any protocol-specific code. The directive carries when the
 // first reply output reached the sink, so time to first token counts what the
-// client saw rather than text the stop filter still holds back.
+// client saw rather than text the stop filter still holds back. canRetryStall
+// moves a reply that stalled before any output to another account instead
+// of failing it with 504. A reply ends early, the way a stop sequence ends it,
+// at maxTokens tokens of text (replyCap; 0 is no limit).
 func (s *Server) pumpTurn(
 	ctx context.Context,
 	cancel context.CancelFunc,
+	protocol string,
 	req string,
 	acct auth.Account,
+	request chat.Request,
 	stops []string,
+	maxTokens int,
 	events <-chan quick.StreamEvent,
 	canRetryStale bool,
 	canRetryAuth bool,
 	canRotate bool,
+	canRetryStall bool,
 	sink turnSink,
 	rl *requestLog,
 ) (directive retryDirective) {
 	filter := prompt.NewStopFilter(stops)
+	limit := newReplyCap(maxTokens)
 	var lastUsage *quick.TurnUsage
 	tools := 0
 	emitted := false
 	textOut := false // reply text (not reasoning or tool calls) reached the sink
 	hitStop := false
+	hitLimit := false
 	reason := "stop"
-	generated := 0 // bytes of reply text and reasoning received
+	// unreported counts the bytes of reply text and reasoning received
+	// since Quick last reported usage: the output of a model call it has
+	// not reported yet.
+	unreported := 0
 	var firstOut time.Time
 	output := func() {
 		emitted = true
@@ -110,14 +194,20 @@ func (s *Server) pumpTurn(
 			rl.observe(event)
 			switch event.Kind {
 			case "thinking_delta":
-				generated += len(event.Text)
+				unreported += len(event.Text)
 				if event.Text != "" {
 					output()
 					sink.Thinking(event.Text)
 				}
 			case "text_delta":
-				generated += len(event.Text)
-				safe, hit := filter.Feed(event.Text)
+				unreported += len(event.Text)
+				text, capped := event.Text, false
+				if tools == 0 {
+					// After a tool call nothing is cut: it ends the reply,
+					// and its batch's other calls must reach the client.
+					text, capped = limit.take(text)
+				}
+				safe, hit := filter.Feed(text)
 				if safe != "" {
 					output()
 					textOut = true
@@ -125,6 +215,11 @@ func (s *Server) pumpTurn(
 				}
 				if hit {
 					hitStop = true
+					cancel()
+					goto finalize
+				}
+				if capped {
+					hitLimit = true
 					cancel()
 					goto finalize
 				}
@@ -136,8 +231,10 @@ func (s *Server) pumpTurn(
 				tools++
 				sink.Tool(event.Tool)
 			case "turn_usage":
+				// The attempt's usage so far, every model call summed.
 				if event.Usage != nil {
 					lastUsage = event.Usage
+					unreported = 0
 					sink.Usage(event.Usage)
 				}
 			case "tool_start":
@@ -146,7 +243,7 @@ func (s *Server) pumpTurn(
 				}
 			case "guardrail_blocked":
 				if !sink.Emitted() {
-					sink.Fail(http.StatusBadRequest, "content_filter", event.ErrorMsg)
+					sink.Fail(http.StatusBadRequest, "content_filter", clientErrorText("content_filter", req))
 					return retryDirective{status: "content_filter", httpStatus: http.StatusBadRequest, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 				}
 				// Part of the reply already went out, so the turn ends as a
@@ -157,7 +254,7 @@ func (s *Server) pumpTurn(
 					sink.Text(tail)
 					textOut = true
 				}
-				sink.Text(contentFilterNotice(event.ErrorMsg, textOut))
+				sink.Text(contentFilterNotice(clientErrorText("content_filter", req), textOut))
 				reason = "content_filter"
 				sink.Finish(reason)
 				return retryDirective{status: "content_filter", httpStatus: http.StatusOK, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools, finish: reason}
@@ -166,7 +263,7 @@ func (s *Server) pumpTurn(
 				if !sink.Emitted() && canRotate {
 					return retryDirective{kind: "rotate_account", status: event.Kind, errMsg: event.ErrorMsg}
 				}
-				sink.Fail(http.StatusTooManyRequests, "rate_limit_exceeded", event.ErrorMsg)
+				sink.Fail(http.StatusTooManyRequests, "rate_limit_exceeded", clientErrorText("rate_limit_exceeded", req))
 				return retryDirective{status: "rate_limit_exceeded", httpStatus: http.StatusTooManyRequests, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 			case "error":
 				code := event.ErrorCode
@@ -174,12 +271,30 @@ func (s *Server) pumpTurn(
 					code = "upstream_error"
 				}
 				if code == "client_gone" {
+					if s.shutdownCancelling.Load() {
+						// The gateway canceled this request at the end of its
+						// grace: the client is still there and gets the
+						// restarting error instead of an empty reply.
+						const raw = "quick2api is restarting; retry in a few seconds."
+						sink.Fail(http.StatusServiceUnavailable, "server_restarting", raw)
+						return retryDirective{status: "server_restarting", httpStatus: http.StatusServiceUnavailable, errMsg: raw, usage: lastUsage, toolCalls: tools}
+					}
 					// Nobody is listening: no retry, no response, and no blame
 					// on the account. 499 is the de facto "client closed" status.
-					return retryDirective{status: code, httpStatus: 499, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+					// The reply it read and the prompt it sent are still billed.
+					return retryDirective{status: code, httpStatus: 499, errMsg: event.ErrorMsg,
+						usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
 				}
 				if code == "context_overflow" {
 					code = "context_length_exceeded"
+				}
+				// A staged request that does not fit is a client mistake in
+				// every protocol, but each names it differently: Anthropic's
+				// exact text is what Claude Code compacts on. Every other
+				// failure gets the fixed sentence for its code.
+				message := clientErrorText(code, req)
+				if code == "context_length_exceeded" && event.OverflowTokens > 0 {
+					message = contextOverflowText(protocol, event.OverflowTokens, event.OverflowLimit)
 				}
 				if !sink.Emitted() {
 					if code == "auth_error" {
@@ -191,7 +306,11 @@ func (s *Server) pumpTurn(
 					}
 					if event.Retryable {
 						switch {
-						case canRotate && strings.EqualFold(code, "service_overloaded"):
+						// A refusal of the client tools is retried on another
+						// account where there is one: an account's state, such
+						// as its dead device records, makes its sessions miss
+						// the tools.
+						case canRotate && (strings.EqualFold(code, "service_overloaded") || code == "soft_refusal"):
 							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
 						case canRetryStale:
 							// The failed conversation already closed itself, so the
@@ -207,6 +326,11 @@ func (s *Server) pumpTurn(
 							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
 						}
 					}
+					if code == "stream_idle_timeout" && canRetryStall && tools == 0 {
+						// The stalled turn was stopped and its session closed;
+						// the client saw nothing of it.
+						return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+					}
 				}
 				status := http.StatusBadGateway
 				if code == "stream_idle_timeout" || code == "request_timeout" {
@@ -216,11 +340,11 @@ func (s *Server) pumpTurn(
 					status = http.StatusBadRequest
 				}
 				if !sink.Emitted() {
-					sink.Fail(status, code, event.ErrorMsg)
+					sink.Fail(status, code, message)
 					return retryDirective{status: code, httpStatus: status, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 				}
 				log.Printf("[chat] mid-stream upstream error account=%s req=%s code=%s: %s", acct.ID, req, code, event.ErrorMsg)
-				sink.Fail(status, code, event.ErrorMsg)
+				sink.Fail(status, code, message)
 				return retryDirective{status: code, httpStatus: status, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 			}
 		}
@@ -231,39 +355,52 @@ finalize:
 		output()
 		sink.Text(tail)
 	}
-	if hitStop {
+	cut := hitStop || hitLimit
+	if cut {
 		reason = "stop_sequence"
-		// The turn was cancelled before Quick reported its usage: without an
-		// estimate the reply would count as zero tokens in the response, the
-		// request log and the key's token limit.
-		if lastUsage == nil {
-			lastUsage = &quick.TurnUsage{OutputTokens: estimateOutputTokens(generated)}
+		if hitLimit {
+			reason = "length"
+		}
+		// The turn was cancelled before Quick reported the usage of the
+		// model call the stop cut short: without an estimate its output would
+		// count as zero tokens in the response, the request log and the key's
+		// charge. What Quick did report, a staged prompt's parts included,
+		// stays; only the output is estimated here.
+		if unreported > 0 {
+			lastUsage = withUnreportedOutput(lastUsage, unreported)
 			sink.Usage(lastUsage)
 		}
-		if named, ok := sink.(stopSequenceSink); ok {
+		if named, ok := sink.(stopSequenceSink); ok && hitStop {
 			named.StopSequence(filter.Matched())
 		}
 	}
-	if !emitted && !hitStop {
+	if !emitted && !cut {
 		// The turn stops sending once its context ends, sometimes before it
 		// could say why: report the end of the request, not an empty reply.
 		// (All 39 production empty_stream failures were clients that left.)
 		switch {
+		case s.shutdownCancelling.Load() && errors.Is(ctx.Err(), context.Canceled):
+			// The shutdown grace ran out: the client is still here, so end
+			// the turn with the same 503 shape a restarting gateway answers.
+			const raw = "quick2api is restarting; retry in a few seconds."
+			sink.Fail(http.StatusServiceUnavailable, "server_restarting", raw)
+			return retryDirective{status: "server_restarting", httpStatus: http.StatusServiceUnavailable, errMsg: raw, usage: lastUsage, toolCalls: tools}
 		case errors.Is(ctx.Err(), context.Canceled):
-			return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(), usage: lastUsage, toolCalls: tools}
+			return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(),
+				usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			const message = "Quick cloud reply did not finish within the request timeout"
-			sink.Fail(http.StatusGatewayTimeout, "request_timeout", message)
-			return retryDirective{status: "request_timeout", httpStatus: http.StatusGatewayTimeout, errMsg: message, usage: lastUsage, toolCalls: tools}
+			const raw = "Quick cloud reply did not finish within the request timeout"
+			sink.Fail(http.StatusGatewayTimeout, "request_timeout", clientErrorText("request_timeout", req))
+			return retryDirective{status: "request_timeout", httpStatus: http.StatusGatewayTimeout, errMsg: raw, usage: lastUsage, toolCalls: tools}
 		}
-		const message = "Upstream Quick completed with empty response."
-		sink.Fail(http.StatusBadGateway, "empty_stream", message)
-		return retryDirective{status: "empty_stream", httpStatus: http.StatusBadGateway, errMsg: message, usage: lastUsage, toolCalls: tools}
+		const raw = "Upstream Quick completed with empty response."
+		sink.Fail(http.StatusBadGateway, "empty_stream", clientErrorText("empty_stream", req))
+		return retryDirective{status: "empty_stream", httpStatus: http.StatusBadGateway, errMsg: raw, usage: lastUsage, toolCalls: tools}
 	}
 	if tools > 0 && reason == "stop" {
 		reason = "tool_calls"
 	}
-	if tools > 0 && lastUsage == nil && !textOut && !hitStop {
+	if tools > 0 && lastUsage == nil && !textOut && !cut {
 		// A tool call Quick handed over from its queue (the 2nd, 3rd... call
 		// of a parallel turn): no model ran for it, so Quick sent no usage,
 		// and its cost is already in the response that delivered the first
@@ -274,14 +411,42 @@ finalize:
 		sink.Usage(queuedToolCallUsage())
 		rl.queuedToolCall()
 	}
+	if !cut && errors.Is(ctx.Err(), context.Canceled) {
+		if s.shutdownCancelling.Load() {
+			// Part of the reply already went out; the sink writes the
+			// protocol's error frame instead of finishing a truncated answer.
+			const raw = "quick2api is restarting; retry in a few seconds."
+			sink.Fail(http.StatusServiceUnavailable, "server_restarting", raw)
+			return retryDirective{status: "server_restarting", httpStatus: http.StatusServiceUnavailable, errMsg: raw, usage: lastUsage, toolCalls: tools}
+		}
+		// The client cancelled the request. Its error frame races the closing
+		// stream, so the status is decided here: a departed client is always
+		// client_gone 499, never an ok 200 for a reply nobody read whole.
+		return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(),
+			usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
+	}
 	sink.Finish(reason)
 	s.store.NoteSuccess(acct.ID)
 	return retryDirective{status: "ok", httpStatus: http.StatusOK, usage: lastUsage, toolCalls: tools, finish: reason}
 }
 
+// minStallRetry is the least time a request must have left for a reply that
+// stalled before any output to be retried on another account.
+const minStallRetry = 60 * time.Second
+
+// contextOverflowText words a request too large for staging in the protocol's
+// own terms. Anthropic's exact wording (and N > M) is what Claude Code
+// matches to start auto-compaction; OpenAI names the model's context length.
+func contextOverflowText(protocol string, tokens, limit int) string {
+	if protocol == "anthropic" {
+		return fmt.Sprintf("prompt is too long: %d tokens > %d maximum", tokens, limit)
+	}
+	return fmt.Sprintf("This model's maximum context length is %d tokens. However, your messages resulted in %d tokens.", limit, tokens)
+}
+
 func immediateRetry(code string) bool {
 	switch strings.ToLower(code) {
-	case "stream_closed", "delivery_failure", "internalfailure", "session_stale", "branch_failed", "skill_preload_missing":
+	case "stream_closed", "delivery_failure", "internalfailure", "session_stale", "branch_failed", "skill_preload_missing", "soft_refusal":
 		return true
 	}
 	return false
@@ -343,13 +508,19 @@ type completionOptions struct {
 // serveCompletion runs the account-selection/retry loop shared by every
 // protocol and delegates rendering to the sink.
 func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts completionOptions) {
-	// The turn counts toward its key's daily requests; a concurrent request
-	// may have used the last one since withKeyAuth checked.
+	// The turn counts toward its key's daily requests, its rolling-minute
+	// request rate and its concurrency; a concurrent request may have used the
+	// last one since withKeyAuth checked.
 	if key := requestKey(r.Context()); key != "" {
-		if err := s.keys.Admit(key, true); err != nil {
+		release, err := s.keys.BeginTurn(key)
+		if err != nil {
 			s.writeKeyLimit(w, r, err)
 			return
 		}
+		// One HTTP request holds one slot for its whole life: retries and
+		// rotation inside it do not take another, and every exit path —
+		// including a panic — gives it back.
+		defer release()
 	}
 	// A max_concurrent_turns change swaps the semaphore; release to the one
 	// acquired.
@@ -361,7 +532,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		return
 	}
 
-	id := opts.idPrefix + strings.ReplaceAll(quick.NewUUID(), "-", "")[:24]
+	id := requestIDOrNew(r.Context(), opts.idPrefix)
 	w.Header().Set("X-Request-Id", id)
 	created := time.Now().Unix()
 	out := newSSEWriter(w)
@@ -417,18 +588,49 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	}
 	retriedStale := false
 	retriedAuth := false
+	// retriedRefusal is set once an attempt failed for a soft refusal of the
+	// client tools: the next attempt passes its reply on as it is.
+	retriedRefusal := false
+	// retriedStall is set once a reply that stalled before any output moved
+	// to another account; from then on attempts end at requestDeadline, the
+	// end of request_timeout_sec counted from the request's start.
+	retriedStall := false
+	// rejectedTools is set once an account refused the request's tools: a
+	// second refusal fails the request as the caller's.
+	rejectedTools := false
+	requestDeadline := started.Add(s.conf().RequestTimeout())
 	lastRotateErr := ""
 	// lastRotateCause is the setup failure that sent the request to another
 	// account, the failure to report when no account is left to try.
 	var lastRotateCause error
 	// A request finding every account's connections in use waits for one to
-	// free up instead of failing, until queueDeadline.
+	// free up instead of failing, until queueDeadline. hitLimit is set once
+	// an attempt hit a connection limit: from then on the request waits
+	// whatever stops it, unless waiting cannot help. Waiting requests get
+	// connections in arrival order (quick.Manager.QueueForConnection).
 	queueDeadline := started.Add(s.conf().QueueWait())
+	hitLimit := false
+	// unusable names the accounts that failed the request for a reason other
+	// than a full account. Waiting for a connection, it does not try them
+	// again, and leaves their connections to the requests behind it.
+	unusable := make(map[string]bool)
+	defer s.manager.LeaveConnectionQueue(id)
 	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
+	// The reply is cut at the output limit the request set only when the
+	// owner asked for it: the estimate can differ from the client's count.
+	maxTokens := 0
+	if s.conf().EnforceMaxTokens {
+		maxTokens = opts.request.MaxTokens
+	}
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
-		turnCtx, cancel := context.WithTimeout(withRequestID(reqCtx, id), s.conf().RequestTimeout())
-		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, rl)
+		attemptDeadline := time.Now().Add(s.conf().RequestTimeout())
+		if retriedStall {
+			attemptDeadline = requestDeadline
+		}
+		turnCtx, cancel := context.WithDeadline(withRequestID(reqCtx, id), attemptDeadline)
+		retryRefusal := !retriedRefusal && len(opts.request.Tools) > 0 && (!retriedStale || len(tried)+1 < maxRotate)
+		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, retryRefusal, rl)
 		if err != nil {
 			cancel()
 			if reqCtx.Err() != nil {
@@ -442,13 +644,24 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply"})
 				return
 			}
-			if acct.ID != "" && rotatable(err) {
+			refusedAgain := rejectedTools && quick.IsToolsRejected(err)
+			rejectedTools = rejectedTools || quick.IsToolsRejected(err)
+			limited := quick.IsConnectionLimit(err)
+			hitLimit = hitLimit || limited
+			// A connection limit moves the request to another account only
+			// before the queue's deadline, and only while some account is
+			// not held for a request waiting ahead of it.
+			rotate := !limited || (time.Now().Before(queueDeadline) && s.manager.MayTakeConnection(id))
+			if acct.ID != "" && rotatable(err) && !refusedAgain && rotate {
 				if accountFault(upstreamCode(err)) {
 					s.store.NoteFailure(acct.ID)
 				}
 				s.coolDownAfter(acct, err, id)
 				if len(tried)+1 < maxRotate {
 					tried[acct.ID] = true
+					if !limited {
+						unusable[acct.ID] = true
+					}
 					lastRotateErr = err.Error()
 					lastRotateCause = err
 					log.Printf("[chat] rotating away from account=%s req=%s: session setup failed: %v", acct.ID, id, err)
@@ -460,9 +673,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 					continue
 				}
 			}
-			if quick.IsConnectionLimit(err) && s.waitForConnection(reqCtx, queueDeadline, keepAlive) {
-				log.Printf("[chat] a Quick connection freed up; retrying req=%s", id)
-				tried = make(map[string]bool)
+			if hitLimit && rotatable(err) && !refusedAgain && s.waitForConnection(reqCtx, id, unusable, queueDeadline, keepAlive) {
+				log.Printf("[chat] a Quick connection may be free; retrying req=%s", id)
+				tried = maps.Clone(unusable)
 				lastRotateErr = ""
 				lastRotateCause = nil
 				retriedStale = false
@@ -480,23 +693,37 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if lastRotateErr != "" {
 				err = errors.New(lastRotateErr)
 			}
-			message := err.Error()
+			raw := err.Error()
+			// The client sees a fixed sentence per code; the raw upstream text
+			// goes to the server log and the request log below.
+			message := clientErrorText(errCode, id)
+			var overflow *quick.ContextOverflowError
+			if errors.As(failure, &overflow) && overflow.Tokens > 0 {
+				message = contextOverflowText(opts.protocol, overflow.Tokens, overflow.Limit)
+			}
+			if quick.IsToolsRejected(failure) {
+				message = clientErrorText("tools_rejected", id)
+			}
 			if throttled {
 				message = s.announceRetryAfter(out, message)
 			}
+			log.Printf("[chat] request failed req=%s account=%s code=%s: %s", id, acct.ID, errCode, raw)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, account: acct.ID, stream: opts.stream, started: started,
 				status: errCode, httpStatus: status,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
-			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: err.Error()})
+			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: raw})
 			fail(status, errCode, message)
 			return
 		}
 
+		// The request has its session; nobody waits behind it any longer.
+		s.manager.LeaveConnectionQueue(id)
 		canRetryStale := !retriedStale
 		canRetryAuth := !retriedAuth
 		canRotate := len(tried)+1 < maxRotate
+		canRetryStall := canRotate && !retriedStall && time.Until(requestDeadline) >= minStallRetry
 		// A response names the model that served it (see servedModels); a
 		// JSON sink replaces this with the turn's own report.
 		model := s.served.lookup(acct.ID, opts.target.AgentMode, opts.modelEcho)
@@ -506,7 +733,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			recorder = &replyRecorder{turnSink: sink}
 			sink = recorder
 		}
-		directive := s.pumpTurn(turnCtx, cancel, id, acct, opts.stops, events, canRetryStale, canRetryAuth, canRotate, sink, rl)
+		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl)
 		cancel()
 		rl.attemptDone(directive)
 		s.served.record(acct.ID, opts.target.AgentMode, directive.usage)
@@ -514,6 +741,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			s.store.NoteFailure(acct.ID)
 		}
 
+		switch directive.status {
+		case "soft_refusal":
+			retriedRefusal = true
+		case "stream_idle_timeout":
+			retriedStall = directive.kind == "rotate_account"
+		}
 		switch directive.kind {
 		case "stale_conn":
 			retriedStale = true
@@ -534,11 +767,13 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				rl.refreshRejected(acct.ID, refreshErr)
 				s.store.MarkCooldown(acct.ID, 2*time.Minute, refreshErr.Error())
 				tried[acct.ID] = true
+				unusable[acct.ID] = true
 				lastRotateErr = refreshErr.Error()
 			}
 			continue
 		case "rotate_account":
 			tried[acct.ID] = true
+			unusable[acct.ID] = true
 			lastRotateErr = directive.errMsg
 			log.Printf("[chat] rotating away from account=%s req=%s reason=%s", acct.ID, id, directive.status)
 			continue
@@ -561,24 +796,27 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		}
 	}
 	// Every retry budget is spent without a final answer.
-	const message = "Quick cloud did not complete the request after retries."
-	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: message})
-	fail(http.StatusBadGateway, "upstream_error", message)
+	const raw = "Quick cloud did not complete the request after retries."
+	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw})
+	fail(http.StatusBadGateway, "upstream_error", clientErrorText("upstream_error", id))
 }
 
-// waitForConnection blocks until any account frees a Quick connection, the
-// deadline passes or the client leaves, sending keep-alives meanwhile. It also
-// returns every few seconds so a release that raced the failed dial is not
-// missed.
-func (s *Server) waitForConnection(ctx context.Context, deadline time.Time, keepAlive func()) bool {
+// waitForConnection waits in the connection queue until a connection may be
+// free for the request, sending keep-alives meanwhile; false when the deadline
+// passes or the client leaves. exclude names the accounts it does not try.
+// Once no request ahead holds every account for it (at the head, for one),
+// it also looks every few seconds, as a connection can free up without a
+// release: a release that raced the failed dial, a cooldown or a lowered cap
+// ending.
+func (s *Server) waitForConnection(ctx context.Context, id string, exclude map[string]bool, deadline time.Time, keepAlive func()) bool {
 	wait := time.Until(deadline)
 	if wait <= 0 {
 		return false
 	}
-	freed := s.manager.SlotFreed()
+	wake := s.manager.QueueForConnection(id, exclude)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	recheck := time.NewTimer(5 * time.Second)
+	recheck := time.NewTicker(5 * time.Second)
 	defer recheck.Stop()
 	var tick <-chan time.Time
 	if interval := s.conf().SSEKeepAliveInterval(); interval > 0 {
@@ -588,10 +826,12 @@ func (s *Server) waitForConnection(ctx context.Context, deadline time.Time, keep
 	}
 	for {
 		select {
-		case <-freed:
+		case <-wake:
 			return true
 		case <-recheck.C:
-			return true
+			if s.manager.MayTakeConnection(id) {
+				return true
+			}
 		case <-tick:
 			keepAlive()
 		case <-timer.C:

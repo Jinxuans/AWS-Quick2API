@@ -118,6 +118,7 @@ type Flow struct {
 	ctx                               context.Context
 	cancel                            context.CancelFunc
 	nonce, state, verifier, challenge string
+	port                              int
 	redirectURI                       string
 	signInURL                         string
 	srv                               *http.Server
@@ -171,6 +172,7 @@ func Start(opts Options) (*Flow, error) {
 		opts:        opts,
 		nonce:       randomHex(16),
 		state:       randomHex(16),
+		port:        port,
 		redirectURI: fmt.Sprintf("http://127.0.0.1:%d", port),
 		phase:       PhaseLogin,
 		done:        make(chan struct{}),
@@ -179,11 +181,16 @@ func Start(opts Options) (*Flow, error) {
 	f.signInURL = discoveryURL(f.nonce, port)
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	f.srv = &http.Server{Handler: http.HandlerFunc(f.serve), ReadHeaderTimeout: 10 * time.Second}
-	// Armed before serving: a step that ends the login stops the timer.
+	// Armed before serving: a step that ends the login stops the timer. The
+	// timer's goroutine starts inside AfterFunc, before the assignment, so
+	// both sides take mu; otherwise the race detector (rightly) sees the
+	// assignment racing with shutdown's read.
 	minutes := int(opts.Timeout.Round(time.Minute) / time.Minute)
+	f.mu.Lock()
 	f.timer = time.AfterFunc(opts.Timeout, func() {
 		f.finish(fmt.Errorf("the login timed out after %d minutes; start a new one", minutes), true)
 	})
+	f.mu.Unlock()
 	for _, l := range listeners {
 		go func(l net.Listener) { _ = f.srv.Serve(l) }(l)
 	}
@@ -202,6 +209,9 @@ func (f *Flow) Phase() Phase {
 	defer f.mu.Unlock()
 	return f.phase
 }
+
+// Port is the loopback port the browser is redirected to.
+func (f *Flow) Port() int { return f.port }
 
 // AuthorizeURL is the AWS consent page, once the sign-in arrived.
 func (f *Flow) AuthorizeURL() string {
@@ -275,6 +285,10 @@ func (f *Flow) handle(q url.Values) (string, error) {
 	switch {
 	case q.Get("nonce") != "":
 		return f.signedIn(q)
+	case q.Get("qwSurface") != "":
+		return "", rejected("this is the sign-in link itself; open it, sign in, then paste the localhost address the browser lands on")
+	case q.Get("client_id") != "" && q.Get("response_type") != "" && !q.Has("code"):
+		return "", rejected(fmt.Sprintf("this is the AWS consent page itself; open it, choose Allow, then paste the %s/?code=… address", f.redirectURI))
 	case q.Has("code") || q.Has("state") || q.Has("error"):
 		return "", f.authorized(q)
 	}
@@ -394,6 +408,13 @@ func (f *Flow) authorized(q url.Values) error {
 		f.mu.Unlock()
 		return rejected("the authorization is being processed; wait a moment")
 	}
+	// This login's state without a code or an error is the consent page's own
+	// address, not the browser's way back: keep the login so a valid code can
+	// still complete it.
+	if q.Get("error") == "" && strings.TrimSpace(q.Get("code")) == "" {
+		f.mu.Unlock()
+		return rejected("this authorization address carries no code; open the AWS consent page, choose Allow, then paste the address the browser lands on")
+	}
 	f.phase = PhaseSaving
 	d, reg := f.disc, f.reg
 	f.mu.Unlock()
@@ -469,7 +490,12 @@ func (f *Flow) finish(err error, external bool) error {
 // has gone out.
 func (f *Flow) shutdown() {
 	f.stopOnce.Do(func() {
-		f.timer.Stop()
+		f.mu.Lock()
+		timer := f.timer
+		f.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
 		f.cancel()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

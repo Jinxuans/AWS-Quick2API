@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"quick2api/internal/netproxy"
+	"quick2api/internal/tempfiles"
 )
 
 // Cooldown kinds distinguish transient throttling from session/monthly quota exhaustion.
@@ -156,6 +157,8 @@ type AccountStatus struct {
 	AuthState            string     `json:"auth_state,omitempty"`
 	HasRefreshToken      bool       `json:"has_refresh_token"`
 	Quota                *QuotaInfo `json:"quota,omitempty"`
+	// QuotaAgeSec is how long ago the quota reading was taken; 0 when none.
+	QuotaAgeSec int64 `json:"quota_age_sec,omitempty"`
 	// CloudSkills is unset until the account's built-in skills are checked.
 	CloudSkills *CloudSkills `json:"cloud_skills,omitempty"`
 	// CloudSkillsRestorable counts the skills the gateway can switch back on.
@@ -285,11 +288,18 @@ type Store struct {
 	// quotaStopPercent (0 = off) cools an account down at this session or
 	// monthly usage percentage, before Quick itself starts refusing turns.
 	quotaStopPercent atomic.Int32
+	// quotaWeighting is 1 for stagger mode (SetQuotaWeighting), 0 for even.
+	quotaWeighting atomic.Int32
+	// capacity tracks the monthly quota burn seen by this process.
+	capacity capacityTracker
 	// preloadHalfLife (a time.Duration; 0 = off) is how fast first-turn
 	// misses are forgiven: SetPreloadHalfLife.
 	preloadHalfLife atomic.Int64
 	// quotaObserver is told about each quota reading (SetQuotaObserver).
 	quotaObserver atomic.Pointer[QuotaObserver]
+	// authLostObserver is told when an account's sign-in is refused for good
+	// (SetAuthLostObserver).
+	authLostObserver atomic.Pointer[AuthLostObserver]
 }
 
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
@@ -317,6 +327,9 @@ func NewStore(dir string, refreshLead time.Duration, globalProxy string) (*Store
 	}
 	s.refreshLead.Store(int64(refreshLead))
 	s.globalProxy.Store(strings.TrimSpace(globalProxy))
+	// Account files are written atomically next to their target; a process
+	// killed mid-write leaves one of these temp files behind.
+	_, _ = tempfiles.Sweep(dir, ".*.tmp", tempfiles.StaleAge)
 	if err := s.Load(); err != nil {
 		return nil, err
 	}
@@ -678,6 +691,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 	var cd int64
 	var cdKind, cdUntil, lastErr string
 	var quotaCopy *QuotaInfo
+	var quotaAge int64
 	var skillsCopy *CloudSkills
 	if rt != nil {
 		if now.Before(rt.cooldownUntil) {
@@ -692,6 +706,12 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		if rt.quota != nil {
 			qc := *rt.quota
 			quotaCopy = &qc
+			if qc.UpdatedAt > 0 {
+				quotaAge = now.Unix() - qc.UpdatedAt
+				if quotaAge < 0 {
+					quotaAge = 0
+				}
+			}
 		}
 		if rt.cloudSkills != nil {
 			sc := *rt.cloudSkills
@@ -731,6 +751,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		LastError:            lastErr,
 		HasRefreshToken:      a.RefreshToken != "",
 		Quota:                quotaCopy,
+		QuotaAgeSec:          quotaAge,
 		CloudSkills:          skillsCopy,
 	}
 	st.CloudSkillsManual = a.CloudSkillsManual
@@ -848,19 +869,119 @@ const (
 // weightLocked is an account's selection weight before connection load: the
 // share of its session quota left times the share of its monthly quota
 // left, so usage evens out across the pool, discounted by recent failures.
+// In stagger mode only monthly quota scales the weight; an account whose
+// session window has not started (or has ended) is a reserve with a small
+// weight, and one that has reached the stop percentage is no better.
 func (s *Store) weightLocked(id string, now time.Time) float64 {
 	rt := s.runtime[id]
 	if rt == nil {
 		return unknownQuotaWeight
 	}
 	weight := unknownQuotaWeight
+	atStop := false
 	if q := rt.quota; q != nil {
-		weight = quotaLeft(q.SessionUsed, q.SessionLimit, q.SessionPercent) *
-			quotaLeft(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent)
+		monthlyLeft := quotaLeftAt(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent, q.MonthlyResetsAt, now)
+		if s.staggerWeighting() {
+			weight = monthlyLeft
+			if !sessionStarted(q, now) {
+				weight *= minPickWeight
+			} else if sessionAtStop(q, int(s.quotaStopPercent.Load())) {
+				// No better than a reserve: only drawn when nothing else is.
+				weight, atStop = 0, true
+			}
+		} else {
+			weight = quotaLeftAt(q.SessionUsed, q.SessionLimit, q.SessionPercent, q.SessionResetsAt, now) * monthlyLeft
+		}
 	}
 	weight /= 1 + decayedFailures(rt.failures, rt.failedAt, now)
 	weight *= preloadFactor(decayedPreload(rt, time.Duration(s.preloadHalfLife.Load()), now))
+	if atStop {
+		return 0
+	}
 	return max(weight, minPickWeight)
+}
+
+// StaggerReserve returns the accounts whose session window has not started
+// and that should be held back while a preferred started account can still
+// take a conversation: stagger weighting only, and only when such a started
+// account has a free connection. load reports an account's free connections;
+// nil means no information, so nothing is reserved.
+func (s *Store) StaggerReserve(load LoadFunc, now time.Time) map[string]bool {
+	if !s.staggerWeighting() || load == nil {
+		return nil
+	}
+	type entry struct {
+		id      string
+		reserve bool
+	}
+	var entries []entry
+	s.mu.RLock()
+	stop := int(s.quotaStopPercent.Load())
+	for _, a := range s.accounts {
+		if !a.usable() || !s.availableLocked(a, now) {
+			continue
+		}
+		rt := s.runtime[a.ID]
+		if rt == nil || rt.quota == nil {
+			continue
+		}
+		reserve := !sessionStarted(rt.quota, now) || sessionAtStop(rt.quota, stop)
+		entries = append(entries, entry{id: a.ID, reserve: reserve})
+	}
+	s.mu.RUnlock()
+	startedFree := false
+	for _, e := range entries {
+		if e.reserve {
+			continue
+		}
+		if free, _ := load(e.id); free > 0 {
+			startedFree = true
+			break
+		}
+	}
+	if !startedFree {
+		return nil
+	}
+	reserves := make(map[string]bool)
+	for _, e := range entries {
+		if e.reserve {
+			reserves[e.id] = true
+		}
+	}
+	if len(reserves) == 0 {
+		return nil
+	}
+	return reserves
+}
+
+// quotaLeftAt is quotaLeft for a window whose reset time may have passed: a
+// window that has ended counts as unused until the next reading, while a
+// cooldown keeps its own expiry.
+func quotaLeftAt(used, limit, percent int, resetsAt int64, now time.Time) float64 {
+	if resetsAt > 0 && now.Unix() >= resetsAt {
+		return 1
+	}
+	return quotaLeft(used, limit, percent)
+}
+
+// sessionStarted reports whether an account's session window has seen use
+// and has not ended since; a reading taken before a reset describes the old
+// window, which is no reason to prefer the account.
+func sessionStarted(q *QuotaInfo, now time.Time) bool {
+	return q != nil && q.SessionUsed > 0 && !(q.SessionResetsAt > 0 && now.Unix() >= q.SessionResetsAt)
+}
+
+// sessionAtStop reports session usage at or past the quota stop percentage,
+// or 95% when the stop is off, which stagger mode treats as no longer
+// preferred.
+func sessionAtStop(q *QuotaInfo, stop int) bool {
+	if q == nil {
+		return false
+	}
+	if stop <= 0 {
+		stop = 95
+	}
+	return q.SessionPercent >= stop || (q.SessionLimit > 0 && q.SessionUsed*100 >= stop*q.SessionLimit)
 }
 
 // quotaLeft is the unused share of a quota window, from whichever of
@@ -982,9 +1103,18 @@ func (s *Store) NotePreload(id string, confirmed bool) {
 	rt.dirty = true
 }
 
-// QuotaDue lists enabled accounts whose quota snapshot is missing, older
-// than maxAge, or behind by at least maxTurns completed turns; never-measured
-// accounts first, then the oldest snapshots.
+// monthlyReread is how often a monthly-exhausted account is re-read while its
+// reset time is still in the future: enough to notice an early reset, rare
+// enough not to waste reads on a pool that cannot serve until the new month.
+const monthlyReread = 6 * time.Hour
+
+// QuotaDue lists enabled accounts whose quota reading is due: never read,
+// older than maxAge, maxTurns turns behind, or taken before a window reset
+// that has since passed. A monthly-exhausted account whose reset is still in
+// the future is read at most once every monthlyReread; one whose reset has
+// passed (the reading predates it) is read at once. A session window whose
+// reset has passed is likewise read at once rather than on the periodic
+// timer. Never-measured accounts come first, then the oldest readings.
 func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []string {
 	type due struct {
 		id      string
@@ -997,12 +1127,27 @@ func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []st
 			continue
 		}
 		rt := s.runtime[a.ID]
-		var updated int64
-		if rt != nil && rt.quota != nil {
-			updated = rt.quota.UpdatedAt
+		if rt == nil || rt.quota == nil {
+			list = append(list, due{id: a.ID})
+			continue
 		}
-		stale := updated == 0 || now.Sub(time.Unix(updated, 0)) >= maxAge
-		if stale || (rt != nil && maxTurns > 0 && rt.turns >= maxTurns) {
+		q := rt.quota
+		updated := q.UpdatedAt
+		age := now.Sub(time.Unix(updated, 0))
+		monthlyFull := q.MonthlyLimit > 0 && (q.MonthlyUsed >= q.MonthlyLimit || q.MonthlyPercent >= 100)
+		monthlyReset := q.MonthlyResetsAt > 0 && now.Unix() >= q.MonthlyResetsAt && updated < q.MonthlyResetsAt
+		if monthlyFull && !monthlyReset {
+			if updated == 0 || age >= monthlyReread {
+				list = append(list, due{id: a.ID, updated: updated})
+			}
+			continue
+		}
+		sessionReset := q.SessionResetsAt > 0 && now.Unix() >= q.SessionResetsAt && updated < q.SessionResetsAt
+		if monthlyReset || sessionReset {
+			list = append(list, due{id: a.ID, updated: updated})
+			continue
+		}
+		if updated == 0 || age >= maxAge || (maxTurns > 0 && rt.turns >= maxTurns) {
 			list = append(list, due{id: a.ID, updated: updated})
 		}
 	}
@@ -1159,14 +1304,25 @@ func (s *Store) ensureFresh(ctx context.Context, id string, force bool, rejected
 		}
 		// A refusal of credentials an import replaced meanwhile says nothing
 		// about the new ones.
+		var lost Account
+		lostState, notifyLost := "", false
 		if cur := s.accountLocked(id); state != "" && cur != nil && sameCredentials(cur, snap) {
+			was := cur.AuthState
 			cur.AuthState = state
 			if saveErr := s.persistLocked(cur); saveErr != nil {
 				log.Printf("[auth] WARNING: %s is %s but the accounts file could not record it: %v", id, state, saveErr)
 			}
 			log.Printf("[auth] account %s is %s (%v); out of the pool until it is signed in again or re-enabled", id, state, err)
+			if was == "" {
+				lost, lostState, notifyLost = *cur, state, true
+			}
 		}
 		s.mu.Unlock()
+		if notifyLost {
+			if obs := s.authLostObserver.Load(); obs != nil {
+				(*obs)(lost, lostState)
+			}
+		}
 		// If token isn't actually expired yet and this was a proactive refresh, still serve current token.
 		if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(30*time.Second)) {
 			log.Printf("[auth] proactive refresh failed for %s (%v); using existing non-expired token", id, err)
@@ -1493,6 +1649,28 @@ func (s *Store) SetQuotaStopPercent(percent int) {
 	s.quotaStopPercent.Store(int32(percent))
 }
 
+// SetQuotaWeighting selects how new conversations weigh an account's session
+// window: "even" (the default) shares traffic by session quota left;
+// "stagger" prefers accounts whose window has started, keeps unstarted
+// windows as a reserve and weighs only monthly quota left.
+func (s *Store) SetQuotaWeighting(mode string) {
+	if mode == "stagger" {
+		s.quotaWeighting.Store(1)
+		return
+	}
+	s.quotaWeighting.Store(0)
+}
+
+func (s *Store) staggerWeighting() bool { return s.quotaWeighting.Load() == 1 }
+
+// QuotaWeighting reports the selection mode, "even" or "stagger".
+func (s *Store) QuotaWeighting() string {
+	if s.staggerWeighting() {
+		return "stagger"
+	}
+	return "even"
+}
+
 // SetRefreshLead sets how long before expiry a token is refreshed.
 func (s *Store) SetRefreshLead(lead time.Duration) {
 	s.refreshLead.Store(int64(lead))
@@ -1511,6 +1689,20 @@ func (s *Store) SetGlobalProxy(proxyURL string) error {
 func (s *Store) globalProxyURL() string {
 	proxyURL, _ := s.globalProxy.Load().(string)
 	return proxyURL
+}
+
+// AuthLostObserver is told once when an account's sign-in is refused for good
+// (revoked or suspended). It runs on the caller's goroutine with no store
+// lock held.
+type AuthLostObserver func(account Account, state string)
+
+// SetAuthLostObserver sets the observer; nil removes it.
+func (s *Store) SetAuthLostObserver(obs AuthLostObserver) {
+	if obs == nil {
+		s.authLostObserver.Store(nil)
+		return
+	}
+	s.authLostObserver.Store(&obs)
 }
 
 // QuotaObserver is told about every quota reading UpdateQuota records for an
@@ -1598,6 +1790,9 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 	defer s.mu.Unlock()
 	if rt, ok := s.runtime[id]; ok {
 		known = true
+		if delta := monthlyBurnDelta(rt.quota, &qc); delta > 0 {
+			s.capacity.record(now, delta)
+		}
 		rt.quota = &qc
 		rt.turns = 0
 		rt.dirty = true

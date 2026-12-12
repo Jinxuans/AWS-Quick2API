@@ -94,10 +94,15 @@ func (s *Server) admit(path string) (ok bool, done func()) {
 	return true, done
 }
 
-func writeRestarting(w http.ResponseWriter) {
+func writeRestarting(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Retry-After", "5")
+	if anthropicRoute(r) {
+		writeAnthropicError(w, http.StatusServiceUnavailable, "api_error",
+			"quick2api is restarting; retry in a few seconds.")
+		return
+	}
 	writeOpenAIError(w, http.StatusServiceUnavailable, "server_restarting", "server_error",
-		"quick2api is restarting to finish an update; retry in a few seconds.")
+		"quick2api is restarting; retry in a few seconds.")
 }
 
 func (s *Server) updater() (*update.Updater, error) {

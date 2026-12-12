@@ -9,6 +9,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/chat"
 	"quick2api/internal/quick"
 )
 
@@ -28,7 +29,7 @@ func TestMessagesJSONStopSequenceReportsSequenceAndUsage(t *testing.T) {
 	defer cancel()
 	w := httptest.NewRecorder()
 	sink := newMessagesJSONSink(w, "msg_1", "quick-fast", false)
-	dir := srv.pumpTurn(context.Background(), cancel, "msg_1", auth.Account{ID: "t1"}, []string{"5"}, stopSequenceEvents(), false, false, false, sink, nil)
+	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_1", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, stopSequenceEvents(), false, false, false, false, sink, nil)
 	if dir.finish != "stop_sequence" {
 		t.Fatalf("finish = %q, want stop_sequence", dir.finish)
 	}
@@ -56,6 +57,28 @@ func TestMessagesJSONStopSequenceReportsSequenceAndUsage(t *testing.T) {
 	}
 }
 
+// Quick reported a model call before the one the stop sequence cut short (it
+// ran one of its own tools in between): that usage stays, and only the cut
+// call's output is estimated, from the text since the last report.
+func TestStopSequenceAddsAnEstimateToReportedUsage(t *testing.T) {
+	srv := newTestServer(t)
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan quick.StreamEvent, 4)
+	events <- quick.StreamEvent{Kind: "text_delta", Text: "Looking. "}
+	events <- quick.StreamEvent{Kind: "turn_usage", Usage: &quick.TurnUsage{InputTokens: 2, CacheReadTokens: 100, CacheWriteTokens: 40, OutputTokens: 3, TotalTokens: 145}}
+	events <- quick.StreamEvent{Kind: "text_delta", Text: "1, 2, 3, 4, 5, 6"}
+	close(events)
+	w := httptest.NewRecorder()
+	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_3", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false,
+		newMessagesJSONSink(w, "msg_3", "quick-fast", false), nil)
+	estimate := estimateOutputTokens(len("1, 2, 3, 4, 5, 6"))
+	want := quick.TurnUsage{InputTokens: 2, CacheReadTokens: 100, CacheWriteTokens: 40, OutputTokens: 3 + estimate, TotalTokens: 145 + estimate}
+	if dir.finish != "stop_sequence" || dir.usage == nil || *dir.usage != want {
+		t.Fatalf("usage = %+v (finish %q), want %+v", dir.usage, dir.finish, want)
+	}
+}
+
 // A reply that did not end on a stop sequence keeps stop_sequence null and the
 // usage Quick reported.
 func TestMessagesJSONWithoutStopKeepsNullAndReportedUsage(t *testing.T) {
@@ -68,7 +91,7 @@ func TestMessagesJSONWithoutStopKeepsNullAndReportedUsage(t *testing.T) {
 	close(events)
 	w := httptest.NewRecorder()
 	sink := newMessagesJSONSink(w, "msg_2", "quick-fast", false)
-	srv.pumpTurn(context.Background(), cancel, "msg_2", auth.Account{ID: "t1"}, []string{"5"}, events, false, false, false, sink, nil)
+	srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_2", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false, sink, nil)
 	var body map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)

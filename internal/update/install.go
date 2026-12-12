@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"quick2api/internal/tempfiles"
 )
 
 // ExecutablePath is the file the running program was started from. Call it
@@ -36,6 +38,7 @@ func Previous(exe string) string { return sibling(exe, ".prev") }
 // needs. It fails early with the cause, e.g. a directory the program's user
 // cannot write to.
 func CheckWritable(exe string) error {
+	_, _ = tempfiles.Sweep(filepath.Dir(exe), ".quick2api-write-*", tempfiles.StaleAge)
 	f, err := os.CreateTemp(filepath.Dir(exe), ".quick2api-write-*")
 	if err != nil {
 		return fmt.Errorf("cannot write next to the program (%s): %w", filepath.Dir(exe), err)

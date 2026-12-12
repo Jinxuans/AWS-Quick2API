@@ -9,10 +9,6 @@ import (
 	"quick2api/internal/prompts"
 )
 
-// DefaultMaxTokens mirrors the caller-visible default. Quick's cloud agent
-// owns the real generation limit; the value is kept for diagnostics.
-const DefaultMaxTokens = 32000
-
 // Build converts an OpenAI Chat Completions request into the protocol-neutral
 // conversation model.
 //
@@ -175,13 +171,14 @@ func appendMessage(out *chat.Request, message Message, final bool) error {
 	}
 }
 
+// maxTokens is the output limit the request set, 0 when it set none.
 func maxTokens(req ChatCompletionRequest) int {
 	for _, value := range []*int{req.MaxCompletionTokens, req.MaxTokens} {
 		if value != nil && *value > 0 {
 			return *value
 		}
 	}
-	return DefaultMaxTokens
+	return 0
 }
 
 func collectTools(req ChatCompletionRequest) []chat.Tool {

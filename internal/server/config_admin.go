@@ -31,9 +31,20 @@ const (
 var restartFields = map[string]bool{
 	"listen_addrs": true, "data_dir": true, "accounts_dir": true, "api_key_file": true, "api_key_policy_file": true, "admin_password": true,
 	"request_log": true, "request_log_dir": true, "session_state_file": true, "usage_state_file": true,
+	// Built when the process starts: TLS listeners, the webhook notifier and
+	// the signal-drain grace (main reads its start-up config).
+	"tls_cert_file": true, "tls_key_file": true,
+	"alert_webhook_url": true, "alert_webhook_format": true, "alert_min_interval_sec": true,
+	"shutdown_grace_sec": true,
 }
 
-var newSessionFields = map[string]bool{"user_locale": true, "user_timezone": true, "default_surface": true}
+var newSessionFields = map[string]bool{
+	"user_locale": true, "user_timezone": true, "default_surface": true,
+	// The pool's device is picked when a conversation dials, so a save
+	// reaches the conversations opened after it and not the ones already
+	// holding a device.
+	"device_pool": true,
+}
 
 // keyFields are edited through /admin/config/keys only.
 var keyFields = map[string]bool{"api_keys": true, "admin_api_keys": true}
@@ -173,10 +184,22 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.manager.SetWarmSpare(next.WarmSpare())
 		case "warm_spare_max":
 			s.manager.SetWarmSpareMax(next.WarmSpareMax)
+		case "prompt_affinity_sec":
+			s.manager.SetPromptAffinity(next.PromptAffinity())
+		case "device_pool":
+			s.manager.SetDevicePool(next.DevicePool)
+		case "pending_tool_retire_sec":
+			s.manager.SetPendingToolRetire(next.PendingToolRetire())
+		case "staging_mode":
+			s.manager.SetStagingImport(next.StagingMode == config.StagingImport)
+		case "experiment_percent":
+			s.manager.SetExperimentPercent(next.ExperimentPercent)
 		case "reply_cache_sec", "reply_cache_probe_sec", "reply_cache_variants", "reply_cache_entries":
 			s.applyReplyCache(next)
 		case "quota_stop_percent":
 			s.store.SetQuotaStopPercent(next.QuotaStopPercent)
+		case "quota_weighting":
+			s.store.SetQuotaWeighting(next.QuotaWeighting)
 		case "quota_refresh_sec":
 			s.manager.SetQuotaRefreshInterval(next.QuotaRefreshInterval())
 		case "preload_demote_sec":

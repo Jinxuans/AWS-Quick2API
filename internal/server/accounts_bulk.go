@@ -83,7 +83,7 @@ func (s *Server) resolveBulkTargets(req bulkRequest) ([]string, error) {
 		}
 		return ids, nil
 	}
-	rows, err := selectRows(s.store.Statuses(), *req.Filter, "", false, true)
+	rows, err := s.selectRows(s.store.Statuses(), *req.Filter, "", false, true)
 	if err != nil {
 		return nil, err
 	}

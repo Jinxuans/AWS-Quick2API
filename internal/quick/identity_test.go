@@ -14,7 +14,7 @@ func identityPrompts(t *testing.T, req TurnRequest, tools []chat.Tool) promptSet
 	if err != nil {
 		t.Fatal(err)
 	}
-	return (&conversation{registry: registry, thread: "thread-1"}).promptSet(req)
+	return (&conversation{registry: registry, thread: "thread-1", deviceName: outpostName("thread-1")}).promptSet(req)
 }
 
 func TestPromptCarriesClaudeIdentityOnlyWhenEnabled(t *testing.T) {

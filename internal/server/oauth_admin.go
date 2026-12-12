@@ -98,6 +98,7 @@ type webLoginView struct {
 	LoginID      string              `json:"login_id"`
 	Phase        oauthlogin.Phase    `json:"phase"`
 	URL          string              `json:"url"`
+	CallbackPort int                 `json:"callback_port"`
 	AuthorizeURL string              `json:"authorize_url,omitempty"`
 	Error        string              `json:"error,omitempty"`
 	ExpiresInSec int                 `json:"expires_in_sec"`
@@ -108,7 +109,7 @@ type webLoginView struct {
 }
 
 func (s *Server) webLoginView(l *webLogin) webLoginView {
-	v := webLoginView{LoginID: l.id, Phase: l.flow.Phase(), URL: l.flow.URL(), AuthorizeURL: l.flow.AuthorizeURL()}
+	v := webLoginView{LoginID: l.id, Phase: l.flow.Phase(), URL: l.flow.URL(), CallbackPort: l.flow.Port(), AuthorizeURL: l.flow.AuthorizeURL()}
 	if err := l.flow.Err(); err != nil {
 		v.Error = err.Error()
 	}

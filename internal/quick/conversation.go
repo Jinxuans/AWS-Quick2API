@@ -86,6 +86,11 @@ type ToolUse struct {
 type TurnRequest struct {
 	// RequestID is the gateway's request ID; runtime log lines name it.
 	RequestID string
+	// Customer names the inference key the request came with (a hash, ""
+	// for the console's playground). A request only shows that another
+	// conversation of the same customer went on (retireOrphans); it never
+	// enters a session key.
+	Customer string
 
 	// Conversation state.
 	AgentMode      string
@@ -107,6 +112,19 @@ type TurnRequest struct {
 	// ClaudeIdentity adds the identity instruction (prompts.ClaudeIdentity) to this
 	// turn's prompt only; it never enters the key.
 	ClaudeIdentity bool
+	// RedactIdentity replaces the serving account's identity in everything
+	// the turn sends the client (redact.go).
+	RedactIdentity bool
+	// RetryRefusal lets a turn with client tools fail retryably, instead of
+	// passing it on, a short reply that only says the tools are unavailable
+	// (refusal.go). The gateway sets it while it can still retry the
+	// request, so the last attempt's reply passes on as it is.
+	RetryRefusal bool
+	// SystemPrompt is sent as every user message's system_prompt field when
+	// set (config quick_system_prompt, an experiment: Turn drops it for an
+	// account of the control cohort): Quick lets it stand in for part of its
+	// own system prompt, and the model does not read it.
+	SystemPrompt string
 	// Recap marks a request for a summary of the conversation so far, which
 	// Quick's own recap answers without touching the session (recap.go).
 	Recap bool
@@ -144,14 +162,22 @@ func (e inbound) failure() error {
 }
 
 type conversation struct {
-	mgr      *Manager
-	acct     auth.Account
-	surface  string
-	thread   string
-	outpost  string
-	working  string
-	ws       *websocket.Conn
-	registry *toolRegistry
+	mgr  *Manager
+	acct auth.Account
+	// actor is the account's QuickSight user ARN, as user-info reported it.
+	actor   string
+	surface string
+	thread  string
+	outpost string
+	// deviceName is the display name of the virtual device, which names the
+	// tools the model sees: the session the conversation started on names
+	// its own device, a pool device has a name of its own. leased is the
+	// pool device it dialed with, nil for a device of its own.
+	deviceName string
+	leased     *poolDevice
+	working    string
+	ws         *websocket.Conn
+	registry   *toolRegistry
 
 	writeMu sync.Mutex
 	turnMu  sync.Mutex
@@ -166,6 +192,11 @@ type conversation struct {
 	// importedResults marks a fresh session whose history already ended with
 	// tool results; the next turn only asks Quick to continue.
 	importedResults bool
+	// finalPart is the last part of the next turn's staged message when its
+	// earlier parts, partsImported of them, went in with the imported
+	// history (stagedHistory); sendTurn sends only it.
+	finalPart     *stagedTurn
+	partsImported int
 	// stickKey is the account-free key of the history this conversation
 	// currently represents; close() reports its reason there.
 	stickKey atomic.Value // string
@@ -188,9 +219,13 @@ type conversation struct {
 	// Branching (branch.go). thread is the session the next turn goes to;
 	// root is the session the conversation started on once a branch
 	// replaced it. Quick deletes a session's branches with it, and the
-	// virtual device keeps the root's name. threadMu guards thread and root
-	// for readers off the turn goroutine.
+	// virtual device keeps the root's name. branches lists every branch
+	// setThread moved the conversation to, the current one last: a
+	// permission request naming any of them is this conversation's
+	// (foreignRequest). threadMu guards thread, root and branches for
+	// readers off the turn goroutine.
 	root     string
+	branches []string
 	threadMu sync.Mutex
 	// chain is the chat.Chain key of the history the cloud session holds
 	// and chainLen its message count; -1 when the gateway does not know it.
@@ -209,15 +244,17 @@ type conversation struct {
 	// forkKeys and settling are guarded by the manager's forksMu.
 	forkKeys []string
 	settling chan struct{}
-	// staged sums the usage of a staged prompt's earlier messages, each of
-	// which Quick answers with a model call; the turn's own report adds it.
-	staged *TurnUsage
+	// usage sums the usage Quick reported for the turn in flight: its
+	// staged parts' model calls and its own (usageTotal).
+	usage usageTotal
 
 	// Diagnostics, owned by the goroutine running a turn: when the current
-	// turn started, its inbound frames, and the last permission answered on
+	// turn started, its inbound frames, the permission requests it denied
+	// (bounded by maxPermissionDenials), and the last permission answered on
 	// this socket, possibly in an earlier turn.
 	turnStarted          time.Time
 	trail                []trailEntry
+	denied               int
 	permissions          int
 	lastPermission       time.Time
 	lastPermissionAction string
@@ -273,16 +310,6 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	if err != nil || tenant.Host == "" {
 		return nil, fmt.Errorf("invalid tenant_url for %s", acct.ID)
 	}
-	actor, err := m.fetchActor(ctx, acct)
-	if err != nil {
-		return nil, err
-	}
-	outpost := NewUUID()
-	thread := NewUUID()
-	working := NewUUID()
-	if resume := opts.resume; resume != nil {
-		outpost, thread, working = resume.outpost, resume.thread, resume.working
-	}
 	surface := req.SurfaceType
 	if surface == "" {
 		surface = m.surfaceType
@@ -291,6 +318,24 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	if err != nil {
 		return nil, err
 	}
+	outpost := NewUUID()
+	thread := NewUUID()
+	working := NewUUID()
+	device := outpostName(thread)
+	var leased *poolDevice
+	if resume := opts.resume; resume != nil {
+		outpost, thread, working, device, leased = resume.outpost, resume.thread, resume.working, resume.device, resume.leased
+		m.holdDevice(leased)
+	} else if leased = m.leaseDevice(acct.ID, registry.fingerprint()); leased != nil {
+		outpost, device = leased.id, leased.name
+	}
+	var conv *conversation
+	defer func() {
+		if conv == nil {
+			// The dial failed before a conversation held the device.
+			m.releaseDevice(leased)
+		}
+	}()
 
 	scheme := "wss"
 	if tenant.Scheme == "http" {
@@ -322,8 +367,15 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	headers := http.Header{}
 	headers.Set("User-Agent", "Amazon Quick/"+appVersion)
-	slot, err := m.reserveSlot(ctx, acct.ID, !opts.noEvict, opts.onSlot)
+	// The connection comes before any REST call: on a full account the dial
+	// fails at once, without a user-info round trip.
+	slot, err := m.reserveSlot(ctx, acct.ID, req.RequestID, !opts.noEvict, opts.onSlot)
 	if err != nil {
+		return nil, err
+	}
+	actor, err := m.actorOf(ctx, acct)
+	if err != nil {
+		slot.release()
 		return nil, err
 	}
 	ws, resp, err := dialer.DialContext(ctx, endpoint.String(), headers)
@@ -340,20 +392,26 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	ws.SetReadLimit(wsReadLimit)
 
-	conv := &conversation{
-		mgr:      m,
-		acct:     acct,
-		surface:  surface,
-		thread:   thread,
-		outpost:  outpost,
-		working:  working,
-		ws:       ws,
-		registry: registry,
-		slot:     slot,
-		batches:  make(chan []inbound, 32),
-		done:     make(chan struct{}),
-		stop:     make(chan struct{}),
-		chainLen: -1,
+	conv = &conversation{
+		mgr:        m,
+		acct:       acct,
+		actor:      actor,
+		surface:    surface,
+		thread:     thread,
+		outpost:    outpost,
+		deviceName: device,
+		leased:     leased,
+		working:    working,
+		ws:         ws,
+		registry:   registry,
+		slot:       slot,
+		batches:    make(chan []inbound, 32),
+		done:       make(chan struct{}),
+		stop:       make(chan struct{}),
+		chainLen:   -1,
+	}
+	if leased != nil {
+		conv.registeredTools = deviceToolsUnknown
 	}
 	conv.req.Store(req.RequestID)
 	m.liveConvs.Add(1)
@@ -409,6 +467,36 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		return nil, err
 	}
 	return conv, nil
+}
+
+// accountActor is an account's user ARN as user-info answered it for token.
+type accountActor struct{ token, arn string }
+
+// actorOf is the account's user ARN. user-info answers the same for every
+// conversation, so it is asked once per access token: a refreshed token asks
+// again, and InvalidateConn forgets the answer after an auth error.
+func (m *Manager) actorOf(ctx context.Context, acct auth.Account) (string, error) {
+	m.actorMu.Lock()
+	known, ok := m.actors[acct.ID]
+	m.actorMu.Unlock()
+	if ok && known.token == acct.AccessToken {
+		return known.arn, nil
+	}
+	arn, err := m.fetchActor(ctx, acct)
+	if err != nil {
+		return "", err
+	}
+	m.actorMu.Lock()
+	m.actors[acct.ID] = accountActor{token: acct.AccessToken, arn: arn}
+	m.actorMu.Unlock()
+	return arn, nil
+}
+
+// forgetActor drops the account's user ARN, so the next dial asks again.
+func (m *Manager) forgetActor(accountID string) {
+	m.actorMu.Lock()
+	delete(m.actors, accountID)
+	m.actorMu.Unlock()
 }
 
 func (m *Manager) fetchActor(ctx context.Context, acct auth.Account) (string, error) {
@@ -478,8 +566,12 @@ func (c *conversation) readLoop() {
 		// Without close(), the socket ended under us: Quick dropped it.
 		lost := !isClosed(c.stop)
 		c.closed.Store(true)
-		close(c.batches)
+		// done first: a turn woken by the closed batches closes the
+		// conversation, and must see the socket gone so that the session's
+		// delete is queued for another socket instead of written into this
+		// one, where it is lost.
 		close(c.done)
+		close(c.batches)
 		if c.mgr != nil {
 			c.mgr.liveConvs.Add(-1)
 		}
@@ -489,6 +581,7 @@ func (c *conversation) readLoop() {
 		}
 	}()
 	var decoder EventStreamDecoder
+	var chunks chunkAssembler
 	for {
 		messageType, data, err := c.ws.ReadMessage()
 		if err != nil {
@@ -512,18 +605,12 @@ func (c *conversation) readLoop() {
 				batch = append(batch, inbound{kind: "error", err: exceptionError(frame)})
 				continue
 			}
-			var envelope struct {
-				Type      string         `json:"type"`
-				Payload   map[string]any `json:"payload"`
-				MessageID string         `json:"message_id"`
-			}
-			if err := json.Unmarshal(frame.RawJSON, &envelope); err != nil {
+			envelope, ok := c.decodeFrame(&chunks, frame)
+			if !ok {
 				continue
 			}
 			switch envelope.Type {
 			case "approval_requested":
-				// Quick's own workspace tools are never ours; deny so a
-				// headless turn cannot stall on an approval nobody sees.
 				c.denyApproval(envelope.Payload)
 				continue
 			case "error", "exception":
@@ -582,9 +669,49 @@ func (c *conversation) readLoop() {
 	}
 }
 
+// frameEnvelope is the outer shape of a downstream Quick frame.
+type frameEnvelope struct {
+	Type    string         `json:"type"`
+	Payload map[string]any `json:"payload"`
+	// MessageID is the frame's top-level message_id.
+	MessageID string `json:"message_id"`
+}
+
+// decodeFrame reads a downstream frame's envelope. A frame Quick split into
+// _chunked_frame parts is reassembled first (chunks.go) and frame then holds
+// the whole frame's JSON, so it is handled exactly like a frame sent whole.
+// ok is false for a part of a frame still incomplete, and for a frame that
+// is not JSON.
+func (c *conversation) decodeFrame(chunks *chunkAssembler, frame *DecodedAIDPFrame) (envelope frameEnvelope, ok bool) {
+	if json.Unmarshal(frame.RawJSON, &envelope) != nil {
+		return envelope, false
+	}
+	if envelope.Type != chunkedFrameType {
+		return envelope, true
+	}
+	whole, dropped := chunks.add(frame.RawJSON)
+	for _, reason := range dropped {
+		log.Printf("[quick-ws] dropped a chunked frame %s %s", c.logTag(), reason)
+	}
+	if whole == nil {
+		return envelope, false
+	}
+	frame.RawJSON = whole
+	return c.decodeFrame(chunks, frame)
+}
+
+// denyApproval denies an approval Quick asks for one of its own workspace
+// tools, which are never ours, so a headless turn cannot stall on an
+// approval nobody sees. Another conversation's approval is left to it.
 func (c *conversation) denyApproval(payload map[string]any) {
 	id, _ := payload["approval_id"].(string)
 	if id == "" {
+		return
+	}
+	if c.foreignRequest(payload) {
+		if c.mgr.debug.Load() {
+			log.Printf("[quick-ws] ignoring another conversation's approval_requested %s: %s", c.logTag(), requestOrigin(payload))
+		}
 		return
 	}
 	body := map[string]any{"approval_id": id, "decision": "deny"}
@@ -594,19 +721,104 @@ func (c *conversation) denyApproval(payload map[string]any) {
 	_ = c.write(map[string]any{"type": "approval_decision", "payload": body})
 }
 
-// answerPermission approves only the tools registered for this conversation;
-// everything else is denied and ends the turn.
+// Quick sends permission_request and approval_requested frames to every
+// socket of the account, the sockets of its other conversations included.
+// These fields name the session and the device that asked.
+var (
+	requestSessionFields = []string{
+		"conversation_id", "conversationId", "kernel_thread_id", "kernelThreadId",
+		"root_session_id", "rootSessionId", "session_id", "sessionId", "thread_id", "threadId",
+	}
+	requestDeviceFields = []string{"invoking_outpost_id", "invokingOutpostId"}
+)
+
+// foreignRequest reports a permission or approval request that is another
+// conversation's: one naming a session of its own, or, when it names no
+// session at all, a device of its own. A request naming neither is taken as
+// this conversation's.
+//
+// A session field decides ownership by itself. A pool device serves several
+// conversations in turn (devices.go), so a device match cannot make a request
+// ours when the request names another conversation: that conversation is
+// still running in Quick, and answering its request here would approve a tool
+// run for a customer who is not watching.
+func (c *conversation) foreignRequest(payload map[string]any) bool {
+	sessionNamed := false
+	for _, field := range requestSessionFields {
+		if id, _ := payload[field].(string); id != "" {
+			if c.ownsThread(id) {
+				return false
+			}
+			sessionNamed = true
+		}
+	}
+	if sessionNamed {
+		return true
+	}
+	deviceNamed := false
+	for _, field := range requestDeviceFields {
+		if id, _ := payload[field].(string); id != "" {
+			if id == c.outpost {
+				return false
+			}
+			deviceNamed = true
+		}
+	}
+	return deviceNamed
+}
+
+// requestOrigin names the session and device a request came from, for log
+// lines.
+func requestOrigin(payload map[string]any) string {
+	return "session=" + stringField(payload, requestSessionFields...) +
+		" device=" + stringField(payload, requestDeviceFields...)
+}
+
+// maxPermissionDenials is how many permission requests one turn denies
+// before it fails: a model that keeps asking for tools it was not given
+// would never finish. kuk-888/aws-quick2api caps a turn's interactive
+// approvals at the same number.
+const maxPermissionDenials = 8
+
+// permission handles a permission_request in whichever loop reads the
+// conversation's frames and returns the diagnostic describing it. Another
+// conversation's request is left unanswered for that conversation; one for
+// a tool this conversation registered is approved; anything else is denied
+// and the turn goes on, until its denials pass maxPermissionDenials and the
+// returned error ends it.
+func (c *conversation) permission(event inbound) (*Diagnostic, error) {
+	if c.foreignRequest(event.payload) {
+		if c.mgr.debug.Load() {
+			log.Printf("[quick-ws] ignoring another conversation's permission_request %s: %s action=%s",
+				c.logTag(), requestOrigin(event.payload), stringField(event.payload, "action_id", "actionId"))
+		}
+		return c.permissionDiag(event.payload, "ignored", nil), nil
+	}
+	approved, err := c.answerPermission(event)
+	if approved {
+		return c.permissionDiag(event.payload, "tool_approval", err), nil
+	}
+	c.denied++
+	diag := c.permissionDiag(event.payload, "permission_denied", err)
+	if c.denied > maxPermissionDenials {
+		return diag, fmt.Errorf("Quick cloud requested more than %d permissions outside this API session's tools in one turn", maxPermissionDenials)
+	}
+	return diag, nil
+}
+
+// answerPermission approves a request for one of the tools this
+// conversation registered and denies any other.
 //
 // The reply mirrors the desktop app's (renderer ApprovalStore, 1.2.4660):
 // Quick sends the request in snake_case and expects its request body, hash,
 // conversation and tool-use id back in camelCase. Without them it cannot
 // match the decision to the pending call and fails the run with
 // PermissionWriteFailure.
-func (c *conversation) answerPermission(registry *toolRegistry, event inbound) (approved bool, err error) {
+func (c *conversation) answerPermission(event inbound) (approved bool, err error) {
 	payload := event.payload
 	connector := stringField(payload, "connector_id", "connectorId")
 	action := stringField(payload, "action_id", "actionId")
-	ours := connector == connectorName && registry != nil && registry.hasAlias(action)
+	ours := connector == connectorName && c.registry != nil && c.registry.hasAlias(action)
 	scope := ""
 	if ours {
 		scope = "ALLOW_ONCE"
@@ -787,11 +999,13 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 		if c.mgr != nil {
 			c.mgr.untrackLive(c)
 		}
+		deleteQueued := false
 		if deleteSession && c.mgr != nil && c.mgr.deleteSession.Load() {
 			// Deleting the root deletes every branch of it too.
 			root := c.rootThread()
 			if isClosed(c.done) || c.writeDelete(root) != nil {
 				c.mgr.queueDelete(c.acct.ID, root)
+				deleteQueued = true
 			}
 		}
 		c.writeMu.Lock()
@@ -808,19 +1022,26 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 			go drop()
 			return
 		}
-		c.mgr.cleanup.Add(1)
-		go func() {
-			defer c.mgr.cleanup.Done()
+		c.mgr.cleanup.Go(func() {
 			drop()
-		}()
-		if c.registered.Load() {
-			c.mgr.cleanup.Add(1)
-			go func() {
-				defer c.mgr.cleanup.Done()
+			if deleteQueued {
+				// Quick may still run the session: its delete only goes out
+				// on another socket. A device leased to another conversation
+				// would carry its frames there, so it leaves the pool for
+				// good and the janitor removes the record instead.
+				c.mgr.dropDevice(c.acct.ID, c.leased)
+				return
+			}
+			// Its socket gone, the device may serve another conversation.
+			c.mgr.releaseDevice(c.leased)
+		})
+		if c.registered.Load() && c.leased == nil {
+			// A pool device stays registered for its next lessee.
+			c.mgr.cleanup.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				c.unregister(ctx)
-			}()
+			})
 		}
 		c.mgr.markStick(c.currentStickKey(), c, reason)
 		c.mgr.dropForks(c)
@@ -900,18 +1121,26 @@ func (c *conversation) register(ctx context.Context) error {
 	c.registered.Store(true)
 	result, err := c.api(ctx, "putOutpost", map[string]any{
 		"outpostId":    c.outpost,
-		"name":         outpostName(c.rootThread()),
+		"name":         c.deviceName,
 		"outpostType":  "DESKTOP",
 		"capabilities": capabilities,
 		"status":       "ONLINE",
 	})
+	var refused *refusedError
+	if errors.As(err, &refused) {
+		return toolsRejected(refused.status, refused.body)
+	}
 	if err != nil {
 		return err
 	}
 	if status := operationStatus(result); status != 0 && (status < 200 || status >= 300) {
+		if refusedStatus(status) {
+			return toolsRejected(status, string(result))
+		}
 		return fmt.Errorf("Quick cloud rejected the tool registration (%d)", status)
 	}
 	c.registeredTools = fingerprint
+	c.mgr.noteDeviceTools(c.leased, fingerprint)
 	return nil
 }
 
@@ -958,6 +1187,15 @@ func (c *conversation) unregister(ctx context.Context) {
 	log.Printf("[quick-ws] could not remove temporary device %s: %v", c.logTag(), err)
 }
 
+// identityRedactor is the redactor of the account req runs on; nil when
+// req keeps the identity.
+func (c *conversation) identityRedactor(req TurnRequest) *redactor {
+	if !req.RedactIdentity {
+		return nil
+	}
+	return newRedactor(c.acct, c.actor)
+}
+
 // logTag identifies the conversation in runtime log lines.
 func (c *conversation) logTag() string {
 	c.threadMu.Lock()
@@ -969,8 +1207,7 @@ func (c *conversation) logTag() string {
 	return tag
 }
 
-// rootThread is the session the conversation started on: the one to delete,
-// and the one its virtual device is named after.
+// rootThread is the session the conversation started on: the one to delete.
 func (c *conversation) rootThread() string {
 	c.threadMu.Lock()
 	defer c.threadMu.Unlock()
@@ -989,6 +1226,15 @@ func (c *conversation) setThread(thread string) {
 		c.root = c.thread
 	}
 	c.thread = thread
+	c.branches = append(c.branches, thread)
+}
+
+// ownsThread reports a session of the conversation's tree it has been on:
+// the one it started on, or a branch it moved to.
+func (c *conversation) ownsThread(id string) bool {
+	c.threadMu.Lock()
+	defer c.threadMu.Unlock()
+	return id == c.thread || id == c.root || containsString(c.branches, id)
 }
 
 // branched reports a conversation that moved to a branch of its session.
@@ -1002,7 +1248,7 @@ func (c *conversation) importHistory(ctx context.Context, messages []chat.Messag
 	if len(messages) == 0 {
 		return nil
 	}
-	events, err := historyEvents(messages, c.thread)
+	events, err := historyEvents(messages, c.thread, c.deviceName)
 	if err != nil {
 		return invalidRequest(err.Error())
 	}
@@ -1080,7 +1326,7 @@ func (c *conversation) attachSession() error {
 // userMessage sends the next user turn. With edit it is an edit_message that
 // replaces that earlier user message, which makes Quick branch the session
 // there (branch.go).
-func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMode, effort string, edit *forkPoint, attachments []Attachment) error {
+func (c *conversation) userMessage(text, customPrompt, systemPrompt, locale, timezone, agentMode, effort string, edit *forkPoint, attachments []Attachment) error {
 	c.lastUserID = NewUUID()
 	thread := c.thread
 	if edit != nil {
@@ -1104,6 +1350,9 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
 	}
+	if systemPrompt != "" {
+		payload["system_prompt"] = systemPrompt
+	}
 	if c.registry != nil && !c.registry.empty() {
 		payload["preload_skills"] = preloadedSkills
 	}
@@ -1120,12 +1369,17 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 	return nil
 }
 
-func (c *conversation) toolResults(ctx context.Context, results []chat.Block, trailingText string) error {
-	ids := make([]string, 0, len(results))
+// toolResults delivers the results of the pending tool calls. The last one
+// also carries what the user sent while the tools ran, the update: its text
+// and the notes of its images and files, each uploaded to the session like a
+// tool result's.
+func (c *conversation) toolResults(ctx context.Context, results []chat.Block, updateText string, updateImages []chat.Image) error {
+	answered := make([]string, 0, len(results))
 	for _, result := range results {
-		ids = append(ids, result.ToolUseID)
+		answered = append(answered, result.ToolUseID)
 	}
-	if err := sameIDSet(c.pending, ids); err != nil {
+	ids, err := pendingCalls(c.pending, answered)
+	if err != nil {
 		return invalidRequest(err.Error())
 	}
 	// Upload every image before the first frame so an auth failure leaves no
@@ -1136,12 +1390,23 @@ func (c *conversation) toolResults(ctx context.Context, results []chat.Block, tr
 			if block.Type != "image" || block.Image == nil {
 				continue
 			}
-			note, err := c.toolImageNote(ctx, *block.Image)
+			note, err := c.fileNote(ctx, *block.Image, false)
 			if err != nil {
 				return err
 			}
 			notes[block.Image] = note
 		}
+	}
+	var update []string
+	if strings.TrimSpace(updateText) != "" {
+		update = append(update, updateText)
+	}
+	for _, image := range updateImages {
+		note, err := c.fileNote(ctx, image, true)
+		if err != nil {
+			return err
+		}
+		update = append(update, note)
 	}
 	for index, result := range results {
 		content := make([]any, 0, len(result.Content)+1)
@@ -1155,11 +1420,11 @@ func (c *conversation) toolResults(ctx context.Context, results []chat.Block, tr
 			}
 			content = append(content, map[string]any{"type": "text", "text": text})
 		}
-		if index+1 == len(results) && strings.TrimSpace(trailingText) != "" {
-			content = append(content, map[string]any{"type": "text", "text": prompts.ClientUserUpdate(trailingText)})
+		if index+1 == len(results) && len(update) > 0 {
+			content = append(content, map[string]any{"type": "text", "text": prompts.ClientUserUpdate(strings.Join(update, "\n"))})
 		}
 		body := map[string]any{
-			"tool_call_id": result.ToolUseID,
+			"tool_call_id": ids[index],
 			"result": map[string]any{
 				"content": content,
 				"isError": result.IsError,
@@ -1214,34 +1479,39 @@ func fitToolResult(frame map[string]any, content []any) error {
 	return invalidRequest("tool result cannot be shrunk under Quick's message size limit")
 }
 
-// toolImageNote uploads one tool-result image to the session and returns the
-// text that replaces it in the result. Images travel as session files rather
-// than inline data, which would take a frame's whole budget. Only an auth
-// failure is returned; other failures are reported to the model in the note.
-func (c *conversation) toolImageNote(ctx context.Context, image chat.Image) (string, error) {
+// fileNote uploads one image or file to the session and returns the text that
+// stands for it: in a tool result, or, for one the user attached while a tool
+// ran, in the user update. Images travel as session files rather than inline
+// data, which would take a frame's whole budget. Only an auth failure is
+// returned; other failures are reported to the model in the note.
+func (c *conversation) fileNote(ctx context.Context, image chat.Image, userAttached bool) (string, error) {
 	data, mimeType, err := c.imageBytes(ctx, image)
+	source, saved, undelivered := "tool", prompts.ToolFileSaved, prompts.ToolFileUndelivered
+	if userAttached {
+		source, saved, undelivered = "user", prompts.UserFileSaved, prompts.UserFileUndelivered
+	}
 	kind := "image"
 	if image.File {
 		kind = "file"
 	}
 	if err == nil {
 		sum := sha256.Sum256(data)
-		name := "tool-image-" + hex.EncodeToString(sum[:6]) + imageExtension(mimeType)
+		name := source + "-image-" + hex.EncodeToString(sum[:6]) + imageExtension(mimeType)
 		if image.File {
-			name = "tool-file-" + hex.EncodeToString(sum[:6]) + "-" + image.Name
+			name = source + "-file-" + hex.EncodeToString(sum[:6]) + "-" + image.Name
 		}
 		var attachment Attachment
 		attachment, err = c.mgr.UploadAndDeliverAttachment(ctx, c.acct, c.thread, name, mimeType, data)
 		if err == nil {
-			return prompts.ToolFileSaved(image.File, mimeType, len(data), attachment.Path), nil
+			return saved(image.File, mimeType, len(data), attachment.Path), nil
 		}
 		var authErr *AuthError
 		if errors.As(err, &authErr) {
 			return "", err
 		}
 	}
-	log.Printf("[quick-ws] tool %s warning %s: %v", kind, c.logTag(), err)
-	return prompts.ToolFileUndelivered(image.File, err.Error()), nil
+	log.Printf("[quick-ws] %s %s warning %s: %v", source, kind, c.logTag(), err)
+	return undelivered(image.File, err.Error()), nil
 }
 
 // imageExtension names a file for an image uploadableImage produced: PNG or JPEG.
@@ -1252,21 +1522,31 @@ func imageExtension(mimeType string) string {
 	return ".png"
 }
 
-func sameIDSet(expected, actual []string) error {
-	if len(expected) != len(actual) {
-		return fmt.Errorf("tool results do not match the pending Quick cloud tool calls")
+// pendingCalls pairs the tool_use_id of each result with the pending call it
+// answers and returns the calls' ids in the results' order. Ids are compared
+// as chat.ToolID knows them, so a result for "toolu_<id>" answers the call
+// Quick named <id>, and Quick is sent its own id.
+func pendingCalls(pending, answered []string) ([]string, error) {
+	mismatch := errors.New("tool results do not match the pending Quick cloud tool calls")
+	if len(pending) != len(answered) {
+		return nil, mismatch
 	}
-	seen := make(map[string]int, len(expected))
-	for _, id := range expected {
-		seen[id]++
+	open := make(map[string][]string, len(pending))
+	for _, id := range pending {
+		key := chat.ToolID(id)
+		open[key] = append(open[key], id)
 	}
-	for _, id := range actual {
-		if seen[id] == 0 {
-			return fmt.Errorf("tool results do not match the pending Quick cloud tool calls")
+	ids := make([]string, 0, len(answered))
+	for _, id := range answered {
+		key := chat.ToolID(id)
+		calls := open[key]
+		if len(calls) == 0 {
+			return nil, mismatch
 		}
-		seen[id]--
+		ids = append(ids, calls[0])
+		open[key] = calls[1:]
 	}
-	return nil
+	return ids, nil
 }
 
 func containsString(values []string, target string) bool {

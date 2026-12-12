@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"quick2api/internal/tempfiles"
 )
 
 // generatedKeyPrefix marks keys this gateway minted, so a leaked one is
@@ -21,6 +23,7 @@ const generatedKeyPrefix = "sk-q2a-"
 // A key file that exists but holds no key is an error rather than a reason to
 // mint a new one: overwriting it would silently revoke the key clients use.
 func (c *Config) EnsureAPIKey() (key string, generated bool, err error) {
+	_, _ = tempfiles.Sweep(filepath.Dir(c.APIKeyFile), "."+filepath.Base(c.APIKeyFile)+"-*.tmp", tempfiles.StaleAge)
 	keys := c.APIKeys[:0:0]
 	for _, k := range c.APIKeys {
 		if k = strings.TrimSpace(k); k != "" {

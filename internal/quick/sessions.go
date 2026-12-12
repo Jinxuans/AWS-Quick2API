@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,11 +22,67 @@ import (
 type sessionEntry struct {
 	conv      *conversation
 	accountID string
-	evictable bool
+	// wait is what a session waiting for tool results waits for; nil for an
+	// idle one.
+	wait *toolWait
 	// oneShot marks a fresh session that served a single turn without tool
 	// calls; it is retired first and never kept dormant.
 	oneShot  bool
 	lastUsed time.Time
+}
+
+// toolWait is what a session waiting for tool results waits for: calls is the
+// pendingSignature of its calls; customer is the TurnRequest.Customer that
+// made them; asked is the length of the history they were made for, and base
+// and replied are that history's account-free chat.Chain keys without its
+// last message and with the reply that made the calls (retireOrphans).
+type toolWait struct {
+	calls         string
+	ids           []string
+	customer      string
+	asked         int
+	base, replied string
+}
+
+// waiting reports a session waiting for tool results.
+func (e *sessionEntry) waiting() bool { return e.wait != nil }
+
+// orphanedBy reports that a request of the customer, named by the
+// account-free chat.Chain of its history, shows the calls will never be
+// answered (retireOrphans). Another customer's history says nothing about
+// this conversation, however alike they are.
+func (w *toolWait) orphanedBy(customer string, chain []string) bool {
+	if customer != w.customer {
+		return false
+	}
+	n := len(chain) - 1
+	return n > w.asked && chain[w.asked+1] == w.replied || w.asked > 1 && n >= w.asked && chain[w.asked-1] == w.base
+}
+
+// canonicalToolIDs names tool ids as chat.ToolID does, sorted: the same calls
+// in any order sign the same session.
+func canonicalToolIDs(ids []string) []string {
+	calls := make([]string, 0, len(ids))
+	for _, id := range ids {
+		calls = append(calls, chat.ToolID(id))
+	}
+	slices.Sort(calls)
+	return calls
+}
+
+// pendingSignature names a session waiting for tool results by the account,
+// mode, system prompt and tools of the turn that made the calls, and by the
+// calls themselves (chat.ToolID), so that a client whose history drifted from
+// the session's still finds it by the results it sends (production
+// 12-10..12: 747 a day kept their ids but changed something else). Quick's
+// call ids are UUIDs, so no two conversations share one.
+func pendingSignature(identity string, req TurnRequest, tools string, calls []string) string {
+	hash := sha256.New()
+	for _, part := range append([]string{identity, req.AgentMode, req.System, tools}, calls...) {
+		hash.Write([]byte(part))
+		hash.Write([]byte{0})
+	}
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 // resumable reports a pooled session worth keeping without its socket. A
@@ -33,7 +90,7 @@ type sessionEntry struct {
 // through a new socket; a branch is never reattached, as deleting it would
 // leave its root behind.
 func (e *sessionEntry) resumable() bool {
-	return e.evictable && !e.oneShot && e.conv.thread != "" && !e.conv.branched()
+	return !e.waiting() && !e.oneShot && e.conv.thread != "" && !e.conv.branched()
 }
 
 // SetSessionTTL configures how long an idle cloud conversation is kept for
@@ -89,6 +146,12 @@ type Route struct {
 	Imported int
 	// Thread is the cloud session the turn runs on; "" when none opened.
 	Thread string
+	// Staging is "import" when the earlier parts of the turn's staged
+	// message went in with the imported history (staging_mode import).
+	Staging string
+	// Cohort is the account's cohort, CohortExperiment or CohortControl:
+	// whether the experiments that are on applied to the turn (cohort.go).
+	Cohort string
 }
 
 // Turn runs one conversation turn. When the caller's history prefix matches a
@@ -96,9 +159,14 @@ type Route struct {
 // session is created and the prior history is imported once. The route is
 // reported even when the turn fails to start.
 func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) (<-chan StreamEvent, Route, error) {
+	cohort := m.Cohort(acct.ID)
+	if cohort == CohortControl {
+		// quick_system_prompt is an experiment.
+		req.SystemPrompt = ""
+	}
 	messages := chat.Normalize(req.Messages)
 	if len(messages) == 0 {
-		return nil, Route{}, invalidRequest("conversation has no messages")
+		return nil, Route{Cohort: cohort}, invalidRequest("conversation has no messages")
 	}
 	if req.SurfaceType == "" {
 		req.SurfaceType = m.surfaceType
@@ -122,22 +190,24 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 
 	if req.Recap {
 		if events, route, ok, err := m.recapTurn(ctx, acct, req, key, stickKey, messages, last); ok {
+			route.Cohort = cohort
 			return events, route, err
 		}
 	}
 
 	conv, route, err := m.resumeConversation(ctx, acct, req, key, stickKey, messages, last)
+	route.Cohort = cohort
 	if err != nil {
 		return nil, route, err
 	}
 
 	events := make(chan StreamEvent, 64)
-	go func() {
+	m.turns.Go(func() {
 		defer close(events)
 		conv.turnMu.Lock()
 		defer conv.turnMu.Unlock()
 		conv.runTurn(ctx, req, identity, messages, last, events)
-	}()
+	})
 	return events, route, nil
 }
 
@@ -150,28 +220,29 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 			entry.conv.close("directive")
 		}
 		if rec := m.takeDormant(key, acct.ID); rec != nil {
-			m.queueDelete(rec.accountID, rec.thread)
+			m.endDormant(rec)
 		}
+		m.retireOrphans(req, messages)
 		return m.importConversation(ctx, acct, req, stickKey, messages, last, "directive", "")
 	}
+	var found *sessionEntry
+	var route Route
 	if entry := m.takeSession(key, acct.ID); entry != nil {
-		conv := entry.conv
-		route := Route{Path: "reuse", Reason: "hit", Thread: conv.thread}
-		conv.req.Store(req.RequestID)
-		m.markStick(stickKey, conv, stickInUse)
-		// The caller may have changed its toolset between turns; re-register
-		// the capability on the same virtual device.
-		registry, err := newToolRegistry(req.Tools)
-		if err != nil {
-			conv.close("invalid_tools")
-			return nil, route, err
+		found, route = entry, Route{Path: "reuse", Reason: "hit", Thread: entry.conv.thread}
+	} else if results := last.ResultBlocks(); len(results) > 0 {
+		if entry := m.takePending(accountIdentity(acct), acct.ID, req, results); entry != nil {
+			// The turn keys the session by the client's history from now
+			// on, so the next turn finds it by that.
+			entry.conv.chainLen = -1
+			log.Printf("[quick-ws] session %s found by its pending tool calls; the request's history differs from the session's", entry.conv.logTag())
+			found, route = entry, Route{Path: "reuse", Reason: "tool_ids",
+				Detail: "the history differs from the session's; its pending tool calls match", Thread: entry.conv.thread}
 		}
-		conv.registry = registry
-		if err := conv.register(ctx); err != nil {
-			conv.close("register_failed")
-			return nil, route, err
-		}
-		return conv, route, nil
+	}
+	// Before a dial, which may need an orphan's connection.
+	m.retireOrphans(req, messages)
+	if found != nil {
+		return m.reuseSession(ctx, found, req, stickKey, route)
 	}
 
 	fallback, fallbackDetail := "", ""
@@ -194,6 +265,26 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		return conv, route, err
 	}
 	return m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail)
+}
+
+// reuseSession resumes a pooled session for the turn found on route.
+func (m *Manager) reuseSession(ctx context.Context, entry *sessionEntry, req TurnRequest, stickKey string, route Route) (*conversation, Route, error) {
+	conv := entry.conv
+	conv.req.Store(req.RequestID)
+	m.markStick(stickKey, conv, stickInUse)
+	// The caller may have changed its toolset between turns; re-register
+	// the capability on the same virtual device.
+	registry, err := newToolRegistry(req.Tools)
+	if err != nil {
+		conv.close("invalid_tools")
+		return nil, route, err
+	}
+	conv.registry = registry
+	if err := conv.register(ctx); err != nil {
+		conv.close("register_failed")
+		return nil, route, err
+	}
+	return conv, route, nil
 }
 
 // importConversation opens a fresh cloud session and imports the history that
@@ -229,16 +320,19 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	route.Thread = conv.thread
 	conv.stickKey.Store(stickKey)
 	m.claimStick(stickKey, conv, stickInUse)
-	if err := conv.importHistory(ctx, imported); err != nil {
+	importedResults := len(last.ResultBlocks()) > 0 && len(imported) == len(messages)
+	history := conv.stagedHistory(req, imported, last, importedResults)
+	if conv.finalPart != nil {
+		route.Staging = "import"
+	}
+	if err := conv.importHistory(ctx, history); err != nil {
 		conv.close("import_failed")
 		return nil, route, err
 	}
 	keys := chat.Chain(accountIdentity(acct), req.AgentMode, req.System, imported)
 	m.importForks(conv, imported, keys)
 	conv.chain, conv.chainLen = keys[len(imported)], len(imported)
-	if len(last.ResultBlocks()) > 0 && len(imported) == len(messages) {
-		conv.importedResults = true
-	}
+	conv.importedResults = importedResults
 	if err := conv.attachSession(); err != nil {
 		conv.close("attach_failed")
 		return nil, route, err
@@ -259,43 +353,171 @@ func importableHistory(messages []chat.Message, last chat.Message) []chat.Messag
 	return messages[:len(messages)-1]
 }
 
-func (m *Manager) takeSession(key, accountID string) *sessionEntry {
+// retireOrphans retires the sessions waiting for tool results that a request
+// shows will never get them, the request having found none of them: of the
+// same customer, under the same mode and system prompt, on any account, its
+// history holds the reply that made the calls but goes on without answering
+// them (on another session or account; production 12-10..12: 23 a day
+// changed account), or it repeats or replaces the message the calls were
+// made for after the same earlier history (198 resends and 35 branches a
+// day). A repeated first message alone says nothing: other conversations
+// start the same way, and so may another customer's whole short history.
+// Recaps are side requests and never call it.
+func (m *Manager) retireOrphans(req TurnRequest, messages []chat.Message) {
+	if req.Recap {
+		return
+	}
+	m.sessionsMu.Lock()
+	waiting := false
+	for _, entry := range m.sessions {
+		if entry.waiting() && entry.wait.customer == req.Customer && entry.wait.asked <= len(messages) {
+			waiting = true
+			break
+		}
+	}
+	m.sessionsMu.Unlock()
+	if !waiting {
+		return
+	}
+	// Hashed outside the lock: a long history takes a while.
+	chain := chat.Chain("", req.AgentMode, req.System, messages)
+	type orphan struct {
+		key   string
+		entry *sessionEntry
+	}
+	var orphans []orphan
+	m.sessionsMu.Lock()
+	for key, entry := range m.sessions {
+		if entry.waiting() && entry.wait.orphanedBy(req.Customer, chain) {
+			delete(m.sessions, key)
+			orphans = append(orphans, orphan{key, entry})
+		}
+	}
+	if len(orphans) > 0 {
+		m.kickState()
+	}
+	m.sessionsMu.Unlock()
+	for _, o := range orphans {
+		log.Printf("[quick-ws] retiring %s: its conversation went on without its tool results", o.entry.conv.logTag())
+		m.retire(o.entry, o.key, "moved_on")
+	}
+}
+
+// takePending removes and returns the account's session waiting for exactly
+// the calls the results answer, made under req's mode, system prompt and
+// tools.
+func (m *Manager) takePending(identity, accountID string, req TurnRequest, results []chat.Block) *sessionEntry {
+	registry, err := newToolRegistry(req.Tools)
+	if err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ToolUseID)
+	}
+	calls := canonicalToolIDs(ids)
+	signature := pendingSignature(identity, req, registry.fingerprint(), calls)
 	m.sessionsMu.Lock()
 	defer m.sessionsMu.Unlock()
+	for key, entry := range m.sessions {
+		if !entry.waiting() || entry.wait.calls != signature || entry.accountID != accountID {
+			continue
+		}
+		delete(m.sessions, key)
+		m.forgetPendingLocked(entry)
+		m.kickState()
+		if entry.conv.closed.Load() {
+			return nil
+		}
+		return entry
+	}
+	return nil
+}
+
+// forgetPendingLocked drops a waiting session's calls from the index: the
+// session is taken, retired or closed, so nothing waits for them any more.
+// The caller holds sessionsMu.
+func (m *Manager) forgetPendingLocked(entry *sessionEntry) {
+	if entry == nil || entry.wait == nil {
+		return
+	}
+	for _, id := range entry.wait.ids {
+		delete(m.pendingTools, id)
+	}
+}
+
+// forgetPendingLocked's counterpart for an entry already out of the pool.
+func (m *Manager) forgetPending(entry *sessionEntry) {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	m.forgetPendingLocked(entry)
+}
+
+// PendingAccount names the account holding the session that waits for these
+// tool calls, "" when no session does. The session is taken by its calls, so
+// the request carrying them has to reach that account.
+func (m *Manager) PendingAccount(ids []string) string {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	for _, id := range ids {
+		if accountID := m.pendingTools[chat.ToolID(id)]; accountID != "" {
+			return accountID
+		}
+	}
+	return ""
+}
+
+func (m *Manager) takeSession(key, accountID string) *sessionEntry {
+	m.sessionsMu.Lock()
 	entry, ok := m.sessions[key]
 	if !ok {
+		m.sessionsMu.Unlock()
 		return nil
 	}
 	delete(m.sessions, key)
+	m.forgetPendingLocked(entry)
 	// A session serving a turn must not be resumed after a crash: Quick may
 	// already hold a user message the gateway never recorded.
 	m.kickState()
-	if entry.accountID != accountID || entry.conv.closed.Load() {
-		if entry.accountID == accountID {
-			entry.conv.close("stale")
-		}
+	m.sessionsMu.Unlock()
+	switch {
+	case entry.conv.closed.Load():
+		entry.conv.close("stale")
+		return nil
+	case entry.accountID != accountID:
+		// The conversation goes on with another account: its session here
+		// would otherwise hold a connection, out of the pool, until Quick
+		// drops the socket.
+		m.retire(entry, key, "account_changed")
 		return nil
 	}
 	return entry
 }
 
 // publishSession puts a completed conversation back into the pool under the
-// key of the history it now represents. A full pool retires its least
-// valuable session, and the account keeps slotHeadroom free connections.
-func (c *conversation) publishSession(key string, evictable, oneShot bool) {
+// key of the history it now represents; wait is what a session waiting for
+// tool results waits for. A full pool retires its least valuable session,
+// and the account keeps slotHeadroom free connections.
+func (c *conversation) publishSession(key string, wait *toolWait, oneShot bool) {
 	m := c.mgr
 	var superseded *conversation
 	m.sessionsMu.Lock()
 	if previous, ok := m.sessions[key]; ok && previous.conv != c {
 		delete(m.sessions, key)
+		m.forgetPendingLocked(previous)
 		superseded = previous.conv
 	}
 	m.sessions[key] = &sessionEntry{
 		conv:      c,
 		accountID: c.acct.ID,
-		evictable: evictable,
+		wait:      wait,
 		oneShot:   oneShot,
 		lastUsed:  time.Now(),
+	}
+	if wait != nil {
+		for _, id := range wait.ids {
+			m.pendingTools[id] = c.acct.ID
+		}
 	}
 	m.mu.Lock()
 	limit := m.maxSessions
@@ -372,7 +594,7 @@ func (m *Manager) closeSessions() {
 		m.dormant = make(map[string]*dormantSession)
 		m.dormantMu.Unlock()
 		for _, rec := range dormant {
-			m.queueDelete(rec.accountID, rec.thread)
+			m.endDormant(rec)
 		}
 	}
 	// Sessions that cannot be resumed leave the pool first and delete
@@ -384,6 +606,7 @@ func (m *Manager) closeSessions() {
 		if !persist || !entry.resumable() || entry.conv.closed.Load() {
 			closing = append(closing, entry)
 			delete(m.sessions, key)
+			m.forgetPendingLocked(entry)
 		}
 	}
 	m.sessionsMu.Unlock()
@@ -402,14 +625,7 @@ func (m *Manager) closeSessions() {
 		m.recordDormant(entry.conv, key, "shutdown")
 		entry.conv.closeKeep("shutdown")
 	}
-	drained := make(chan struct{})
-	go func() {
-		m.cleanup.Wait()
-		close(drained)
-	}()
-	select {
-	case <-drained:
-	case <-time.After(6 * time.Second):
+	if !m.cleanup.Close(6 * time.Second) {
 		log.Printf("[quick-ws] shutdown: temporary device cleanup still running")
 	}
 	m.dormantMu.Lock()
@@ -447,6 +663,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 
 	c.beginTrail()
+	c.usage = usageTotal{}
 	edit := c.edit
 	c.edit = nil
 	results := last.ResultBlocks()
@@ -461,7 +678,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 	frames := 1
 	if resuming {
-		if err := c.toolResults(ctx, results, last.Text()); err != nil {
+		if err := c.toolResults(ctx, results, last.Text(), req.Images); err != nil {
 			fail(err)
 			return
 		}
@@ -470,25 +687,7 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			fail(invalidRequest("Quick cloud has no pending tool calls for these results"))
 			return
 		}
-		text := last.Text()
-		// History import cannot carry images, so the images of imported
-		// tool results ride on the continuation message instead.
-		images := req.Images
-		var resultImages []chat.Image
-		if importedResults {
-			resultImages = last.ResultImages()
-			images = append(append([]chat.Image(nil), images...), resultImages...)
-		}
-		if strings.TrimSpace(text) == "" {
-			switch {
-			case importedResults && len(resultImages) > 0:
-				text = prompts.ContinueAfterToolResultImages
-			case importedResults:
-				text = prompts.ContinueAfterToolResults
-			default:
-				text = prompts.Continue
-			}
-		}
+		text, images := turnText(req, last, importedResults)
 		attachments, failed, err := c.uploadImages(ctx, images)
 		if err != nil {
 			fail(err)
@@ -501,7 +700,6 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			text += prompts.AttachmentsNotDelivered(failed)
 		}
 		c.startPreloadWatch()
-		c.staged = nil
 		sent, err := c.sendTurn(ctx, req, text, attachments, edit)
 		if err != nil {
 			fail(err)
@@ -517,8 +715,24 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 	// A disconnected client is noticed by the select below.
 	send(StreamEvent{Kind: "sent", Frames: frames})
+	if c.usage.frames > 0 {
+		// The staged parts were model calls of their own. Reported now, they
+		// count even if the reply is cut short before Quick reports its own.
+		send(c.usage.event())
+	}
 
-	translator := newReplyTranslator(req.AgentMode, c.textPrefix, c.registry)
+	translator := newReplyTranslator(req.AgentMode, c.textPrefix, c.registry, c.identityRedactor(req), c.ownsThread)
+	if req.RetryRefusal && !c.registry.empty() {
+		translator.refusal = &refusalCheck{}
+	}
+	noteRefusal := func() {
+		r := translator.refusal
+		if r == nil || r.pattern == "" {
+			return
+		}
+		log.Printf("[quick-ws] soft refusal %s chars=%d retried=%v pattern=%s", c.logTag(), r.chars, r.failed, truncate(r.pattern, 160))
+		send(StreamEvent{Kind: "diagnostic", Diag: c.refusalDiag(r)})
+	}
 	// The reply may run as long as the request does (request_timeout_sec);
 	// a stall is the idle watchdog's to catch. The turn ends a moment before
 	// the request's deadline so its failure still reaches the client.
@@ -564,6 +778,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			fail(requestTimedOut("Quick cloud reply did not finish within the request timeout"))
 			return
 		case <-idleCh:
+			log.Printf("[quick-ws] reply stalled %s idle=%s trail=%s", c.logTag(), idleAfter, strings.Join(c.trailText(), ","))
+			// A stalled reply may still be running in Quick: stop it so it
+			// does not go on against the account's quota.
+			c.stopGeneration()
 			fail(timedOut(fmt.Sprintf("Quick cloud stalled with no events for %s", idleAfter)))
 			return
 		case batch, ok := <-c.batches:
@@ -592,10 +810,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 					}
 					continue
 				case "permission_request":
-					approved, writeErr := c.answerPermission(c.registry, event)
-					send(StreamEvent{Kind: "diagnostic", Diag: c.permissionDiag(event.payload, approved, writeErr)})
-					if !approved {
-						fail(errors.New("Quick cloud requested a permission outside this API session's tools"))
+					diag, err := c.permission(event)
+					send(StreamEvent{Kind: "diagnostic", Diag: diag})
+					if err != nil {
+						fail(err)
 						return
 					}
 					continue
@@ -607,15 +825,14 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 				}
 				events, done, err := translator.ingest(event)
 				if err != nil {
+					noteRefusal()
 					fail(err)
 					return
 				}
 				for _, translated := range events {
-					if translated.Kind == "turn_usage" && c.staged != nil {
-						merged := *translated.Usage
-						merged.add(*c.staged)
-						translated.Usage = &merged
-						c.staged = nil
+					if translated.Kind == "turn_usage" {
+						c.addUsage(*translated.Usage)
+						translated = c.usage.event()
 					}
 					if translated.Kind == "tool_use" {
 						if containsString(c.pending, translated.Tool.ID) {
@@ -643,6 +860,10 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 		}
 	}
 
+	noteRefusal()
+	if c.registry.empty() {
+		c.mgr.notePromptServed(req.AgentMode, req.System, c.acct.ID)
+	}
 	assistant := chat.Message{Role: "assistant", Blocks: translator.blocks()}
 	if len(assistant.Blocks) == 0 {
 		if translator.sawThinking {
@@ -681,7 +902,16 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	}
 	c.turns++
 	oneShot := c.turns == 1 && c.origin == "new" && !hasToolUse(assistant)
-	c.publishSession(key, len(c.pending) == 0, oneShot)
+	var wait *toolWait
+	if len(c.pending) > 0 {
+		chain := chat.Chain("", req.AgentMode, req.System, history)
+		calls := canonicalToolIDs(c.pending)
+		wait = &toolWait{
+			calls: pendingSignature(identity, req, c.registry.fingerprint(), calls), ids: calls, customer: req.Customer,
+			asked: len(messages), base: chain[len(messages)-1], replied: chain[len(messages)+1],
+		}
+	}
+	c.publishSession(key, wait, oneShot)
 	if len(c.pending) == 0 {
 		c.current = ""
 	}
@@ -757,11 +987,33 @@ func (a *turnActivity) observe(batch []inbound) bool {
 
 func (a *turnActivity) toolRunning() bool { return len(a.tools) > 0 }
 
-// sendTurn sends the new user turn, staging it across several frames only when
-// a single frame would exceed Quick's size limit. With edit the turn replaces
-// that user message, branching the session (branch.go). It returns the frame
-// count.
-func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment, edit *forkPoint) (int, error) {
+// turnText is the text of the user message a turn sends for last, and the
+// images it carries: the request's own and, after imported tool results,
+// theirs, which history import cannot carry.
+func turnText(req TurnRequest, last chat.Message, importedResults bool) (string, []chat.Image) {
+	text := last.Text()
+	images := req.Images
+	var resultImages []chat.Image
+	if importedResults {
+		resultImages = last.ResultImages()
+		images = append(append([]chat.Image(nil), images...), resultImages...)
+	}
+	if strings.TrimSpace(text) == "" {
+		switch {
+		case importedResults && len(resultImages) > 0:
+			text = prompts.ContinueAfterToolResultImages
+		case importedResults:
+			text = prompts.ContinueAfterToolResults
+		default:
+			text = prompts.Continue
+		}
+	}
+	return text, images
+}
+
+// planTurn splits the turn's user message into the parts that each fit in one
+// frame (PlanTurnFrames).
+func (c *conversation) planTurn(req TurnRequest, text string, attachments []Attachment) ([]stagedTurn, error) {
 	prompts := c.promptSet(req)
 	frame := TurnRequest{
 		Text:                   text,
@@ -775,7 +1027,24 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		UserLocale:             req.UserLocale,
 		Attachments:            attachments,
 	}
-	turns, _, err := PlanTurnFrames(frame, c.surface, MaxInnerUserMessageBytes)
+	turns, _, err := PlanTurnFrames(frame, c.surface, MaxInnerUserMessageBytes-systemPromptBytes(req.SystemPrompt))
+	return turns, err
+}
+
+// sendTurn sends the new user turn, staging it across several frames only when
+// a single frame would exceed Quick's size limit. With edit the turn replaces
+// that user message, branching the session (branch.go). When stagedHistory
+// imported the earlier parts, only the last is sent. It returns the number of
+// parts.
+func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text string, attachments []Attachment, edit *forkPoint) (int, error) {
+	if part := c.finalPart; part != nil {
+		c.finalPart = nil
+		if err := c.userMessage(part.Text, part.CustomPrompt, req.SystemPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, part.ThinkingEffort, nil, nil); err != nil {
+			return c.partsImported, err
+		}
+		return c.partsImported + 1, nil
+	}
+	turns, err := c.planTurn(req, text, attachments)
 	if err != nil {
 		return 0, err
 	}
@@ -787,7 +1056,7 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 		if index == 0 {
 			editOf = edit
 		}
-		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, editOf, turn.Attachments); err != nil {
+		if err := c.userMessage(turn.Text, turn.CustomPrompt, req.SystemPrompt, req.UserLocale, req.UserTimezone, req.AgentMode, turn.ThinkingEffort, editOf, turn.Attachments); err != nil {
 			return index, err
 		}
 		if index+1 < len(turns) {
@@ -799,10 +1068,10 @@ func (c *conversation) sendTurn(ctx context.Context, req TurnRequest, text strin
 	return len(turns), nil
 }
 
-// waitTurnComplete consumes a staging turn's acknowledgement, keeping its
-// usage in c.staged.
+// waitTurnComplete consumes a staging turn's acknowledgement, adding its
+// usage to c.usage.
 func (c *conversation) waitTurnComplete(ctx context.Context) error {
-	reply := newReplyTranslator("", "", nil)
+	reply := newReplyTranslator("", "", nil, nil, nil)
 	timer := time.NewTimer(stagingTurnTimeout)
 	defer timer.Stop()
 	for {
@@ -825,13 +1094,13 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 					"turn_aborted", "stream_truncated", "turn_failed", "session_error", "stream_error":
 					events, done, err := reply.ingest(event)
 					for _, ev := range events {
-						if ev.Kind != "turn_usage" {
-							continue
+						if ev.Kind == "turn_usage" {
+							c.addUsage(*ev.Usage)
 						}
-						if c.staged == nil {
-							c.staged = &TurnUsage{}
-						}
-						c.staged.add(*ev.Usage)
+					}
+					if done {
+						// The next part, or the reply, is another message.
+						c.usage.endMessage()
 					}
 					if err != nil || done {
 						return err
@@ -839,10 +1108,25 @@ func (c *conversation) waitTurnComplete(ctx context.Context) error {
 				case "tool_call":
 					return errors.New("Quick cloud called a client tool while staging a large prompt")
 				case "permission_request":
-					_, _ = c.answerPermission(c.registry, event)
+					if _, err := c.permission(event); err != nil {
+						return err
+					}
 				}
 			}
 		}
+	}
+}
+
+// addUsage counts one turn_usage frame of the attempt. With debug logging, a
+// frame after its message's first is logged with how it was taken; the
+// request log's usage_mode records it either way.
+func (c *conversation) addUsage(u TurnUsage) {
+	how := c.usage.add(u)
+	if (how == "summed" || how == "cumulative") && c.mgr.debug.Load() {
+		m := c.usage.message
+		log.Printf("[quick-ws] usage frame %d %s %s: in=%d cr=%d cw=%d out=%d cost=%g, message now in=%d cr=%d cw=%d out=%d cost=%g",
+			c.usage.frames, c.logTag(), how, u.InputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.OutputTokens, u.CostUSD,
+			m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens, m.OutputTokens, m.CostUSD)
 	}
 }
 
@@ -862,7 +1146,7 @@ func (c *conversation) promptSet(req TurnRequest) promptSet {
 		// is computed from System alone.
 		custom += "\n\n" + req.Directive
 	}
-	if routing := c.registry.routingInstructions(c.outpost, outpostName(c.thread)); routing != "" {
+	if routing := c.registry.routingInstructions(c.outpost, c.deviceName); routing != "" {
 		custom += routing
 	}
 	compact := presentation + prompts.StagingCompact

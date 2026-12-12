@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"quick2api/internal/telemetry"
 )
 
 // UpstreamError is a classified failure of Quick's cloud gateway or of the
@@ -17,8 +19,8 @@ type UpstreamError struct {
 	// Code is normalized: "stream_closed", "connect_failed", "connect_timeout",
 	// "delivery_failure", "service_overloaded", "service_error",
 	// "stream_idle_timeout", "request_timeout", "frame_too_large", "auth_error",
-	// "context_overflow", "connection_limit", or Quick's own code when none of
-	// these applies.
+	// "context_overflow", "connection_limit", "tools_rejected", or Quick's own
+	// code when none of these applies.
 	Code string
 	Msg  string
 	// Retryable marks a transient failure that another attempt may not hit.
@@ -61,6 +63,12 @@ func skillPreloadMissing(message string) *UpstreamError {
 	return &UpstreamError{Kind: "error", Code: "skill_preload_missing", Msg: message, Retryable: true}
 }
 
+// softRefusalFailure is a short reply that only said the client tools are
+// unavailable (refusal.go); another session usually uses them.
+func softRefusalFailure() *UpstreamError {
+	return &UpstreamError{Kind: "error", Code: "soft_refusal", Msg: "Quick cloud answered that the client tools are unavailable", Retryable: true}
+}
+
 // skillPreloadGaveUp is the miss that follows a request's last retry: it
 // fails the request instead of importing the history once more.
 func skillPreloadGaveUp(message string, retries int) *UpstreamError {
@@ -93,6 +101,44 @@ func IsConnectionLimit(err error) bool {
 	return errors.As(err, &upstream) && upstream.Code == "connection_limit"
 }
 
+// maxRefusalText bounds what a refusal's message keeps of Quick's answer.
+const maxRefusalText = 512
+
+// toolsRejected is Quick refusing a conversation's tool registration with
+// status, a refusedStatus; answer is what it said. In production one
+// request's tools were refused by 136 accounts in a row (2026-12-10..12), so
+// the request is the likely cause, though not a certain one: the HTTP layer
+// tries one more account before failing the request as the caller's.
+func toolsRejected(status int, answer string) *UpstreamError {
+	message := fmt.Sprintf("Quick cloud rejected the tool registration (%d)", status)
+	if answer = strings.Join(strings.Fields(answer), " "); answer != "" {
+		message += ": " + truncateBytes(telemetry.SanitizeLogLine(answer), maxRefusalText)
+	}
+	return &UpstreamError{Kind: "error", Code: "tools_rejected", Msg: message}
+}
+
+// IsToolsRejected reports a tool registration Quick refused (toolsRejected).
+func IsToolsRejected(err error) bool {
+	var upstream *UpstreamError
+	return errors.As(err, &upstream) && upstream.Code == "tools_rejected"
+}
+
+// refusedStatus reports a 4xx that says nothing about the account's token or
+// its rate: Quick refused the request itself.
+func refusedStatus(status int) bool {
+	return status >= 400 && status < 500 && status != 401 && status != 403 && status != 429
+}
+
+// refusedError is a response with a refusedStatus. body is the start of
+// Quick's answer, kept where the response is read.
+type refusedError struct {
+	status int
+	msg    string
+	body   string
+}
+
+func (e *refusedError) Error() string { return e.msg }
+
 // httpFailure classifies a non-2xx response from Quick's gateway.
 func httpFailure(status int, message string) error {
 	message = fmt.Sprintf("%s (%d)", message, status)
@@ -103,6 +149,8 @@ func httpFailure(status int, message string) error {
 		return &UpstreamError{Kind: "rate_limited", Code: "rate_limited", Msg: message}
 	case status >= 500:
 		return &UpstreamError{Kind: "error", Code: "service_error", Msg: message, Retryable: true}
+	case refusedStatus(status):
+		return &refusedError{status: status, msg: message}
 	}
 	return errors.New(message)
 }
@@ -125,7 +173,8 @@ func errorEvent(err error) StreamEvent {
 	case errors.As(err, &authErr):
 		return StreamEvent{Kind: "error", ErrorCode: "auth_error", ErrorMsg: err.Error()}
 	case errors.As(err, &overflow):
-		return StreamEvent{Kind: "error", ErrorCode: "context_overflow", ErrorMsg: err.Error()}
+		return StreamEvent{Kind: "error", ErrorCode: "context_overflow", ErrorMsg: err.Error(),
+			OverflowTokens: overflow.Tokens, OverflowLimit: overflow.Limit}
 	case errors.As(err, &invalid):
 		return StreamEvent{Kind: "error", ErrorCode: "invalid_request", ErrorMsg: err.Error()}
 	case errors.Is(err, context.Canceled):

@@ -134,7 +134,7 @@ func TestFullAccountKeepsPendingToolSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending.pending = []string{"call-1"}
-	pending.publishSession("pending-key", false, false)
+	pending.publishSession("pending-key", &toolWait{calls: "calls", asked: 1}, false)
 
 	_, _, err = manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("new")}, nil))
 	if !IsConnectionLimit(err) {

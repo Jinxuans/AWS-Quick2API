@@ -39,6 +39,7 @@ type responsesRequest struct {
 	Metadata           json.RawMessage `json:"metadata"`
 	User               string          `json:"user"`
 	PreviousResponseID string          `json:"previous_response_id"`
+	Store              *bool           `json:"store"`
 	Conversation       json.RawMessage `json:"conversation"`
 	Prompt             json.RawMessage `json:"prompt"`
 }
@@ -66,16 +67,37 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for field, value := range map[string]json.RawMessage{
-		"previous_response_id": rawString(request.PreviousResponseID),
-		"conversation":         request.Conversation,
-		"prompt":               request.Prompt,
+		"conversation": request.Conversation,
+		"prompt":       request.Prompt,
 	} {
 		if len(value) > 0 && string(value) != "null" && string(value) != `""` {
 			writeOpenAIError(w, http.StatusBadRequest, "unsupported_parameter", "invalid_request_error",
-				fmt.Sprintf("%s requires server-side state, which Quick2API does not store; send the full input instead", field))
+				fmt.Sprintf("%s requires server-side state, which this gateway does not store; send the full input instead", field))
 			return
 		}
 	}
+	// A chained turn carries the whole conversation in the stored entry, so the
+	// client sends only what is new. The key's hash scopes the lookup: another
+	// customer's id is indistinguishable from an unknown one.
+	keyHash := requestKeyHash(r.Context())
+	parentID := strings.TrimSpace(request.PreviousResponseID)
+	ownInput := responseInputItems(request.Input)
+	effectiveInput := request.Input
+	if parentID != "" {
+		_, chain, ok := s.responses.get(parentID, keyHash)
+		if !ok {
+			writeOpenAIError(w, http.StatusBadRequest, "previous_response_not_found", "invalid_request_error",
+				fmt.Sprintf("Previous response with id '%s' not found.", parentID))
+			return
+		}
+		chained, err := appendResponseInput(chain, request.Input)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
+			return
+		}
+		effectiveInput = chained
+	}
+	request.Input = effectiveInput
 	parsed, err := parseResponsesRequest(request)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
@@ -94,6 +116,8 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if modelEcho == "" {
 		modelEcho = request.Model
 	}
+	var sink turnSink
+	var sinkID string
 	s.serveCompletion(w, r, completionOptions{
 		protocol:  "responses",
 		idPrefix:  "resp_",
@@ -103,12 +127,65 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		request:   parsed.request,
 		stops:     nil,
 		newSink: func(out *sseWriter, id string, created int64, model string) turnSink {
+			sinkID = id
 			if parsed.stream {
-				return newResponsesStreamSink(out, id, created, model, parsed)
+				sink = newResponsesStreamSink(out, id, created, model, parsed)
+			} else {
+				sink = newResponsesJSONSink(out.w, id, created, model, parsed)
 			}
-			return newResponsesJSONSink(out.w, id, created, model, parsed)
+			return sink
 		},
 	})
+	// OpenAI stores a response unless the caller says otherwise, which is what
+	// makes it chainable and fetchable later.
+	if request.Store == nil || *request.Store {
+		if recorder, ok := sink.(responseRecorder); ok {
+			if object, _, done := recorder.ResponseRecord(); done {
+				// Only this turn's new items are stored; the chain is rebuilt
+				// from parent ids, so a long conversation stays linear.
+				s.responses.put(sinkID, keyHash, parentID, object, ownInput)
+			}
+		}
+	}
+}
+
+// responseRecorder is implemented by the Responses sinks: a finished turn
+// hands back the object the client received and the items it may chain from.
+type responseRecorder interface {
+	ResponseRecord() (map[string]any, []any, bool)
+}
+
+// handleResponseItem serves GET and DELETE /v1/responses/{id} from the store.
+func (s *Server) handleResponseItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/v1/responses/")
+	if id == "" || strings.Contains(id, "/") {
+		writeOpenAIError(w, http.StatusNotFound, "not_found", "invalid_request_error", "Unknown request URL.")
+		return
+	}
+	keyHash := requestKeyHash(r.Context())
+	switch r.Method {
+	case http.MethodGet:
+		entry, _, ok := s.responses.get(id, keyHash)
+		if !ok {
+			writeResponseNotFound(w, id)
+			return
+		}
+		writeJSON(w, http.StatusOK, entry.object)
+	case http.MethodDelete:
+		if !s.responses.delete(id, keyHash) {
+			writeResponseNotFound(w, id)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "object": "response.deleted", "deleted": true})
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET and DELETE are allowed.")
+	}
+}
+
+func writeResponseNotFound(w http.ResponseWriter, id string) {
+	writeOpenAIError(w, http.StatusNotFound, "not_found", "invalid_request_error",
+		fmt.Sprintf("Response with id '%s' not found.", id))
 }
 
 func rawAny(raw json.RawMessage) any {
@@ -754,8 +831,10 @@ func responsesUsage(usage *quick.TurnUsage) map[string]any {
 	details := map[string]any{"cached_tokens": usage.CacheReadTokens}
 	if usage.CacheWriteTokens > 0 {
 		// Where OpenAI-format billing reads the cache write; the prompt total
-		// above already includes it.
+		// above already includes it. cache_write_tokens is OpenAI's native
+		// name, next to the cache_creation_input_tokens new-api reads.
 		details["cache_creation_input_tokens"] = usage.CacheWriteTokens
+		details["cache_write_tokens"] = usage.CacheWriteTokens
 	}
 	return map[string]any{
 		"input_tokens":         input,
@@ -768,8 +847,11 @@ func responsesUsage(usage *quick.TurnUsage) map[string]any {
 // responsesStatus maps a turn's finish reason onto the final Responses status
 // and, for an incomplete one, its incomplete_details reason.
 func responsesStatus(reason string) (status, incomplete string) {
-	if reason == "content_filter" {
+	switch reason {
+	case "content_filter":
 		return "incomplete", "content_filter"
+	case "length":
+		return "incomplete", "max_output_tokens"
 	}
 	return "completed", ""
 }
@@ -830,6 +912,8 @@ type responsesStreamSink struct {
 	outputIndex int
 	usage       *quick.TurnUsage
 	sequence    int
+	// object is the terminal response, kept for the response store.
+	object map[string]any
 }
 
 // emit writes one Responses event with the sequence number the protocol
@@ -1070,15 +1154,25 @@ func (r *responsesStreamSink) Finish(reason string) {
 	// The terminal event is named for its status: response.completed or
 	// response.incomplete.
 	event := "response." + status
+	object := responsesObject(r.id, r.finalModel(), r.created, status, incomplete, r.outputs, r.usage, r.echo)
+	r.object = object
 	r.emit(event, map[string]any{
 		"type":     event,
-		"response": responsesObject(r.id, r.finalModel(), r.created, status, incomplete, r.outputs, r.usage, r.echo),
+		"response": object,
 	})
+}
+
+// ResponseRecord hands a finished stream to the response store.
+func (r *responsesStreamSink) ResponseRecord() (map[string]any, []any, bool) {
+	if r.object == nil {
+		return nil, nil, false
+	}
+	return r.object, r.outputs, true
 }
 
 func (r *responsesStreamSink) Fail(status int, code, message string) {
 	if !r.out.started {
-		writeOpenAIError(r.out.w, status, code, "api_error", message)
+		writeOpenAIError(r.out.w, status, code, openAIErrorType(status), message)
 		return
 	}
 	r.emit("error", map[string]any{
@@ -1105,6 +1199,9 @@ type responsesJSONSink struct {
 	encrypted bool
 	parts     replyParts
 	usage     *quick.TurnUsage
+	// outputs and object are the finished response, kept for the store.
+	outputs []any
+	object  map[string]any
 }
 
 func newResponsesJSONSink(w http.ResponseWriter, id string, created int64, model string, parsed responsesParsed) *responsesJSONSink {
@@ -1153,11 +1250,21 @@ func (r *responsesJSONSink) Finish(reason string) {
 		}
 	}
 	status, incomplete := responsesStatus(reason)
-	writeJSON(r.w, http.StatusOK, responsesObject(r.id, r.model, r.created, status, incomplete, outputs, r.usage, r.echo))
+	r.outputs = outputs
+	r.object = responsesObject(r.id, r.model, r.created, status, incomplete, outputs, r.usage, r.echo)
+	writeJSON(r.w, http.StatusOK, r.object)
+}
+
+// ResponseRecord hands a finished buffered turn to the response store.
+func (r *responsesJSONSink) ResponseRecord() (map[string]any, []any, bool) {
+	if r.object == nil {
+		return nil, nil, false
+	}
+	return r.object, r.outputs, true
 }
 
 func (r *responsesJSONSink) Fail(status int, code, message string) {
-	writeOpenAIError(r.w, status, code, "api_error", message)
+	writeOpenAIError(r.w, status, code, openAIErrorType(status), message)
 }
 
 func customToolInput(raw json.RawMessage) string {

@@ -217,11 +217,13 @@ func TestMessagesUsageCountsStagedPrompt(t *testing.T) {
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		stub.mu.Lock()
 		calls++
+		call := calls
 		stub.mu.Unlock()
 		_ = emitGatewayFrame(ws, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Hello."}})
+		// Each call reads the cache the one before it wrote, as Quick's do.
 		_ = emitGatewayFrame(ws, map[string]any{
 			"type":    "turn_usage",
-			"payload": map[string]any{"input_tokens": 2, "cache_read_tokens": 100, "cache_write_tokens": 40, "output_tokens": 3},
+			"payload": map[string]any{"input_tokens": 2, "cache_read_tokens": 100 * call, "cache_write_tokens": 40, "output_tokens": 3},
 		})
 		_ = emitGatewayFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Hello."}})
 	}
@@ -248,7 +250,7 @@ func TestMessagesUsageCountsStagedPrompt(t *testing.T) {
 	if n < 2 {
 		t.Fatalf("expected the prompt staged across several messages, got %d", n)
 	}
-	if u := body.Usage; u.Input != 2*n || u.CacheRead != 100*n || u.CacheWrite != 40*n || u.Output != 3*n {
+	if u := body.Usage; u.Input != 2*n || u.CacheRead != 100*n*(n+1)/2 || u.CacheWrite != 40*n || u.Output != 3*n {
 		t.Fatalf("usage of %d model calls: got %+v", n, u)
 	}
 }
@@ -409,7 +411,7 @@ func TestStreamedContentFilterEndsFiltered(t *testing.T) {
 		if stop != "refusal" {
 			t.Fatalf("stop_reason = %q, want refusal", stop)
 		}
-		if text := messagesText(frames); text != "Partial.\n\n[content filtered] The model's content filter stopped this reply." {
+		if text := messagesText(frames); !strings.HasPrefix(text, "Partial.\n\n[content filtered] The request was blocked by the content filter. (request id: msg_") {
 			t.Fatalf("reply text = %q, want the partial text and the filter notice", text)
 		}
 	})
@@ -446,8 +448,8 @@ func TestContentFilterAfterThinkingShowsNotice(t *testing.T) {
 	if stop != "refusal" {
 		t.Fatalf("stop_reason = %q, want refusal\n%s", stop, response.Body.String())
 	}
-	if text := messagesText(frames); text != "[content filtered] "+message {
-		t.Fatalf("reply text = %q, want the filter notice\n%s", text, response.Body.String())
+	if text := messagesText(frames); !strings.HasPrefix(text, "[content filtered] The request was blocked by the content filter. (request id: msg_") {
+		t.Fatalf("reply text = %q, want the neutral filter notice\n%s", text, response.Body.String())
 	}
 }
 

@@ -1,0 +1,79 @@
+name: docker
+
+# A version tag builds the container image for amd64 and arm64 and pushes it
+# to GHCR, next to the release binaries that release.yml publishes. Nothing is
+# pushed for other refs.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: build and push the container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only this job may write packages; the rest of the workflow stays read-only.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Actions are pinned to commits; the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            printf 'Expected a tag like v1.2.3 or v1.2.3-rc1, got %s\n' "$RELEASE_TAG"
+            exit 1
+          fi
+          revision="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          if [[ "$revision" != "$(git rev-parse HEAD)" ]]; then
+            printf 'The checkout is not the commit tag %s points to\n' "$RELEASE_TAG"
+            exit 1
+          fi
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve the image tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # The semver entries come first because the first tag fixes `latest`:
+          # for a prerelease procSemver emits only {{version}} and sets
+          # latest=false (docker/metadata-action src/meta.ts), so v1.2.3-rc1
+          # moves neither latest nor major.minor. type=ref,event=tag then adds
+          # the tag exactly as written, v1.2.3.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=tag
+      - name: Build and push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

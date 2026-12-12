@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -30,6 +31,20 @@ import (
 // defaultConfigPath is read from the working directory when -config is omitted;
 // a missing default file means "defaults + environment", an explicit missing path is an error.
 const defaultConfigPath = "config.yaml"
+
+// exitProcess ends the process; a test replaces it to observe the second
+// signal without ending the test binary.
+var exitProcess = os.Exit
+
+// watchSecondSignal exits at once when another signal arrives during the
+// drain: the operator is asking not to wait for the grace.
+func watchSecondSignal(sigCh <-chan os.Signal) {
+	go func() {
+		<-sigCh
+		log.Printf("[quick2api] second signal, exiting immediately")
+		exitProcess(1)
+	}()
+}
 
 func flagSet(name string) bool {
 	set := false
@@ -59,6 +74,11 @@ func main() {
 				log.Fatalf("[quick2api] doctor: %v", err)
 			}
 			return
+		case "smoke":
+			if err := cli.RunSmoke(os.Args[2:]); err != nil {
+				log.Fatalf("[quick2api] smoke: %v", err)
+			}
+			return
 		}
 	}
 
@@ -66,7 +86,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n\nServer flags:\n"))
+		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n  quick2api smoke -base url -key key [-model quick-fast]\n\nServer flags:\n"))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -127,6 +147,7 @@ func main() {
 		log.Fatalf("[quick2api] init account store: %v", err)
 	}
 	store.SetQuotaStopPercent(cfg.QuotaStopPercent)
+	store.SetQuotaWeighting(cfg.QuotaWeighting)
 	store.SetPreloadHalfLife(cfg.PreloadDemoteHalfLife())
 	log.Printf("[quick2api] loaded %d enabled account(s) from %s", store.AccountCount(), cfg.AccountsDir)
 
@@ -140,6 +161,11 @@ func main() {
 	manager.SetMaxConnectionsPerAccount(cfg.MaxConnectionsPerAccount)
 	manager.SetWarmSpare(cfg.WarmSpare())
 	manager.SetWarmSpareMax(cfg.WarmSpareMax)
+	manager.SetPromptAffinity(cfg.PromptAffinity())
+	manager.SetDevicePool(cfg.DevicePool)
+	manager.SetPendingToolRetire(cfg.PendingToolRetire())
+	manager.SetStagingImport(cfg.StagingMode == config.StagingImport)
+	manager.SetExperimentPercent(cfg.ExperimentPercent)
 	manager.SetDormantTTL(cfg.DormantTTL())
 	statePath := cfg.SessionStatePath()
 	restored, pendingDeletes, err := manager.EnableSessionState(statePath)
@@ -181,6 +207,7 @@ func main() {
 
 	handler := server.New(cfg, store, manager)
 	handler.SetLogBuffer(logBuf)
+	handler.SetResponseStoreDebug(cfg.Debug)
 	handler.SetConfigFile(path)
 	// Read before any update renames the file: afterwards the operating system
 	// reports the new name for the old file.
@@ -190,6 +217,12 @@ func main() {
 		handler.SetExecutable(exe)
 	}
 	handler.StartCloudSkillsSweeper(bgCtx)
+	handler.StartAlerts(bgCtx)
+	if err := handler.EnableAdminSessionState(filepath.Join(cfg.DataDir, "admin_sessions.json")); err != nil {
+		log.Printf("[quick2api] WARNING: console sessions start empty: %v", err)
+	} else {
+		log.Printf("[quick2api] admin sessions: %s", filepath.Join(cfg.DataDir, "admin_sessions.json"))
+	}
 	usagePath := cfg.UsageStatePath()
 	if restored, err := handler.EnableUsageState(usagePath); err != nil {
 		log.Printf("[quick2api] WARNING: usage statistics start empty: %v", err)
@@ -219,8 +252,18 @@ func main() {
 		}
 	}
 	httpServers := make([]*http.Server, 0, len(cfg.ListenAddrs))
+	var listeners []net.Listener
 	watchReloadSignal(bgCtx, handler.ReloadAccounts)
 	var wg sync.WaitGroup
+	tlsConfig, err := cfg.TLSConfig()
+	if err != nil {
+		log.Fatalf("[quick2api] TLS: %v", err)
+	}
+	scheme := "http"
+	if tlsConfig != nil {
+		scheme = "https"
+		log.Printf("[quick2api] TLS: %s (minimum TLS 1.2)", cfg.TLSCertFile)
+	}
 
 	for _, addr := range cfg.ListenAddrs {
 		ln, err := net.Listen("tcp", addr)
@@ -231,30 +274,51 @@ func main() {
 			Handler:           handler,
 			ReadHeaderTimeout: 30 * time.Second,
 			IdleTimeout:       120 * time.Second,
+			TLSConfig:         tlsConfig,
 		}
 		httpServers = append(httpServers, srv)
-		log.Printf("[quick2api] listening on http://%s (admin console: http://%s/admin/)", addr, addr)
+		listeners = append(listeners, ln)
+		log.Printf("[quick2api] listening on %s://%s (admin console: %s://%s/admin/)", scheme, addr, scheme, addr)
 		wg.Add(1)
-		go func(a string, l net.Listener, s *http.Server) {
+		go func(a string, l net.Listener, s *http.Server, serveTLS bool) {
 			defer wg.Done()
-			if err := s.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("[quick2api] server on %s stopped with error: %v", a, err)
+			var serveErr error
+			if serveTLS {
+				serveErr = s.ServeTLS(l, "", "")
+			} else {
+				serveErr = s.Serve(l)
 			}
-		}(addr, ln, srv)
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && !errors.Is(serveErr, net.ErrClosed) {
+				log.Printf("[quick2api] server on %s stopped with error: %v", a, serveErr)
+			}
+		}(addr, ln, srv, tlsConfig != nil)
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	restart := false
 	select {
 	case sig := <-sigCh:
 		log.Printf("[quick2api] received signal %s, shutting down...", sig)
+		watchSecondSignal(sigCh)
+		// Save before the drain: the stop may not live to see its end. A
+		// second signal, a Windows console close or a `docker stop` that waits
+		// less than the grace ends the process at once, and the session state
+		// (dormant sessions and pending deletes), the accounts' runtime state
+		// and the usage statistics must already be on disk. What the requests
+		// finishing during the drain change is written again after it.
+		manager.SaveSessionState()
+		flushRuntimeState(store, handler)
+		if err := handler.FlushState(); err != nil {
+			log.Printf("[quick2api] WARNING: %v", err)
+		}
+		drainOnSignal(handler, listeners, cfg.ShutdownGrace())
 	case <-handler.RestartRequested():
 		restart = true
 		log.Printf("[quick2api] update installed; shutting down to start the new version...")
 	}
-	// Save first: draining requests can outlast the time Windows gives a
-	// closing console window.
+	// The drain is over (the signal path saved once before it): save what the
+	// requests that finished changed.
 	manager.SaveSessionState()
 	flushRuntimeState(store, handler)
 	bgCancel()
@@ -264,11 +328,13 @@ func main() {
 	for _, srv := range httpServers {
 		_ = srv.Shutdown(shutdownCtx)
 	}
-	// After the servers drained, so the last requests' usage is kept.
-	if err := handler.FlushKeyPolicies(); err != nil {
+	// After the servers drained, so the last requests' usage is kept: usage
+	// statistics, key policies and console sessions.
+	if err := handler.FlushState(); err != nil {
 		log.Printf("[quick2api] WARNING: %v", err)
 	}
 	// Again after the servers drained: the last requests changed state too.
+	manager.SaveSessionState()
 	flushRuntimeState(store, handler)
 	manager.Close()
 	wg.Wait()
@@ -278,6 +344,36 @@ func main() {
 		// calls: close what they would.
 		requestLog.Close()
 		restartProgram(handler.Executable())
+	}
+}
+
+// signalDrain is what a signal drain does to the API server: turn new requests
+// away, wait for the admitted ones, and cancel whatever outlives the grace.
+type signalDrain interface {
+	BeginShutdown()
+	WaitInflight(grace time.Duration) bool
+	CancelInflight()
+}
+
+// drainOnSignal stops the API from taking new work, closes the listeners and
+// waits up to grace for the requests already admitted. Beginning the shutdown
+// comes first: requests that still reach this process over a kept-alive
+// connection then get the documented 503 server_restarting instead of being
+// served and killed when the grace ends.
+func drainOnSignal(handler signalDrain, listeners []net.Listener, grace time.Duration) {
+	handler.BeginShutdown()
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+	if grace < 0 {
+		log.Printf("[quick2api] shutdown_grace_sec < 0; exiting without draining")
+		handler.CancelInflight()
+		return
+	}
+	log.Printf("[quick2api] draining in-flight requests for up to %s", grace)
+	if !handler.WaitInflight(grace) {
+		log.Printf("[quick2api] grace ended; cancelling the remaining requests")
+		handler.CancelInflight()
 	}
 }
 

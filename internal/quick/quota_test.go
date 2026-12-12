@@ -55,3 +55,26 @@ func TestQuotaRefresherMeasuresDueAccounts(t *testing.T) {
 	step("failure backs off", start.Add(2*interval+2*time.Minute), 4)
 	step("retry after quotaRetry", start.Add(2*interval+time.Minute+quotaRetry), 5)
 }
+
+// One tick's batch spreads a pass over the interval, never more than
+// quotaMaxPerMinute and never less than one account.
+func TestQuotaBatchSizing(t *testing.T) {
+	for _, tc := range []struct {
+		due      int
+		interval time.Duration
+		want     int
+	}{
+		{0, 10 * time.Minute, 1},
+		{1, 10 * time.Minute, 1},
+		{30, 10 * time.Minute, 1},
+		{60, 10 * time.Minute, 2},
+		{300, 10 * time.Minute, 10},
+		{6000, 10 * time.Minute, 10}, // capped at 30 reads a minute
+		{60, time.Minute, 10},
+		{5, time.Second, 5},
+	} {
+		if got := quotaBatch(tc.due, tc.interval); got != tc.want {
+			t.Errorf("quotaBatch(%d, %v) = %d, want %d", tc.due, tc.interval, got, tc.want)
+		}
+	}
+}

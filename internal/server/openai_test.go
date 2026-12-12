@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/chat"
 	"quick2api/internal/config"
 	"quick2api/internal/quick"
 	"quick2api/internal/telemetry"
@@ -321,7 +322,7 @@ func TestPumpTurnReportsDepartedClientNotEmptyStream(t *testing.T) {
 	events := make(chan quick.StreamEvent)
 	close(events)
 	w := httptest.NewRecorder()
-	dir := srv.pumpTurn(ctx, cancel, "chatcmpl-gone", auth.Account{ID: "t1"}, nil, events, true, true, true,
+	dir := srv.pumpTurn(ctx, cancel, "openai_chat", "chatcmpl-gone", auth.Account{ID: "t1"}, chat.Request{}, nil, 0, events, true, true, true, false,
 		newChatJSONSink(w, "chatcmpl-gone", 1700000000, "quick-opus-5.5"), nil)
 	if dir.status != "client_gone" || dir.httpStatus != 499 || w.Body.Len() != 0 {
 		t.Fatalf("directive = %+v body=%q, want client_gone 499 and no response", dir, w.Body.String())
@@ -556,11 +557,11 @@ func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 	}
 
 	// 2. Wrong username or password -> 401.
-	badLogin := func(user, pass, xri string) *httptest.ResponseRecorder {
+	badLogin := func(user, pass, clientAddr string) *httptest.ResponseRecorder {
 		body := `{"username":"` + user + `","password":"` + pass + `"}`
 		req := httptest.NewRequest(http.MethodPost, "/admin/auth/login", strings.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:54321"
-		req.Header.Set("X-Real-IP", xri)
+		req.Header.Set("X-Forwarded-For", clientAddr)
 		req.Header.Set("X-Forwarded-Proto", "https")
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
@@ -601,6 +602,7 @@ func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 	reqCSRF := httptest.NewRequest(http.MethodPost, "/admin/logs/clear", nil)
 	reqCSRF.AddCookie(sessionCookie)
 	reqCSRF.Header.Set(adminCSRFHeader, adminCSRFValue)
+	withConsoleOrigin(reqCSRF)
 	wCSRF := httptest.NewRecorder()
 	srv.ServeHTTP(wCSRF, reqCSRF)
 	if wCSRF.Code != http.StatusOK {
@@ -611,6 +613,7 @@ func TestAdminPasswordLoginSessionCSRFAndRateLimit(t *testing.T) {
 	reqOut := httptest.NewRequest(http.MethodPost, "/admin/auth/logout", nil)
 	reqOut.AddCookie(sessionCookie)
 	reqOut.Header.Set(adminCSRFHeader, adminCSRFValue)
+	withConsoleOrigin(reqOut)
 	wOut := httptest.NewRecorder()
 	srv.ServeHTTP(wOut, reqOut)
 	if wOut.Code != http.StatusOK {
@@ -887,7 +890,7 @@ func (s *Server) serveSSE(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(context.Background(), cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil)
+	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil)
 }
 
 func (s *Server) serveNonStreaming(
@@ -903,5 +906,5 @@ func (s *Server) serveNonStreaming(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(context.Background(), cancel, id, acct, stops, events, canRetryStale, canRetryAuth, canRotate, newChatJSONSink(w, id, created, model), nil)
+	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatJSONSink(w, id, created, model), nil)
 }

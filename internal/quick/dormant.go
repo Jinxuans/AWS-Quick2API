@@ -36,6 +36,10 @@ type dormantSession struct {
 	thread    string
 	outpost   string
 	working   string
+	// device is the device's display name; leased is the pool device the
+	// session keeps for its reattach (devices.go), nil for its own device.
+	device string
+	leased *poolDevice
 	// userMsgs is the number of user messages the session holds in Quick;
 	// a reattach requires at least that many.
 	userMsgs int
@@ -78,10 +82,20 @@ func (m *Manager) DormantSessions() int {
 // retire ends a session taken out of the pool. Sessions worth resuming go
 // dormant; one-shot sessions, sessions waiting for tool results and branched
 // sessions are closed and deleted. A branch is never reattached: deleting it
-// would leave its root behind. The socket closes in the background.
+// would leave its root behind. A session waiting for tool results is told to
+// stop first, then closed and deleted like a failed turn's. The socket closes
+// in the background.
 func (m *Manager) retire(entry *sessionEntry, key, reason string) {
+	m.forgetPending(entry)
 	c := entry.conv
 	c.slot.markClosing()
+	if entry.waiting() {
+		go func() {
+			c.stopGeneration()
+			c.close(reason)
+		}()
+		return
+	}
 	if !entry.resumable() || m.dormancyTTL() <= 0 {
 		go c.close(reason)
 		return
@@ -100,10 +114,13 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 		thread:    c.thread,
 		outpost:   c.outpost,
 		working:   c.working,
+		device:    c.deviceName,
+		leased:    c.leased,
 		userMsgs:  c.userMsgs,
 		reason:    reason,
 		since:     time.Now(),
 	}
+	m.holdDevice(rec.leased)
 	var dropped []*dormantSession
 	m.dormantMu.Lock()
 	if previous := m.dormant[key]; previous != nil && previous.thread != rec.thread {
@@ -127,11 +144,18 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 	}
 	m.dormantMu.Unlock()
 	for _, d := range dropped {
-		m.queueDelete(d.accountID, d.thread)
+		m.endDormant(d)
 	}
 	if m.debug.Load() {
 		log.Printf("[quick-ws] dormant conversation %s reason=%s", c.logTag(), reason)
 	}
+}
+
+// endDormant gives up a dormant session: its cloud session is deleted and
+// its device freed.
+func (m *Manager) endDormant(rec *dormantSession) {
+	m.queueDelete(rec.accountID, rec.thread)
+	m.releaseDevice(rec.leased)
 }
 
 // takeDormant removes and returns the account's dormant session for key.
@@ -146,7 +170,7 @@ func (m *Manager) takeDormant(key, accountID string) *dormantSession {
 	expired := m.dormantTTL <= 0 || time.Since(rec.since) > m.dormantTTL
 	m.dormantMu.Unlock()
 	if expired {
-		m.queueDelete(rec.accountID, rec.thread)
+		m.endDormant(rec)
 		return nil
 	}
 	return rec
@@ -162,7 +186,7 @@ func (m *Manager) restoreDormant(rec *dormantSession) {
 	}
 	m.dormantMu.Unlock()
 	if taken {
-		m.queueDelete(rec.accountID, rec.thread)
+		m.endDormant(rec)
 	}
 }
 
@@ -178,7 +202,7 @@ func (m *Manager) expireDormant() {
 	}
 	m.dormantMu.Unlock()
 	for _, rec := range expired {
-		m.queueDelete(rec.accountID, rec.thread)
+		m.endDormant(rec)
 	}
 }
 
@@ -195,7 +219,7 @@ func (m *Manager) dropDormant(accountID string) {
 	}
 	m.dormantMu.Unlock()
 	for _, rec := range dropped {
-		m.queueDelete(rec.accountID, rec.thread)
+		m.endDormant(rec)
 	}
 }
 
@@ -417,7 +441,9 @@ func (c *conversation) sessionState(ctx context.Context, thread string) sessionS
 
 // reattach resumes a dormant session on a new socket with the session's own
 // outpost id: the id is part of the routing prompt, so keeping it keeps Quick's
-// prompt cache warm. The session is verified while the socket dials.
+// prompt cache warm. The session is verified while the socket dials. The
+// record is used up when the reattach succeeds or finds the session gone;
+// after any other failure the caller may restore it.
 func (m *Manager) reattach(ctx context.Context, acct auth.Account, req TurnRequest, rec *dormantSession, stickKey string) (*conversation, Route, error) {
 	route := Route{Path: "reattach", Reason: "dormant", Detail: rec.reason, Thread: rec.thread}
 	checked := make(chan sessionState, 1)
@@ -436,12 +462,15 @@ func (m *Manager) reattach(ctx context.Context, acct auth.Account, req TurnReque
 	}
 	if problem := state.problem(rec.userMsgs); problem != "" {
 		conv.close("reattach_invalid")
+		m.releaseDevice(rec.leased)
 		return nil, route, &staleDormantError{msg: problem}
 	}
 	if err := conv.attachSession(); err != nil {
 		conv.close("attach_failed")
 		return nil, route, err
 	}
+	// The conversation holds the record's device now.
+	m.releaseDevice(rec.leased)
 	conv.userMsgs = state.messages
 	conv.origin = "reattach"
 	conv.stickKey.Store(stickKey)

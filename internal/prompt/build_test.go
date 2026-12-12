@@ -74,7 +74,7 @@ func TestBuildKeepsLenientOptionsAndDirectives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if converted.MaxTokens != DefaultMaxTokens || converted.Choice.Mode != chat.ChoiceAuto {
+	if converted.MaxTokens != 0 || converted.Choice.Mode != chat.ChoiceAuto {
 		t.Fatalf("unexpected defaults: %+v", converted)
 	}
 }

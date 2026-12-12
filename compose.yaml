@@ -1,0 +1,59 @@
+services:
+  quick2api:
+    image: ghcr.io/jinxuans/aws-quick2api:latest
+    build: .
+    container_name: quick2api
+    restart: unless-stopped
+    # SIGTERM gets the full shutdown_grace_sec (default 60 s) plus the flush.
+    stop_grace_period: 90s
+    # The port is published to the host loopback only; put Nginx in front for
+    # HTTPS (README, 生产环境部署指南). Use "18082:18082" to expose it on the LAN:
+    # trusting the gateway is then safe only while the host's nginx is the only
+    # thing that reaches the container through it. Where docker forwards
+    # published ports through a userland proxy (Docker Desktop, rootless
+    # docker), every LAN client arrives from the gateway and could then choose
+    # its address with X-Forwarded-For; rootful docker on Linux keeps each
+    # client's own address.
+    ports:
+      - "127.0.0.1:18082:18082"
+    # config.yaml, accounts/, logs/ and the state files live in ./data on the
+    # host (the container's /data). On Linux, give it to the container user:
+    # sudo chown -R 10001:10001 data
+    volumes:
+      - ./data:/data
+    environment:
+      QUICK2API_LISTEN: 0.0.0.0:18082
+      # The container is upgraded by pulling a new image, not by replacing the
+      # program inside it.
+      QUICK2API_SELF_UPDATE: "false"
+      # Nginx on the host reaches the container from this network's gateway, so
+      # that one address is trusted — not the whole subnet: any container on a
+      # trusted subnet could write its own X-Forwarded-For hop (README,
+      # 反向代理与客户端 IP). The default network is fixed below because compose
+      # does not use docker's `bridge` network: it creates <project>_default
+      # with a subnet from docker's address pools (172.18.0.0/16 or later), so
+      # 172.17.0.0/16 would trust a network this container is not on.
+      QUICK2API_TRUSTED_PROXIES: 127.0.0.1/32,192.168.250.1/32
+      # Set it here or in data/config.yaml; when neither is set the program
+      # generates a password and prints it to stderr (docker compose logs).
+      # QUICK2API_ADMIN_PASSWORD: change-me
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18082/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+# A fixed subnet and gateway, so 192.168.250.1 above is really the peer of host
+# requests. docker's 31 local pools are 172.17–172.31 /16 and 192.168.0.0/16 as
+# /20s; this /24 sits in the last one, reached after ~30 other networks, and is
+# never allocated over an existing network. If `compose up` says "Pool
+# overlaps…", pick a free /24 and change subnet, gateway and
+# QUICK2API_TRUSTED_PROXIES together; check `ip route`: an explicit /24 can
+# shadow a LAN or VPN route.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 192.168.250.0/24
+          gateway: 192.168.250.1

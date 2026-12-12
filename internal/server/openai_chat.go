@@ -158,11 +158,11 @@ func (c *chatStreamSink) Finish(reason string) {
 
 func (c *chatStreamSink) Fail(status int, code, message string) {
 	if !c.out.started {
-		writeOpenAIError(c.out.w, status, code, "api_error", message)
+		writeOpenAIError(c.out.w, status, code, openAIErrorType(status), message)
 		return
 	}
 	body, _ := json.Marshal(map[string]any{
-		"error": map[string]any{"message": message, "type": "api_error", "code": code},
+		"error": map[string]any{"message": message, "type": openAIErrorType(status), "code": code},
 	})
 	c.out.dataRaw(string(body))
 	c.out.done()
@@ -245,13 +245,15 @@ func (c *chatJSONSink) Finish(reason string) {
 }
 
 func (c *chatJSONSink) Fail(status int, code, message string) {
-	writeOpenAIError(c.w, status, code, "api_error", message)
+	writeOpenAIError(c.w, status, code, openAIErrorType(status), message)
 }
 
 func openAIFinishReason(reason string) string {
 	switch reason {
 	case "tool_calls":
 		return "tool_calls"
+	case "length":
+		return "length"
 	case "content_filter":
 		return "content_filter"
 	default:

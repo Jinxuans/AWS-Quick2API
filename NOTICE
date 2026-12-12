@@ -10,9 +10,11 @@ Portions of the Quick cloud conversation transport are ported from QuickWay
 (https://github.com/hnewcity/QuickWay), licensed under the MIT License
 reproduced below. Ported parts include the per-conversation WebSocket with a
 virtual device for caller tool registration and routing, completed-history
-import, history-keyed session reuse, and tool-result delivery:
+import, history-keyed session reuse, tool-result delivery, and the reply
+markup filter with its conversation-marker rules:
 
   internal/chat/chat.go
+  internal/quick/clienttext.go
   internal/quick/conversation.go
   internal/quick/history.go
   internal/quick/reply.go
@@ -44,3 +46,45 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Portions are ported from aws-quick2api
+(https://github.com/kuk-888/aws-quick2api), licensed under the MIT License
+reproduced below: the reassembly of downstream frames Quick splits into
+_chunked_frame parts (its ChunkedFrameAssembler), and the soft-refusal
+patterns with the code-and-quote masking they read through
+(SOFT_REFUSAL_PATTERNS, isLikelySoftRefusal and
+stripCodeAndQuotesForRefusalCheck in src/core/upstream-errors.ts):
+
+  internal/quick/chunks.go
+  internal/quick/refusal.go
+  internal/quick/refusal_patterns.go
+
+--------------------------------------------------------------------------------
+aws-quick2api
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2026 aws-quick2api contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The <artifact> fenced-code rule and the [@hex] citation-bracket rule were
+identified against kuk-888/aws-quick2api's src/core/ui-tag-sanitizer.ts (MIT
+License); the implementation in internal/quick/clienttext.go is independent.

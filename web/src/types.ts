@@ -60,6 +60,8 @@ export interface Account {
   auth_state?: string;
   has_refresh_token: boolean;
   quota?: QuotaInfo;
+  /** Age of the quota reading in seconds; absent when never read. */
+  quota_age_sec?: number;
   cloud_skills?: CloudSkills;
   cloud_skills_restorable?: number;
   cloud_skills_manual?: boolean;
@@ -235,6 +237,24 @@ export interface HourlyBucket {
   output_tokens: number;
 }
 
+export interface ServedMode {
+  mode: string;
+  total: number;
+  majority: string;
+  models: Record<string, number>;
+}
+
+export interface ServedAccountModel {
+  account_id: string;
+  mode: string;
+  model: string;
+}
+
+export interface ServedModels {
+  modes: ServedMode[];
+  accounts: ServedAccountModel[];
+}
+
 export interface Metrics {
   started_at: number;
   /** When the statistics began: first start or last reset; they survive restarts. */
@@ -248,6 +268,18 @@ export interface Metrics {
   recent: RequestRecord[];
 }
 
+export interface Capacity {
+  monthly_units_left: number;
+  burn_per_hour: number;
+  /** History behind the burn rate, capped at 6; below 1 means "not enough data". */
+  burn_window_hours: number;
+  /** null until an hour of history exists or while nothing is burning. */
+  runway_hours: number | null;
+  next_reset_at?: number;
+  next_reset_units: number;
+  accounts_without_reading: number;
+}
+
 export interface StatusInfo {
   version: string;
   commit?: string;
@@ -259,6 +291,8 @@ export interface StatusInfo {
   admin_session: boolean;
   cloud_skills_auto_disable: boolean;
   upstream?: UpstreamHealth;
+  served_models?: ServedModels;
+  capacity?: Capacity;
 }
 
 export interface LogEntry {

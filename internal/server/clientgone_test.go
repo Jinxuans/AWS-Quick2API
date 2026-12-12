@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,5 +101,43 @@ func TestSaturatedPoolQueuesWithoutDialing(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("a request never finished")
 		}
+	}
+}
+
+// REVIEW: a streaming client that has the whole reply and closes the
+// connection before Quick's turn_usage frame is charged nothing: neither its
+// input nor the output it received.
+func TestReviewStreamingClientThatLeavesIsChargedNothing(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	answer := strings.Repeat("Here is the whole answer you asked for. ", 200)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		gatewayFrame(ws, "text_delta", map[string]any{"delta": answer})
+		time.Sleep(300 * time.Millisecond)
+		leave() // the client read everything it wanted
+		time.Sleep(300 * time.Millisecond)
+		gatewayFrame(ws, "turn_usage", map[string]any{"input_tokens": 4000, "output_tokens": 2000, "cost_usd": 0.05})
+		gatewayFrame(ws, "message_complete", map[string]any{"text": answer})
+	}
+	body := `{"model":"quick-opus-5.5","max_tokens":4096,"stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("long prompt ", 500) + `"}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+	request.Header.Set("Authorization", "Bearer sk-test")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	srv.ServeHTTP(recorder, request)
+	received := strings.Count(recorder.Body.String(), "whole answer")
+	_, usage := srv.keys.Lookup("sk-test")
+	status := ""
+	if recent := srv.metrics.Snapshot().Recent; len(recent) > 0 {
+		status = recent[len(recent)-1].Status + " " + strconv.Itoa(recent[len(recent)-1].HTTPStatus)
+	}
+	t.Logf("client received %d copies of the sentence (%d bytes of answer); key charged %d tokens, %d requests; recorded as %q", received, len(answer), usage.Tokens, usage.Requests, status)
+	if received > 0 && usage.Tokens == 0 {
+		t.Fatalf("the client received %d bytes of reply and the key was charged 0 tokens", len(answer))
+	}
+	if received > 0 && !strings.HasPrefix(status, "client_gone 499") {
+		t.Fatalf("a request the client cancelled was recorded as %q, want client_gone 499", status)
 	}
 }

@@ -15,7 +15,7 @@ func frame(kind string, payload map[string]any) inbound {
 // fresh session, instead of leaving the turn to the idle timeout.
 func TestReplyFailsOnAbortedOrTruncatedTurn(t *testing.T) {
 	for _, kind := range []string{"turn_aborted", "stream_truncated", "turn_failed", "session_error", "stream_error"} {
-		tr := newReplyTranslator("smart", "", nil)
+		tr := newReplyTranslator("smart", "", nil, nil, nil)
 		if _, _, err := tr.ingest(frame("text_delta", map[string]any{"delta": "partial"})); err != nil {
 			t.Fatalf("%s: text_delta: %v", kind, err)
 		}
@@ -31,7 +31,7 @@ func TestReplyFailsOnAbortedOrTruncatedTurn(t *testing.T) {
 // started: before that they can only be the tail of the previous turn.
 func TestReplyIgnoresStaleTerminalFrames(t *testing.T) {
 	for _, kind := range []string{"turn_ended", "turn_completed", "chat_complete"} {
-		tr := newReplyTranslator("smart", "", nil)
+		tr := newReplyTranslator("smart", "", nil, nil, nil)
 		if events, done, err := tr.ingest(frame(kind, map[string]any{})); err != nil || done || len(events) != 0 {
 			t.Fatalf("%s before any frame of the turn: events=%v done=%v err=%v, want ignored", kind, events, done, err)
 		}
@@ -45,7 +45,7 @@ func TestReplyIgnoresStaleTerminalFrames(t *testing.T) {
 // A message_complete that expects another message does not end the turn;
 // the next message's snapshot is reconciled against that message alone.
 func TestReplyContinuationKeepsTurnOpen(t *testing.T) {
-	tr := newReplyTranslator("smart", "", nil)
+	tr := newReplyTranslator("smart", "", nil, nil, nil)
 	steps := []inbound{
 		{kind: "message_start", messageID: "m1"},
 		frame("text_delta", map[string]any{"delta": "First."}),
@@ -99,7 +99,7 @@ func TestReplySeparatesTextAroundBuiltInTools(t *testing.T) {
 		frame("text_complete", map[string]any{"text": full}),
 		frame("message_complete", map[string]any{"text": full}),
 	)
-	tr := newReplyTranslator("smart", "", nil)
+	tr := newReplyTranslator("smart", "", nil, nil, nil)
 	var text string
 	done := false
 	for _, step := range steps {
@@ -126,7 +126,7 @@ func TestReplySeparatesTextAroundBuiltInTools(t *testing.T) {
 // visible text still arrive with it.
 func TestReplyHoldsInvisibleOnlyText(t *testing.T) {
 	run := func(deltas ...string) (string, []chat.Block) {
-		tr := newReplyTranslator("smart", "", nil)
+		tr := newReplyTranslator("smart", "", nil, nil, nil)
 		var text, full string
 		for _, delta := range deltas {
 			full += delta

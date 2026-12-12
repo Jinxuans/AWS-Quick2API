@@ -51,6 +51,12 @@ type requestLog struct {
 	frames   int
 	firstOut time.Time
 	thinking int
+	// usageFrames and usageRepeats are the current attempt's turn_usage
+	// frames and, among them, those taken for a repeat; usageMode is how
+	// the others were combined.
+	usageFrames  int
+	usageRepeats int
+	usageMode    string
 
 	completed bool
 	reply     *chat.Message
@@ -190,17 +196,20 @@ func (l *requestLog) attempt(account string, sticky bool, route quick.Route) {
 	l.account = account
 	l.warm = route.Warm
 	l.frames = 0
+	l.usageFrames, l.usageRepeats, l.usageMode = 0, 0, ""
 	l.turn.Attempt(convlog.Attempt{
-		N:          l.attempts,
-		Account:    account,
-		Sticky:     sticky,
-		Path:       route.Path,
-		Reason:     route.Reason,
-		Detail:     route.Detail,
-		Imported:   route.Imported,
-		Thread:     route.Thread,
-		Warm:       route.Warm,
-		SpareAgeMs: route.SpareAge.Milliseconds(),
+		N:           l.attempts,
+		Account:     account,
+		Sticky:      sticky,
+		Path:        route.Path,
+		Reason:      route.Reason,
+		Detail:      route.Detail,
+		Imported:    route.Imported,
+		Thread:      route.Thread,
+		Warm:        route.Warm,
+		SpareAgeMs:  route.SpareAge.Milliseconds(),
+		StagingMode: route.Staging,
+		Cohort:      route.Cohort,
 	})
 }
 
@@ -270,7 +279,7 @@ func (l *requestLog) attemptDone(d retryDirective) {
 	if l == nil {
 		return
 	}
-	end := convlog.AttemptEnd{N: l.attempts, Frames: l.frames, Retry: d.kind}
+	end := convlog.AttemptEnd{N: l.attempts, Frames: l.frames, UsageFrames: l.usageFrames, UsageRepeats: l.usageRepeats, UsageMode: l.usageMode, Retry: d.kind}
 	end.OK = d.kind == "" && d.status == "ok"
 	if !end.OK {
 		end.Error = logError(d.status, d.errMsg)
@@ -300,6 +309,8 @@ func (l *requestLog) observe(event quick.StreamEvent) {
 		}
 	case "sent":
 		l.frames = event.Frames
+	case "turn_usage":
+		l.usageFrames, l.usageRepeats, l.usageMode = event.UsageFrames, event.UsageRepeats, event.UsageMode
 	case "diagnostic":
 		if event.Diag != nil {
 			l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: event.Diag.Event, Detail: event.Diag.Detail})
@@ -337,6 +348,12 @@ func (l *requestLog) streamText(text string) {
 	}
 }
 
+// cutByRequest reports a reply the gateway stopped where its request asked it
+// to end, at a stop sequence or at its output limit: Quick never finished it.
+func cutByRequest(finish string) bool {
+	return finish == "stop_sequence" || finish == "length"
+}
+
 // end writes the reply's shape and turn_end. Only the first call counts, so a
 // deferred end can cover early returns.
 func (l *requestLog) end(ctx context.Context, out turnOutcome) {
@@ -356,14 +373,14 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 		closeReason = "pooled"
 	case l.completed:
 		closeReason = "closed"
-	case out.finish == "stop_sequence":
-		closeReason = "stop_sequence"
+	case cutByRequest(out.finish):
+		closeReason = out.finish
 	case ctx.Err() != nil:
 		closeReason = "client_gone"
 	case l.attempts > 0:
 		closeReason = "turn_failed"
 	}
-	if status == "ok" && !l.completed && out.finish != "stop_sequence" {
+	if status == "ok" && !l.completed && !cutByRequest(out.finish) {
 		// The stream ended without Quick's completion: the client left.
 		status = "incomplete"
 		if ctx.Err() != nil {
@@ -734,7 +751,7 @@ func (s *Server) withRequestLog(next http.HandlerFunc) http.HandlerFunc {
 			HTTP:   recorder.status,
 			Error:  rejectedError(recorder.body),
 			Client: clientName(r),
-			Remote: clientIPForRateLimit(r),
+			Remote: s.clientIP(r),
 		})
 	}
 }

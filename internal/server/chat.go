@@ -47,6 +47,20 @@ const (
 	oversizeDrainTime  = 2 * time.Second
 )
 
+// trailingToolResultIDs names the tool calls the request's last message
+// answers.
+func trailingToolResultIDs(messages []chat.Message) []string {
+	if len(messages) == 0 {
+		return nil
+	}
+	results := messages[len(messages)-1].ResultBlocks()
+	ids := make([]string, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ToolUseID)
+	}
+	return ids
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBody int64, dst any) error {
 	body, err := readBody(w, r, maxBody)
 	if err != nil {
@@ -69,8 +83,9 @@ func writeBodyError(w http.ResponseWriter, err error) {
 // startTurn picks the conversation's account and opens or resumes its session.
 // A recently used account for the same history prefix is preferred while it
 // remains available. On failure it returns the account that failed, so the
-// caller can rotate away from it.
-func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+// caller can rotate away from it. retryRefusal lets the turn fail retryably
+// on a reply that only refuses the client tools (quick.TurnRequest).
+func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, retryRefusal bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
 	prefix := request.Messages
 	if len(prefix) > 0 {
 		prefix = prefix[:len(prefix)-1]
@@ -79,7 +94,38 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 		stickyKey := chat.Key("", target.AgentMode, request.System, prefix)
 		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] {
 			if acct, err := s.store.EnsureAvailable(ctx, accountID); err == nil {
-				return s.turnWithRefresh(ctx, acct, target, request, true, rl)
+				return s.turnWithRefresh(ctx, acct, target, request, true, retryRefusal, rl)
+			}
+		}
+	}
+
+	// A request carrying tool results answers calls a session is waiting for,
+	// and that session is found by its calls (quick.Manager.takePending): the
+	// request has to reach the account holding it, or another account imports
+	// the history instead and the session waits out pending_tool_retire_sec.
+	if ids := trailingToolResultIDs(request.Messages); len(ids) > 0 {
+		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] {
+			if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
+				if s.conf().Debug {
+					log.Printf("[chat] waiting for these tool results: account=%s req=%s", id, requestID(ctx))
+				}
+				return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+			}
+		}
+	}
+
+	// A tool-less conversation goes to the account that served its prompt
+	// last, whose prompt cache still holds it (prompt_affinity_sec), while
+	// that account has a connection free and can serve.
+	if len(request.Tools) == 0 {
+		if id := s.manager.PromptAccount(target.AgentMode, request.System); id != "" && !exclude[id] {
+			if free, _ := s.manager.ConnectionLoad(id); free > 0 {
+				if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
+					if s.conf().Debug {
+						log.Printf("[chat] prompt affinity: account=%s req=%s", id, requestID(ctx))
+					}
+					return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+				}
 			}
 		}
 	}
@@ -92,7 +138,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 			continue
 		}
 		if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
-			return s.turnWithRefresh(ctx, acct, target, request, false, rl)
+			return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
 		}
 	}
 
@@ -108,6 +154,21 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 			busy[status.ID] = true
 		}
 	}
+	// Stagger mode holds unstarted session windows back while a started
+	// account that is still below its stop percentage has a free connection.
+	// When none does, the hold is released by the plain pick below.
+	if reserve := s.store.StaggerReserve(s.manager.ConnectionLoad, time.Now()); len(reserve) > 0 {
+		held := make(map[string]bool, len(busy)+len(reserve))
+		for id := range busy {
+			held[id] = true
+		}
+		for id := range reserve {
+			held[id] = true
+		}
+		if acct, herr := s.store.PickAccountExcluding(ctx, held, s.manager.ConnectionLoad); herr == nil {
+			return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+		}
+	}
 	acct, err := s.store.PickAccountExcluding(ctx, busy, s.manager.ConnectionLoad)
 	if err != nil && len(busy) > len(exclude) {
 		// Only saturated accounts are left. Dialing one costs a user-info
@@ -118,17 +179,21 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 		}
 	}
 	if err != nil {
+		if errors.Is(err, auth.ErrAllCoolingDown) {
+			s.notePoolExhausted(s.store.AccountCount())
+		}
 		return auth.Account{}, nil, err
 	}
-	return s.turnWithRefresh(ctx, acct, target, request, false, rl)
+	return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
 }
 
 // turnWithRefresh retries once after a rejected token.
-func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target models.ResolvedTarget, request chat.Request, sticky bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target models.ResolvedTarget, request chat.Request, sticky, retryRefusal bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
 	req := requestID(ctx)
 	for range 2 {
 		events, route, err := s.manager.Turn(ctx, acct, quick.TurnRequest{
 			RequestID:      req,
+			Customer:       requestKeyHash(ctx),
 			AgentMode:      target.AgentMode,
 			ThinkingEffort: target.ThinkingEffort,
 			SurfaceType:    s.conf().DefaultSurface,
@@ -137,6 +202,9 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			System:         request.System,
 			Directive:      request.Directive,
 			ClaudeIdentity: s.conf().ClaudeIdentity,
+			RedactIdentity: s.conf().RedactAccountIdentity,
+			RetryRefusal:   retryRefusal,
+			SystemPrompt:   s.conf().QuickSystemPrompt,
 			Recap:          sessionRecap(request),
 			Messages:       request.Messages,
 			Tools:          request.Tools,
@@ -273,7 +341,7 @@ func classifyStartError(err error) (int, string) {
 	switch {
 	case errors.As(err, &overflow):
 		return http.StatusBadRequest, "context_length_exceeded"
-	case errors.As(err, &invalid):
+	case errors.As(err, &invalid), quick.IsToolsRejected(err):
 		return http.StatusBadRequest, "invalid_request"
 	case errors.As(err, &authErr):
 		// The client's key is fine; Quick rejected the account's token.

@@ -1,0 +1,32 @@
+# Keep the build context to the source: runtime data, local config, secrets,
+# dependencies and build output never belong in the image.
+.git
+.github
+.gitignore
+.gitattributes
+
+# Binaries (the repository root binary, not the cmd/quick2api package)
+/quick2api
+*.exe
+quick2api-*
+
+# Runtime data and local config/secrets
+/data/
+/tmp/
+/dist/
+/config.yaml
+/config.yml
+/config.json
+*.local.json
+.env
+.env.*
+/logs/
+/accounts/
+
+# Frontend dependencies; internal/webui/assets is committed and embedded
+/web/node_modules/
+
+# Documentation and local notes
+/docs/
+DESIGN.md
+PRODUCT.md

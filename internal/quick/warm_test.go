@@ -277,7 +277,7 @@ func TestWarmSpareGivesWayBeforeAPooledSession(t *testing.T) {
 		t.Fatalf("%d pooled sessions, want 1", pooled)
 	}
 
-	slot, err := manager.reserveSlot(context.Background(), "a1", true, nil)
+	slot, err := manager.reserveSlot(context.Background(), "a1", "", true, nil)
 	if err != nil {
 		t.Fatalf("a dial on a full account failed: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestWarmSpareIsClosedWhenTheAccountIsInvalidated(t *testing.T) {
 func TestWarmSpareWaitsForAFreeConnection(t *testing.T) {
 	_, manager := newWarmSetup(t)
 	manager.SetMaxConnectionsPerAccount(1)
-	busy, err := manager.reserveSlot(context.Background(), "a1", false, nil)
+	busy, err := manager.reserveSlot(context.Background(), "a1", "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

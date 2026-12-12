@@ -88,7 +88,7 @@ func (s *Server) replyCacheKey(opts completionOptions) (string, bool) {
 		opts.target.AgentMode, opts.target.ThinkingEffort, opts.target.CanonicalID,
 		req.Model, req.Effort, req.System, body, strconv.Itoa(req.MaxTokens),
 		strings.Join(opts.stops, "\x00"),
-		boolText(cfg.ClaudeIdentity), cfg.UserLocale, cfg.UserTimezone, cfg.DefaultSurface,
+		boolText(cfg.ClaudeIdentity), boolText(cfg.RedactAccountIdentity), cfg.QuickSystemPrompt, cfg.UserLocale, cfg.UserTimezone, cfg.DefaultSurface,
 	), true
 }
 

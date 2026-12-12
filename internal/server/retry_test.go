@@ -270,6 +270,35 @@ func TestAllAccountsCoolingReturnsRetryAfter(t *testing.T) {
 		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"code":"rate_limit_exceeded"`) {
 			t.Fatalf("stream=%v: expected a 429 rate limit error, got %d %s", stream, w.Code, w.Body.String())
 		}
+		// A pool-wide 429 is not a client mistake: it keeps the api_error type
+		// it reported before context overflows started naming one.
+		if !strings.Contains(w.Body.String(), `"type":"api_error"`) {
+			t.Fatalf("stream=%v: a 429 must stay api_error, got %s", stream, w.Body.String())
+		}
+		secs, err := strconv.Atoi(w.Header().Get("Retry-After"))
+		if err != nil || secs < 85 || secs > 90 {
+			t.Fatalf("stream=%v: expected Retry-After to count down a2's 90s cooldown, got %q", stream, w.Header().Get("Retry-After"))
+		}
+	}
+}
+
+// The Anthropic route reports the same wait in its own error shape, streaming
+// or not, so a Claude Code client backs off instead of retrying blindly.
+func TestAnthropicAllAccountsCoolingReturnsRetryAfter(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
+	srv.store.MarkCooldownWithKind("a1", auth.CooldownMonthlyQuota, 72*time.Hour, "monthly quota exhausted")
+	srv.store.MarkCooldownWithKind("a2", auth.CooldownRateLimited, 90*time.Second, "throttled")
+
+	for _, stream := range []bool{false, true} {
+		body := `{"model":"quick-opus-5.5","max_tokens":64,"messages":[{"role":"user","content":"one"}]}`
+		if stream {
+			body = strings.Replace(body, `{`, `{"stream":true,`, 1)
+		}
+		w := postAPI(srv, "/v1/messages", body)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"type":"rate_limit_error"`) {
+			t.Fatalf("stream=%v: expected a 429 rate limit error, got %d %s", stream, w.Code, w.Body.String())
+		}
 		secs, err := strconv.Atoi(w.Header().Get("Retry-After"))
 		if err != nil || secs < 85 || secs > 90 {
 			t.Fatalf("stream=%v: expected Retry-After to count down a2's 90s cooldown, got %q", stream, w.Header().Get("Retry-After"))
@@ -347,6 +376,48 @@ func TestAnthropicStreamFailsAsEventAfterKeepAlive(t *testing.T) {
 	}
 	if !strings.HasPrefix(body, ": keep-alive") || !strings.Contains(body, "event: error\n") || !strings.Contains(body, `"type":"api_error"`) {
 		t.Fatalf("expected keep-alive then an error event:\n%s", body)
+	}
+}
+
+// Quick refusing a request's tools is tried on one more account, in case the
+// account was the cause. Refused again, the request fails at once as the
+// caller's, a 400 that names the tools, instead of going through every
+// account (one request tried 136 in production).
+func TestRefusedToolsTryOneMoreAccount(t *testing.T) {
+	body := `{"model":"quick-fast","messages":[{"role":"user","content":"hi"}],
+		"tools":[{"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}`
+	for _, tc := range []struct {
+		name    string
+		refused int
+		want    int
+	}{
+		{"refused twice", 1000, http.StatusBadRequest},
+		{"refused once", 1, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newGatewayStub(t)
+			srv := newAccountsServer(t, stub.srv.URL, "a1", "a2", "a3")
+			stub.mu.Lock()
+			stub.refusePuts = tc.refused
+			stub.mu.Unlock()
+			stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+				gatewayFrame(ws, "message_complete", map[string]any{"text": "Hello."})
+			}
+			w := postAPI(srv, "/v1/chat/completions", body)
+			stub.mu.Lock()
+			accounts := map[string]bool{}
+			for _, token := range stub.putTokens {
+				accounts[token] = true
+			}
+			stub.mu.Unlock()
+			if w.Code != tc.want || len(accounts) != 2 {
+				t.Fatalf("got %d after registering on %d accounts, want %d after 2: %s", w.Code, len(accounts), tc.want, w.Body.String())
+			}
+			if tc.want == http.StatusBadRequest && (!strings.Contains(w.Body.String(), `"code":"invalid_request"`) ||
+				!strings.Contains(w.Body.String(), "tool definitions") || strings.Contains(w.Body.String(), "schema is invalid")) {
+				t.Fatalf("expected a neutral 400 invalid_request naming the tools: %s", w.Body.String())
+			}
+		})
 	}
 }
 

@@ -8,12 +8,14 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"quick2api/internal/alerts"
 	"quick2api/internal/apikeys"
 	"quick2api/internal/auth"
 	"quick2api/internal/buildinfo"
@@ -60,6 +62,30 @@ type Server struct {
 	update updateState
 	// replies answers repeated short requests from memory (replycache.go).
 	replies *replycache.Cache
+	// responses keeps recent Responses API turns for previous_response_id and
+	// GET /v1/responses/{id} (responsestore.go).
+	responses *responseStore
+	// prom is the Prometheus exposition state (prometheus.go).
+	prom *promMetrics
+	// alerts is the owner's webhook notifier; nil when alert_webhook_url is
+	// empty. alertMu guards alertSamples and the monitor's state.
+	alerts         *alerts.Notifier
+	alertMu        sync.Mutex
+	alertSamples   []alertSample
+	alertPoolLow   bool
+	alertErrorRate bool
+	// proxyMu caches the parsed trusted_proxies; csrfLogMu rate-limits the
+	// cross-origin rejection log by client IP.
+	proxyMu   sync.Mutex
+	proxyKey  string
+	proxyNets []netip.Prefix
+	csrfLogMu sync.Mutex
+	csrfLog   map[string]time.Time
+	// shutdownCtx is canceled when the signal grace runs out; guarded
+	// requests derive their context from it (shutdown.go).
+	shutdownCtx        context.Context
+	shutdownCancel     context.CancelFunc
+	shutdownCancelling atomic.Bool
 }
 
 // New creates a configured HTTP handler.
@@ -78,13 +104,25 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		probeURL:   "https://api.ipify.org?format=json",
 		skillSweep: newCloudSkillsQueue(),
 		replies:    replycache.New(),
+		responses:  newResponseStore(),
 		configPath: "config.yaml",
+		prom:       newPromMetrics(),
 	}
+	s.alerts = alerts.New(alerts.Config{
+		URL:         cfg.AlertWebhookURL,
+		Kind:        alerts.Kind(cfg.AlertWebhookFormat),
+		MinInterval: time.Duration(cfg.AlertMinIntervalSec) * time.Second,
+		OnSent:      s.prom.countAlert,
+	})
 	s.cfg.Store(&cfg)
 	s.applyReplyCache(cfg)
 	s.update.restart = make(chan struct{})
+	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
 	s.setConcurrency(cfg.MaxConcurrentTurn)
 	store.SetQuotaObserver(s.observeQuota)
+	s.served.onMismatch = func(key, message string, details map[string]any) {
+		s.alerts.NotifyKeyed(key, "served_model_changed", "warning", message, details)
+	}
 	uiHandler := webui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -101,13 +139,25 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/auth/logout", s.handleAdminAuthLogout)
 	s.mux.HandleFunc("/admin/auth/me", s.handleAdminAuthMe)
 	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	// A key's daily requests count turns only (serveCompletion).
+	s.mux.HandleFunc("/v1/key", s.withKeyAuth(s.handleKeyInfo))
 	s.mux.HandleFunc("/v1/models", s.withKeyAuth(s.handleModels))
 	s.mux.HandleFunc("/v1/models/", s.withKeyAuth(s.handleModelGet))
 	s.mux.HandleFunc("/v1/chat/completions", s.withRequestLog(s.withKeyAuth(s.handleChatCompletions)))
 	s.mux.HandleFunc("/v1/messages", s.withRequestLog(s.withKeyAuth(s.handleMessages)))
 	s.mux.HandleFunc("/v1/messages/count_tokens", s.withKeyAuth(s.handleCountTokens))
 	s.mux.HandleFunc("/v1/responses", s.withRequestLog(s.withKeyAuth(s.handleResponses)))
+	s.mux.HandleFunc("/v1/responses/", s.withKeyAuth(s.handleResponseItem))
+	// The masked view may be read with an admin API key; resolving a key for a
+	// copy may not, so the two methods carry different guards on one path.
+	s.mux.HandleFunc("/admin/onboarding", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			s.withAdminAuth(s.handleAdminOnboardingRead)(w, r)
+			return
+		}
+		s.withAdminSession(s.handleAdminOnboardingCopy)(w, r)
+	})
 	s.mux.HandleFunc("/admin/status", s.withAdminAuth(s.handleAdminStatus))
 	s.mux.HandleFunc("/admin/metrics", s.withAdminAuth(s.handleAdminMetrics))
 	s.mux.HandleFunc("/admin/metrics/reset", s.withAdminAuth(s.handleAdminMetricsReset))
@@ -148,6 +198,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/config/reload", s.withAdminAuth(s.handleAdminConfigReload))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
 	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
+	s.mux.HandleFunc("/admin/keys/", s.withAdminAuth(s.handleAdminKeyUsageCSV))
 	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))
 	return s
 }
@@ -176,12 +227,16 @@ func (s *Server) ReloadAccounts() (auth.ReloadResult, error) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/admin") {
+		setConsoleSecurityHeaders(w)
+	}
 	if !strings.HasPrefix(r.URL.Path, "/admin") {
 		origin, ok := s.corsOrigin(r)
 		if ok {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, openai-beta")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Request-Id")
 		}
 		if origin != "*" {
 			// The answer depends on the request's Origin.
@@ -192,14 +247,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		// One id from the first middleware on: auth and body refusals quote it
+		// too, and every response carries it in both conventions.
+		id := newRequestID(r.URL.Path)
+		w.Header().Set("X-Request-Id", id)
+		w.Header().Set("Request-Id", id)
+		r = r.WithContext(withRequestID(r.Context(), id))
+	}
 	// While an update waits to restart, API requests already inside finish and
 	// new ones are turned away (update.go).
 	ok, done := s.admit(r.URL.Path)
 	if !ok {
-		writeRestarting(w)
+		writeRestarting(w, r)
 		return
 	}
 	defer done()
+	if guardedPath(r.URL.Path) {
+		// A shutdown that runs out of grace cancels this context, which
+		// stops the turn and lets the handler write its error frame.
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(s.shutdownCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		r = r.WithContext(ctx)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -232,6 +306,22 @@ func extractBearer(hdr string) string {
 }
 
 const serviceName = "quick2api"
+
+// consoleCSP allows the built console's one external module and stylesheet.
+// The bundle has no inline scripts (internal/webui/assets/index.html); inline
+// style attributes need 'unsafe-inline' in style-src.
+const consoleCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; " +
+	"base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+// setConsoleSecurityHeaders hardens the console and every /admin response.
+func setConsoleSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", consoleCSP)
+}
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	enabled := s.store.AccountCount()
@@ -275,6 +365,8 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		// Accounts are swept in the background; see StartCloudSkillsSweeper.
 		"cloud_skills_auto_disable": s.conf().CloudSkillsAutoDisable,
 		"upstream":                  s.health.Report(),
+		"served_models":             s.served.snapshot(),
+		"capacity":                  s.store.Capacity(time.Now()),
 	}
 	if r.URL.Query().Get("usage") == "1" {
 		usages := map[string]any{}
@@ -590,6 +682,38 @@ func modelCatalogEntry(m models.ModelSpec, created int64) map[string]any {
 	}
 }
 
+// anthropicModels reports whether the caller reads the model list in
+// Anthropic's shape. Claude clients send anthropic-version on every request,
+// including /v1/models, where the two protocols disagree on the object.
+func anthropicModels(r *http.Request) bool {
+	return strings.TrimSpace(r.Header.Get("anthropic-version")) != ""
+}
+
+// anthropicModelCreated is the created_at every catalog model reports. The
+// catalog carries no per-model date, and a value that moved per process would
+// make clients treat an unchanged list as new.
+const anthropicModelCreated = "2025-01-01T00:00:00Z"
+
+// anthropicModelEntry is one model in Anthropic's shape. The tier ID is the
+// ID and the display name says which tier it is, because Quick swaps the
+// Claude model behind a tier without renaming it.
+func anthropicModelEntry(id string) map[string]any {
+	return map[string]any{
+		"type":         "model",
+		"id":           id,
+		"display_name": anthropicDisplayName(id),
+		"created_at":   anthropicModelCreated,
+	}
+}
+
+func anthropicDisplayName(id string) string {
+	rest, ok := strings.CutPrefix(id, "quick-")
+	if !ok || rest == "" {
+		return id
+	}
+	return "Quick " + strings.ToUpper(rest[:1]) + rest[1:]
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET is allowed.")
@@ -600,9 +724,38 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	for _, m := range models.Catalog {
 		data = append(data, modelCatalogEntry(m, now))
 	}
+	data = s.filterModels(r, data)
+	if anthropicModels(r) {
+		writeAnthropicModelList(w, data)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   s.filterModels(r, data),
+		"data":   data,
+	})
+}
+
+// writeAnthropicModelList answers GET /v1/models in Anthropic's shape. The
+// filtering already happened on the OpenAI entries, so only the IDs are left
+// to convert.
+func writeAnthropicModelList(w http.ResponseWriter, data []map[string]any) {
+	list := make([]map[string]any, 0, len(data))
+	for _, entry := range data {
+		id, _ := entry["id"].(string)
+		if id == "" {
+			continue
+		}
+		list = append(list, anthropicModelEntry(id))
+	}
+	var firstID, lastID any
+	if len(list) > 0 {
+		firstID, lastID = list[0]["id"], list[len(list)-1]["id"]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data":     list,
+		"has_more": false,
+		"first_id": firstID,
+		"last_id":  lastID,
 	})
 }
 
@@ -610,10 +763,20 @@ func (s *Server) handleModelGet(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 	resolved, ok := models.Resolve(id, "")
 	if !ok || !s.keyAllowsModel(r, id) {
+		if anthropicModels(r) {
+			// Anthropic names the missing model in the message and uses its
+			// own error type, which clients switch on.
+			writeAnthropicError(w, http.StatusNotFound, "not_found_error", "model: "+id)
+			return
+		}
 		writeOpenAIError(w, http.StatusNotFound, "model_not_found", "invalid_request_error", fmt.Sprintf("Model %q not found.", id))
 		return
 	}
 	spec, _ := models.LookupCatalog(resolved.CanonicalID)
+	if anthropicModels(r) {
+		writeJSON(w, http.StatusOK, anthropicModelEntry(spec.ID))
+		return
+	}
 	writeJSON(w, http.StatusOK, modelCatalogEntry(spec, time.Now().Unix()))
 }
 
@@ -652,6 +815,7 @@ type chatMetrics struct {
 }
 
 func (s *Server) recordChatMetrics(m chatMetrics) {
+	s.prom.observeTurn(m)
 	rec := telemetry.RequestRecord{
 		ID:         m.id,
 		Timestamp:  time.Now().Unix(),
@@ -691,6 +855,14 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		s.health.Record(m.httpStatus, rec.TTFTMs)
 	}
 	s.chargeKey(m.apiKey, int64(rec.TotalTokens))
+	if m.apiKey != "" && (rec.ServedModel != "" || rec.TotalTokens > 0) {
+		model := clientModelName(rec.ServedModel)
+		if model == "" {
+			model = rec.Model
+		}
+		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), model,
+			int64(rec.InputTokens), int64(rec.CacheReadTokens), int64(rec.CacheWriteTokens), int64(rec.OutputTokens))
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +885,9 @@ type openAIUsage struct {
 type promptTokenDetails struct {
 	CachedTokens             int `json:"cached_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// CacheWriteTokens is OpenAI's native cache-write count, next to the
+	// cache_creation_input_tokens new-api and similar platforms already read.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
 func toOpenAIUsage(u *quick.TurnUsage) *openAIUsage {
@@ -732,6 +907,7 @@ func toOpenAIUsage(u *quick.TurnUsage) *openAIUsage {
 		out.PromptTokensDetails = &promptTokenDetails{
 			CachedTokens:             u.CacheReadTokens,
 			CacheCreationInputTokens: u.CacheWriteTokens,
+			CacheWriteTokens:         u.CacheWriteTokens,
 		}
 	}
 	if u.CacheReadTokens > 0 {
@@ -758,4 +934,14 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, errType, message 
 			"code":    code,
 		},
 	})
+}
+
+// openAIErrorType names a 400 invalid_request_error, as OpenAI does for a
+// request it cannot accept (a context overflow); every other status keeps the
+// api_error the sinks reported before.
+func openAIErrorType(status int) string {
+	if status == http.StatusBadRequest {
+		return "invalid_request_error"
+	}
+	return "api_error"
 }

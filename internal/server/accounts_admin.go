@@ -67,15 +67,18 @@ func accountState(st auth.AccountStatus) string {
 type accountRow struct {
 	auth.AccountStatus
 	State string `json:"state"`
+	// Cohort is the account's experiment cohort, "exp" or "ctl"
+	// (experiment_percent).
+	Cohort string `json:"cohort"`
 }
 
-func newAccountRow(st auth.AccountStatus, slim bool) accountRow {
+func (s *Server) newAccountRow(st auth.AccountStatus, slim bool) accountRow {
 	if slim {
 		st.TenantHost = ""
 		st.CloudSkills = nil
 		st.Outposts = nil
 	}
-	return accountRow{AccountStatus: st, State: accountState(st)}
+	return accountRow{AccountStatus: st, State: accountState(st), Cohort: s.manager.Cohort(st.ID)}
 }
 
 // accountFilter selects accounts by free text, state and region. Empty
@@ -156,7 +159,7 @@ func filterFromQuery(r *http.Request) accountFilter {
 }
 
 // selectRows returns the filtered rows in the requested order.
-func selectRows(statuses []auth.AccountStatus, f accountFilter, sortKey string, desc bool, slim bool) ([]accountRow, error) {
+func (s *Server) selectRows(statuses []auth.AccountStatus, f accountFilter, sortKey string, desc bool, slim bool) ([]accountRow, error) {
 	c, err := f.compile()
 	if err != nil {
 		return nil, err
@@ -167,7 +170,7 @@ func selectRows(statuses []auth.AccountStatus, f accountFilter, sortKey string, 
 	}
 	rows := make([]accountRow, 0, len(statuses))
 	for _, st := range statuses {
-		row := newAccountRow(st, slim)
+		row := s.newAccountRow(st, slim)
 		if c.match(row) {
 			rows = append(rows, row)
 		}
@@ -353,7 +356,8 @@ func formatUTC(unix int64) string {
 }
 
 func poolAlerts(sum accountsSummary, preloadMisses int) []poolAlert {
-	var alerts []poolAlert
+	// An empty slice, so a healthy pool encodes "alerts": [] and not null.
+	alerts := []poolAlert{}
 	add := func(a poolAlert) { alerts = append(alerts, a) }
 	avail := sum.States[stateAvailable]
 	live := sum.Total - sum.States[stateDisabled]
@@ -456,7 +460,7 @@ func (s *Server) handleAdminAccountList(w http.ResponseWriter, r *http.Request) 
 	}
 	q := r.URL.Query()
 	statuses := s.store.Statuses()
-	rows, err := selectRows(statuses, filterFromQuery(r), q.Get("sort"), q.Get("order") == "desc", true)
+	rows, err := s.selectRows(statuses, filterFromQuery(r), q.Get("sort"), q.Get("order") == "desc", true)
 	if err != nil {
 		writeBadRequest(w, err)
 		return
@@ -490,7 +494,7 @@ func (s *Server) handleAdminAccountDetail(w http.ResponseWriter, r *http.Request
 	}
 	for _, st := range s.store.Statuses() {
 		if st.ID == id {
-			writeJSON(w, http.StatusOK, map[string]any{"account": newAccountRow(st, false)})
+			writeJSON(w, http.StatusOK, map[string]any{"account": s.newAccountRow(st, false)})
 			return
 		}
 	}

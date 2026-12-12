@@ -2,6 +2,8 @@ package chat
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +86,52 @@ func TestNormalizeKeepsRealText(t *testing.T) {
 	}
 	if got := Normalize([]Message{{Role: "user", Blocks: []Block{text("..."), toolUse("c1")}}}); len(got[0].Blocks) != 2 {
 		t.Fatalf("a user's \"...\" is the user's: %+v", got)
+	}
+}
+
+// toolTurn is a reply calling a tool with id and the client's result for it.
+func toolTurn(id string) []Message {
+	return []Message{
+		{Role: "assistant", Blocks: []Block{toolUse(id)}},
+		{Role: "user", Blocks: []Block{{Type: "tool_result", ToolUseID: id, Content: []Block{text("package a")}}}},
+	}
+}
+
+// A layer in front of the gateway puts an API's prefix in front of the ids
+// Quick gave its calls (production 2026-12-10..12: "toolu_" and the UUID), and
+// some clients drop the hyphens or change the case. The history must key as
+// the session that made the calls, or every turn imports it again; an id that
+// is not a UUID in one of those forms keeps its own identity.
+func TestKeyKnowsAPrefixedQuickToolID(t *testing.T) {
+	const quickID = "0ef1b55e-4fa3-43d1-8659-4efcd42f5bb6"
+	user := Message{Role: "user", Blocks: []Block{text("read a.go")}}
+	pooled := append([]Message{user}, toolTurn(quickID)...)
+	chain := Chain("acct", "smart", "sys", pooled)
+	plain := strings.ReplaceAll(quickID, "-", "")
+	for _, id := range []string{"toolu_" + quickID, "call_" + quickID, "fc_" + quickID, plain, "toolu_" + plain, strings.ToUpper(quickID), "toolu_" + strings.ToUpper(plain)} {
+		sent := append([]Message{user}, toolTurn(id)...)
+		if Key("acct", "smart", "sys", sent) != Key("acct", "smart", "sys", pooled) {
+			t.Fatalf("%s must key as %s", id, quickID)
+		}
+		if !slices.Equal(Chain("acct", "smart", "sys", sent), chain) {
+			t.Fatalf("%s must chain as %s", id, quickID)
+		}
+	}
+	for id, bare := range map[string]string{
+		"toolu_01A09q90qw90lq917835lq9":                  "01A09q90qw90lq917835lq9",
+		"call_abc123":                                    "abc123",
+		"tooluse_" + quickID:                             quickID,
+		"toolu_" + quickID[:35]:                          quickID[:35],
+		"toolu_" + strings.Replace(quickID, "-", "", 1):  strings.Replace(quickID, "-", "", 1),
+		"toolu_" + strings.ReplaceAll(quickID, "-", "x"): strings.ReplaceAll(quickID, "-", "x"),
+	} {
+		if ToolID(id) != id {
+			t.Fatalf("ToolID(%q) = %q, want it unchanged", id, ToolID(id))
+		}
+		sent := append([]Message{user}, toolTurn(id)...)
+		other := append([]Message{user}, toolTurn(bare)...)
+		if Key("acct", "smart", "sys", sent) == Key("acct", "smart", "sys", other) {
+			t.Fatalf("%s must not key as %s", id, bare)
+		}
 	}
 }

@@ -94,8 +94,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCountTokens estimates Anthropic's CountTokens operation. Quick's
-// inspected proxy has no CountTokens endpoint, so the estimate is deliberately
-// conservative and flagged in a header.
+// inspected proxy has no CountTokens endpoint, so the estimate prices the
+// content the model will read (tokencount.go) and is flagged in a header.
 func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Only POST is allowed.")
@@ -106,10 +106,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicBodyError(w, err)
 		return
 	}
-	tokens := (len(body) + 2) / 3
-	if tokens < 1 {
-		tokens = 1
-	}
+	tokens := estimateInputTokens(body)
 	w.Header().Set("x-quick2api-token-count", "estimated")
 	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": tokens})
 }
@@ -947,6 +944,8 @@ func anthropicStopReason(reason string) string {
 		return "tool_use"
 	case "stop_sequence":
 		return "stop_sequence"
+	case "length":
+		return "max_tokens"
 	case "content_filter":
 		return "refusal"
 	default:

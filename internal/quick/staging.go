@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"quick2api/internal/chat"
 	"quick2api/internal/prompts"
 )
 
@@ -28,10 +29,38 @@ const (
 // ContextOverflowError indicates a prompt exceeds the gateway's safe multi-turn staging cap.
 type ContextOverflowError struct {
 	Msg string
+	// Tokens is the estimated token count of the request and Limit the
+	// staging ceiling it exceeded, in the same unit. The HTTP layer words
+	// each protocol's error from these, so it never parses Msg.
+	Tokens int
+	Limit  int
 }
 
 func (e *ContextOverflowError) Error() string {
 	return e.Msg
+}
+
+// bytesPerToken estimates tokens from the UTF-8 byte counts staging measures
+// its frames in. A frame is JSON carrying English instructions, tool schemas
+// and the conversation; about four bytes per token is the usual estimate for
+// that mix (Anthropic's tokenizer averages a little over three). Using one
+// rate for the request and for the limit keeps the two comparable.
+const bytesPerToken = 4
+
+// contextOverflow builds the error for a request staging cannot carry. request
+// and limit are byte counts from the same measurement: the request's inner
+// frame size against the frame budget it overflowed.
+func contextOverflow(msg string, request, limit int) *ContextOverflowError {
+	maxTokens := (limit + bytesPerToken - 1) / bytesPerToken
+	tokens := (request + bytesPerToken - 1) / bytesPerToken
+	if tokens <= maxTokens {
+		// The request overflowed staging, so it is over the limit even when
+		// the one-frame byte estimate lands just under the raw frame budget:
+		// every staged frame spends part of its budget on its own header and
+		// directive, which the single-frame measurement cannot see.
+		tokens = maxTokens + 1
+	}
+	return &ContextOverflowError{Msg: msg, Tokens: tokens, Limit: maxTokens}
 }
 
 type stagedTurn struct {
@@ -84,6 +113,16 @@ func measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, cu
 	return len(b), nil
 }
 
+// systemPromptBytes is what a system_prompt field adds to a user_message
+// frame, which the frame template leaves out.
+func systemPromptBytes(prompt string) int {
+	if prompt == "" {
+		return 0
+	}
+	encoded, _ := MarshalAIDPInner(prompt)
+	return len(`,"system_prompt":`) + len(encoded)
+}
+
 // PlanTurnFrames decides whether req fits inside a single Quick user_message frame
 // (<= maxInnerBytes) or must be staged across multiple sequential turns on the same
 // thread_id so SNCS never rejects it with FrameTooLarge.
@@ -91,6 +130,9 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	if maxInnerBytes <= 0 {
 		maxInnerBytes = MaxInnerUserMessageBytes
 	}
+	// stagedByteLimit is the frame budget a request may fill across every
+	// staging turn; overflowing it is the context-length failure clients see.
+	stagedByteLimit := maxInnerBytes * MaxStagedTurns
 	singleSize, err := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, req.Text, req.Attachments)
 	if err != nil {
 		return nil, 0, err
@@ -127,7 +169,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			return nil, singleSize, aerr
 		}
 		if attOverhead > maxInnerBytes {
-			return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("request attachments exceed Amazon Quick's %d-byte frame limit (%d bytes)", maxInnerBytes, attOverhead)}
+			return nil, singleSize, contextOverflow(fmt.Sprintf("request attachments exceed Amazon Quick's %d-byte frame limit (%d bytes)", maxInnerBytes, attOverhead), attOverhead, maxInnerBytes)
 		}
 	}
 	keepCustomPromptInline := false
@@ -183,7 +225,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			return nil, singleSize, err
 		}
 		if finalOverhead+MinFinalTextHeadroom > maxInnerBytes {
-			return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("request metadata exceed Amazon Quick's %d-byte frame limit (%d bytes)", maxInnerBytes, finalOverhead)}
+			return nil, singleSize, contextOverflow(fmt.Sprintf("request metadata exceed Amazon Quick's %d-byte frame limit (%d bytes)", maxInnerBytes, finalOverhead), finalOverhead, maxInnerBytes)
 		}
 	}
 
@@ -233,20 +275,20 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 					// Attachments nearly filled Turn 0 on their own; give them a dedicated first part.
 					parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 					if len(parts) >= MaxStagedTurns {
-						return &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
+						return contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns), singleSize, stagedByteLimit)
 					}
 					continue
 				}
-				return &ContextOverflowError{Msg: "unable to fit prompt chunk within Amazon Quick frame size limit"}
+				return contextOverflow("unable to fit prompt chunk within Amazon Quick frame size limit", singleSize, stagedByteLimit)
 			}
 			cut := preferNewlineCut(rem, best)
 			if cut <= 0 {
-				return &ContextOverflowError{Msg: "unable to advance prompt chunk split within frame size limit"}
+				return contextOverflow("unable to advance prompt chunk split within frame size limit", singleSize, stagedByteLimit)
 			}
 			parts = append(parts, rawPart{kind: kind, body: rem[:cut]})
 			rem = rem[cut:]
 			if len(parts) >= MaxStagedTurns {
-				return &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
+				return contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns), singleSize, stagedByteLimit)
 			}
 		}
 		return nil
@@ -305,11 +347,11 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				if len(curAtts) > 0 {
 					parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 					if len(parts) >= MaxStagedTurns {
-						return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
+						return nil, singleSize, contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns), singleSize, stagedByteLimit)
 					}
 					continue
 				}
-				return nil, singleSize, &ContextOverflowError{Msg: "unable to fit conversation chunk within Amazon Quick frame size limit"}
+				return nil, singleSize, contextOverflow("unable to fit conversation chunk within Amazon Quick frame size limit", singleSize, stagedByteLimit)
 			}
 			var cut int
 			if best == len(rem) {
@@ -345,18 +387,18 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				cut = preferNewlineCut(rem, best)
 			}
 			if cut <= 0 {
-				return nil, singleSize, &ContextOverflowError{Msg: "unable to advance staged conversation split within frame size limit"}
+				return nil, singleSize, contextOverflow("unable to advance staged conversation split within frame size limit", singleSize, stagedByteLimit)
 			}
 			parts = append(parts, rawPart{kind: "conversation", body: rem[:cut]})
 			rem = rem[cut:]
 			if len(parts) >= MaxStagedTurns {
-				return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns)}
+				return nil, singleSize, contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns), singleSize, stagedByteLimit)
 			}
 		}
 	}
 
 	if len(parts) > MaxStagedTurns {
-		return nil, singleSize, &ContextOverflowError{Msg: fmt.Sprintf("prompt is too large (%d bytes; requires %d staged parts, limit is %d)", singleSize, len(parts), MaxStagedTurns)}
+		return nil, singleSize, contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; requires %d staged parts, limit is %d)", singleSize, len(parts), MaxStagedTurns), singleSize, stagedByteLimit)
 	}
 
 	total := len(parts)
@@ -389,6 +431,54 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		}
 	}
 	return turns, singleSize, nil
+}
+
+// SetStagingImport sets how a fresh session (path new or import) delivers a
+// message too large for one frame: on (staging_mode import), its earlier
+// parts are imported with the history (stagedHistory); off (staging_mode
+// frames, the default), every part is a user message the model acknowledges.
+func (m *Manager) SetStagingImport(on bool) {
+	m.stagingImport.Store(on)
+}
+
+// StagingImport reports whether a fresh session's oversized message imports
+// its earlier parts with the history instead of sending them as user turns.
+func (m *Manager) StagingImport() bool {
+	return m.stagingImport.Load()
+}
+
+// stagedHistory is the history a fresh session imports for its first turn.
+// With staging import on, a message too large for one frame puts its earlier
+// parts there, each answered with the acknowledgement the model gives in
+// frames mode, as Quick's history alternates user and assistant turns, and
+// keeps the last part, which carries the turn's system prompt, routing and
+// identity text as in frames mode, for the one user message sendTurn sends.
+// Attachments cannot be imported, and after imported tool results the parts
+// would follow a user turn; such a message, like one that does not fit at
+// all, is sent in frames as before, and so is every message of an account in
+// the control cohort (cohort.go).
+func (c *conversation) stagedHistory(req TurnRequest, imported []chat.Message, last chat.Message, importedResults bool) []chat.Message {
+	if !c.mgr.stagingImport.Load() || !c.mgr.experimental(c.acct.ID) || importedResults {
+		return imported
+	}
+	text, images := turnText(req, last, false)
+	if len(images) > 0 {
+		return imported
+	}
+	turns, err := c.planTurn(req, text, nil)
+	if err != nil || len(turns) == 1 {
+		return imported
+	}
+	history := make([]chat.Message, 0, len(imported)+2*(len(turns)-1))
+	history = append(history, imported...)
+	for _, turn := range turns[:len(turns)-1] {
+		history = append(history,
+			chat.Message{Role: "user", Blocks: []chat.Block{{Type: "text", Text: turn.Text}}},
+			chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: prompts.StagedPartAck}}})
+	}
+	c.finalPart = &turns[len(turns)-1]
+	c.partsImported = len(turns) - 1
+	return history
 }
 
 // splitSuffixForInlineCP packs the largest UTF-8/newline-aligned suffix of body into

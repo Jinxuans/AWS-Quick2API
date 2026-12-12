@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -62,6 +64,7 @@ func (t *slotToken) release() {
 	}
 	close(m.slotFreed)
 	m.slotFreed = make(chan struct{})
+	m.wakeForLocked(t.accountID, time.Now())
 }
 
 // markClosing counts the slot as about to be freed, so callers waiting for a
@@ -88,28 +91,259 @@ func (m *Manager) SetMaxConnectionsPerAccount(limit int) {
 	m.slotMu.Unlock()
 }
 
-// SlotFreed returns a channel closed the next time any account frees a
-// connection.
-func (m *Manager) SlotFreed() <-chan struct{} {
-	m.slotMu.Lock()
-	defer m.slotMu.Unlock()
-	return m.slotFreed
+// Requests that wait for a connection get one in arrival order. A request
+// that found no account with a free connection joins the queue
+// (QueueForConnection), naming the accounts it failed on for another reason,
+// which it does not try again. A waiting request comes first on every other
+// account (waiter.blocks): there, another request, waiting behind it or new,
+// finds the account full and queues behind it, and a free connection is
+// offered to it instead (wakeForLocked). The accounts it does not try are
+// left to the requests behind it, and so is everything once it was offered a
+// connection and took none within wakeGrace. One queue for all accounts keeps
+// the order on each account and across them. A pooled session needs no new
+// connection and is never held up by the queue.
+
+// wakeGrace is how long a request offered a free connection has to take it
+// before the next request may: a woken request that is held up, or no longer
+// listens, must not stall the queue until it gives up.
+const wakeGrace = 500 * time.Millisecond
+
+// waiter is a request in the connection queue; its fields are guarded by
+// Manager.slotMu.
+type waiter struct {
+	id   string
+	wake chan struct{}
+	// exclude names the accounts the request does not try: it failed there
+	// for a reason other than a full account.
+	exclude map[string]bool
+	// offered is when a free connection was last offered to it
+	// (wakeForLocked); zero while it waits for one.
+	offered time.Time
 }
 
-// Saturated reports an account with no free connection and no idle session
-// to retire for one: a new conversation there would have to wait.
+// holds reports that w holds back the requests behind it: it waits for a
+// connection, or the one it was offered is still within its grace.
+func (w *waiter) holds(now time.Time) bool {
+	return w.offered.IsZero() || now.Sub(w.offered) < wakeGrace
+}
+
+// blocks reports that w comes first for a connection of the account.
+func (w *waiter) blocks(accountID string, now time.Time) bool {
+	return !w.exclude[accountID] && w.holds(now)
+}
+
+// nudge wakes w to look for a connection.
+func (w *waiter) nudge() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// QueueForConnection puts the request at the back of the queue, unless it is
+// already in it, and returns the channel that wakes it: when a connection it
+// may take frees, when a request finds one free that it comes first for, or
+// when the request before it leaves the head of the queue. exclude names the
+// accounts it does not try; their free connections go to the next request.
+func (m *Manager) QueueForConnection(requestID string, exclude map[string]bool) <-chan struct{} {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	w := m.waiterLocked(requestID)
+	if w == nil {
+		w = &waiter{id: requestID, wake: make(chan struct{}, 1)}
+		m.waiting = append(m.waiting, w)
+	}
+	w.exclude = maps.Clone(exclude)
+	w.offered = time.Time{}
+	now := time.Now()
+	for accountID := range w.exclude {
+		if s := m.slotsLocked(accountID); s.live < m.capLocked(s, now) {
+			m.wakeForLocked(accountID, now)
+		}
+	}
+	return w.wake
+}
+
+// MayTakeConnection reports an account the request tries where no request
+// waiting ahead of it comes first: while it is false, every account is full
+// for the request.
+func (m *Manager) MayTakeConnection(requestID string) bool {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	now := time.Now()
+	var self *waiter
+	var ahead []*waiter // the requests ahead that hold back the others
+	for _, w := range m.waiting {
+		if w.id == requestID {
+			self = w
+			break
+		}
+		if w.holds(now) {
+			ahead = append(ahead, w)
+		}
+	}
+	if len(ahead) == 0 {
+		return true
+	}
+	// An account is left to the request when every one of them excludes it.
+	for accountID := range ahead[0].exclude {
+		if self != nil && self.exclude[accountID] {
+			continue
+		}
+		if !slices.ContainsFunc(ahead[1:], func(w *waiter) bool { return w.blocks(accountID, now) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// queuedAhead reports a request waiting ahead of requestID that comes first
+// for a connection of the account.
+func (m *Manager) queuedAhead(requestID, accountID string) bool {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	return m.queuedAheadLocked(requestID, accountID, time.Now())
+}
+
+func (m *Manager) queuedAheadLocked(requestID, accountID string, now time.Time) bool {
+	for _, w := range m.waiting {
+		if w.id == requestID {
+			return false
+		}
+		if w.blocks(accountID, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) waiterLocked(requestID string) *waiter {
+	for _, w := range m.waiting {
+		if w.id == requestID {
+			return w
+		}
+	}
+	return nil
+}
+
+// LeaveConnectionQueue takes the request out of the queue once it has a
+// session, gave up or ended; the request behind it is woken if it was at
+// the head.
+func (m *Manager) LeaveConnectionQueue(requestID string) {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	m.leaveQueueLocked(requestID)
+}
+
+func (m *Manager) leaveQueueLocked(requestID string) {
+	index := slices.IndexFunc(m.waiting, func(w *waiter) bool { return w.id == requestID })
+	if index < 0 {
+		return
+	}
+	m.waiting = slices.Delete(m.waiting, index, index+1)
+	if index == 0 && len(m.waiting) > 0 {
+		m.waiting[0].nudge()
+	}
+}
+
+// wakeFor offers a free connection of the account to the request that comes
+// first for it.
+func (m *Manager) wakeFor(accountID string) {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	m.wakeForLocked(accountID, time.Now())
+}
+
+// wakeForLocked offers a free connection of the account to the first waiting
+// request that tries the account and was not offered one, unless a request
+// ahead of it was offered one within its grace and still looks. A request
+// that neither takes the connection nor queues again within wakeGrace passes
+// it on (passOn).
+func (m *Manager) wakeForLocked(accountID string, now time.Time) {
+	for _, w := range m.waiting {
+		switch {
+		case w.exclude[accountID]:
+		case w.offered.IsZero():
+			w.offered = now
+			w.nudge()
+			time.AfterFunc(wakeGrace, func() { m.passOn(accountID, w, now) })
+			return
+		case w.holds(now):
+			return
+		}
+	}
+}
+
+// passOn offers the account's free connection to the next request when w,
+// offered one at offered, is still in the queue and has not queued again.
+func (m *Manager) passOn(accountID string, w *waiter, offered time.Time) {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	if !w.offered.Equal(offered) || m.waiterLocked(w.id) != w {
+		return
+	}
+	now := time.Now()
+	if s := m.slotsLocked(accountID); s.live < m.capLocked(s, now) {
+		m.wakeForLocked(accountID, now)
+	}
+}
+
+// Saturated reports an account with no free connection and no session to
+// retire for one (retirable): a new conversation there would have to wait.
 func (m *Manager) Saturated(accountID string) bool {
 	if m.freeSlots(accountID) > 0 {
 		return false
 	}
+	now := time.Now()
 	m.sessionsMu.Lock()
 	defer m.sessionsMu.Unlock()
 	for _, entry := range m.sessions {
-		if entry.accountID == accountID && entry.evictable {
+		if entry.accountID == accountID && m.retirable(entry, now) {
 			return false
 		}
 	}
 	return true
+}
+
+// defaultPendingRetire is how long a session waits for tool results before
+// its connection may go to another conversation: production 12-10..12
+// (analysis T96/T97), 99.60% of the results that come back come within 240 s.
+const defaultPendingRetire = 240 * time.Second
+
+// SetPendingToolRetire sets how long a session waits for tool results before
+// it may be retired when its account needs the connection; <= 0 never.
+func (m *Manager) SetPendingToolRetire(after time.Duration) {
+	m.pendingRetire.Store(int64(max(after, 0)))
+}
+
+// PendingToolRetire reports how long a session waits for tool results before
+// it may be retired for its connection; 0 means never.
+func (m *Manager) PendingToolRetire() time.Duration {
+	return time.Duration(m.pendingRetire.Load())
+}
+
+// retirable reports a pooled session that may be retired for its
+// connection: an idle one, or one that has waited for tool results longer
+// than SetPendingToolRetire allows.
+func (m *Manager) retirable(e *sessionEntry, now time.Time) bool {
+	if !e.waiting() {
+		return true
+	}
+	after := time.Duration(m.pendingRetire.Load())
+	return after > 0 && now.Sub(e.lastUsed) > after
+}
+
+// retireOrder ranks retirable sessions, the first to go first: one that waited
+// that long for tool results almost never gets them, a one-shot one is rarely
+// continued, and the rest go least recently used first.
+func retireOrder(e *sessionEntry) int {
+	switch {
+	case e.waiting():
+		return 0
+	case e.oneShot:
+		return 1
+	}
+	return 2
 }
 
 func (m *Manager) slotsLocked(accountID string) *accountSlots {
@@ -122,14 +356,19 @@ func (m *Manager) slotsLocked(accountID string) *accountSlots {
 }
 
 func (m *Manager) capLocked(s *accountSlots, now time.Time) int {
-	limit := m.maxConns
-	if limit <= 0 {
-		limit = defaultMaxConnections
-	}
+	limit := m.connectionMaxLocked()
 	if now.Before(s.capUntil) && s.capped < limit {
 		return s.capped
 	}
 	return limit
+}
+
+// connectionMaxLocked is the configured number of connections per account.
+func (m *Manager) connectionMaxLocked() int {
+	if m.maxConns <= 0 {
+		return defaultMaxConnections
+	}
+	return m.maxConns
 }
 
 // freeSlots counts the account's connections that are free or being freed.
@@ -150,22 +389,34 @@ func (m *Manager) ConnectionLoad(accountID string) (free, capacity int) {
 	return capacity - s.live + s.closing + m.warm.spareFree(accountID), capacity
 }
 
-// reserveSlot takes a connection slot of the account. A full account retires
-// one idle pooled session at a time and waits for its slot, unless evict is
-// false. held, when set, runs under the slot lock as the slot is taken, so
-// that nothing sees the slot taken but not yet marked.
-func (m *Manager) reserveSlot(ctx context.Context, accountID string, evict bool, held func()) (*slotToken, error) {
+// reserveSlot takes a connection slot of the account for the request. A full
+// account retires one idle pooled session at a time and waits for its slot,
+// unless evict is false. held, when set, runs under the slot lock as the slot
+// is taken, so that nothing sees the slot taken but not yet marked. While a
+// request waiting ahead of this one comes first for the account, the account
+// is full for it, and a free slot is offered to that request instead.
+func (m *Manager) reserveSlot(ctx context.Context, accountID, requestID string, evict bool, held func()) (*slotToken, error) {
 	timer := time.NewTimer(slotWait)
 	defer timer.Stop()
 	for {
 		m.slotMu.Lock()
 		s := m.slotsLocked(accountID)
-		limit := m.capLocked(s, time.Now())
+		now := time.Now()
+		limit := m.capLocked(s, now)
+		if m.queuedAheadLocked(requestID, accountID, now) {
+			if s.live < limit {
+				m.wakeForLocked(accountID, now)
+			}
+			m.slotMu.Unlock()
+			return nil, connectionLimit(fmt.Sprintf("requests waiting for a Quick connection of account %s come first", accountID))
+		}
 		if s.live < limit {
 			s.live++
 			if held != nil {
 				held()
 			}
+			// A request that waited for its connection leaves the queue.
+			m.leaveQueueLocked(requestID)
 			m.slotMu.Unlock()
 			return &slotToken{mgr: m, accountID: accountID}, nil
 		}
@@ -235,19 +486,19 @@ func (m *Manager) slotAccounts() []string {
 	return ids
 }
 
-// retireIdle takes the least valuable idle pooled session of the account out
-// of the pool and retires it: one-shot sessions first, then the least recently
-// used. Sessions waiting for tool results are never chosen.
+// retireIdle takes the least valuable retirable session of the account out of
+// the pool and retires it (retireOrder).
 func (m *Manager) retireIdle(accountID, reason string) bool {
+	now := time.Now()
 	m.sessionsMu.Lock()
 	var victim *sessionEntry
 	victimKey := ""
 	for key, entry := range m.sessions {
-		if entry.accountID != accountID || !entry.evictable {
+		if entry.accountID != accountID || !m.retirable(entry, now) {
 			continue
 		}
-		if victim == nil || (entry.oneShot && !victim.oneShot) ||
-			(entry.oneShot == victim.oneShot && entry.lastUsed.Before(victim.lastUsed)) {
+		if victim == nil || retireOrder(entry) < retireOrder(victim) ||
+			retireOrder(entry) == retireOrder(victim) && entry.lastUsed.Before(victim.lastUsed) {
 			victim, victimKey = entry, key
 		}
 	}

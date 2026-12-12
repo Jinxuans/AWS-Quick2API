@@ -103,6 +103,10 @@ type Request struct {
 	Messages  []Message
 	Tools     []Tool
 	Choice    ToolChoice
+	// MaxTokens is the output limit the request set (max_tokens,
+	// max_completion_tokens or max_output_tokens), 0 when it set none.
+	// Quick ignores it; the gateway cuts a reply there with
+	// enforce_max_tokens.
 	MaxTokens int
 	Effort    string
 	Images    []Image
@@ -279,7 +283,7 @@ func canonical(messages []Message) []any {
 				blocks = append(blocks, map[string]any{"type": "text", "text": block.Text})
 			case "tool_use":
 				blocks = append(blocks, map[string]any{
-					"type": "tool_use", "id": block.ID, "name": block.Name,
+					"type": "tool_use", "id": ToolID(block.ID), "name": block.Name,
 					"input": rawObject(block.Input),
 				})
 			case "tool_result":
@@ -292,7 +296,7 @@ func canonical(messages []Message) []any {
 					content = append(content, map[string]any{"type": "text", "text": part.Text})
 				}
 				blocks = append(blocks, map[string]any{
-					"type": "tool_result", "tool_use_id": block.ToolUseID,
+					"type": "tool_result", "tool_use_id": ToolID(block.ToolUseID),
 					"is_error": block.IsError, "content": content,
 				})
 			case "image":
@@ -302,6 +306,56 @@ func canonical(messages []Message) []any {
 		out = append(out, map[string]any{"role": message.Role, "blocks": blocks})
 	}
 	return out
+}
+
+// toolIDPrefixes are the tool call id prefixes of Anthropic ("toolu_"), Chat
+// Completions ("call_") and Responses ("fc_"). Something in front of the
+// gateway puts one in front of the ids it returned: in production on
+// 2026-12-10..12, clients (claude-code, node, Codex Desktop) sent back 2,468
+// ids that were "toolu_" and a UUID this gateway produced, and each of those
+// conversations imported its history again on every turn.
+var toolIDPrefixes = []string{"toolu_", "call_", "fc_"}
+
+// ToolID is the id a tool call is known by in a conversation key and when a
+// result is matched to its call. Quick names its calls with lowercase UUIDs,
+// and clients send some back changed: under one of toolIDPrefixes, without
+// their hyphens (11 a day in production), in upper case. A UUID in any of
+// those forms is the call it names, written as Quick writes it; any other id
+// is its own.
+func ToolID(id string) string {
+	for _, prefix := range toolIDPrefixes {
+		if rest, ok := strings.CutPrefix(id, prefix); ok {
+			if uuid, ok := canonicalUUID(rest); ok {
+				return uuid
+			}
+		}
+	}
+	if uuid, ok := canonicalUUID(id); ok {
+		return uuid
+	}
+	return id
+}
+
+// canonicalUUID writes s, a UUID in either case with or without its hyphens,
+// in the lowercase 8-4-4-4-12 form.
+func canonicalUUID(s string) (string, bool) {
+	hexDigits := s
+	if len(s) == 36 {
+		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+			return "", false
+		}
+		hexDigits = s[:8] + s[9:13] + s[14:18] + s[19:23] + s[24:]
+	}
+	if len(hexDigits) != 32 {
+		return "", false
+	}
+	for i := range len(hexDigits) {
+		if c := hexDigits[i]; !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return "", false
+		}
+	}
+	h := strings.ToLower(hexDigits)
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:], true
 }
 
 func rawObject(raw json.RawMessage) any {

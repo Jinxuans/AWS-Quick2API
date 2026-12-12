@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"quick2api/internal/tempfiles"
 )
 
 // The session state file lets a restarted gateway resume the cloud sessions
@@ -40,12 +42,15 @@ type savedState struct {
 }
 
 type dormantState struct {
-	Key      string    `json:"key"`
-	StickKey string    `json:"stick_key,omitempty"`
-	Account  string    `json:"account"`
-	Thread   string    `json:"thread"`
-	Outpost  string    `json:"outpost"`
-	Working  string    `json:"working"`
+	Key      string `json:"key"`
+	StickKey string `json:"stick_key,omitempty"`
+	Account  string `json:"account"`
+	Thread   string `json:"thread"`
+	Outpost  string `json:"outpost"`
+	Working  string `json:"working"`
+	// Device is the device's display name; files written before it existed
+	// name the device after the thread.
+	Device   string    `json:"device,omitempty"`
 	UserMsgs int       `json:"user_msgs"`
 	Since    time.Time `json:"since"`
 }
@@ -64,6 +69,7 @@ func (m *Manager) EnableSessionState(path string) (restored, deletes int, err er
 	if path == "" {
 		return 0, 0, nil
 	}
+	_, _ = tempfiles.Sweep(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp", tempfiles.StaleAge)
 	data, readErr := os.ReadFile(path)
 	switch {
 	case errors.Is(readErr, os.ErrNotExist):
@@ -163,6 +169,7 @@ func (m *Manager) snapshotState() savedState {
 			Thread:   c.rootThread(),
 			Outpost:  c.outpost,
 			Working:  c.working,
+			Device:   c.deviceName,
 			UserMsgs: c.userMsgs,
 			Since:    entry.lastUsed,
 		})
@@ -188,6 +195,7 @@ func (m *Manager) snapshotState() savedState {
 			Thread:   rec.thread,
 			Outpost:  rec.outpost,
 			Working:  rec.working,
+			Device:   rec.device,
 			UserMsgs: rec.userMsgs,
 			Since:    rec.since,
 		})
@@ -239,6 +247,10 @@ func (m *Manager) restoreState(state savedState, now time.Time) (restored, delet
 			}
 			continue
 		}
+		device := d.Device
+		if device == "" {
+			device = outpostName(d.Thread)
+		}
 		m.dormantMu.Lock()
 		m.dormant[d.Key] = &dormantSession{
 			key:       d.Key,
@@ -247,6 +259,7 @@ func (m *Manager) restoreState(state savedState, now time.Time) (restored, delet
 			thread:    d.Thread,
 			outpost:   d.Outpost,
 			working:   d.Working,
+			device:    device,
 			userMsgs:  d.UserMsgs,
 			reason:    "restart",
 			since:     d.Since,

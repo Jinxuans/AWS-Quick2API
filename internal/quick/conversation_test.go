@@ -10,16 +10,19 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
+	"quick2api/internal/prompts"
 )
 
 // mockGateway speaks the same AIDP framing as Quick's cloud gateway and
@@ -36,9 +39,11 @@ type mockGateway struct {
 	userMessages []map[string]any
 	toolResults  []map[string]any
 	permissions  []map[string]any // every tool_approval / permission_denied frame
+	approvals    []map[string]any // payload of every approval_decision
 	stops        []map[string]any
 	pings        int
 	uploads      []string // name of every upload-attachment
+	userInfos    int      // user-info requests
 
 	// Session store: user messages per cloud session, like Quick's
 	// message_count. A session exists once created, attached or written to.
@@ -57,6 +62,11 @@ type mockGateway struct {
 	failUnregisters int
 	// cutPuts: next putOutpost responses whose body stops partway.
 	cutPuts int
+	// putStatus answers the next putOutpost with that HTTP status and an
+	// error body; refuseInnerPuts answers the next ones 200 with a 400
+	// operation status inside.
+	putStatus       int
+	refuseInnerPuts int
 
 	// devices are the account's device records as listOutposts answers
 	// them; unregisterOutpost removes one and notes its id in
@@ -198,6 +208,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 				g.mu.Lock()
 				g.permissions = append(g.permissions, frame)
 				g.mu.Unlock()
+			case "approval_decision":
+				g.mu.Lock()
+				g.approvals = append(g.approvals, payload)
+				g.mu.Unlock()
 			case "stop_generation":
 				g.mu.Lock()
 				g.stops = append(g.stops, payload)
@@ -236,6 +250,9 @@ func newMockGateway(t *testing.T) *mockGateway {
 		writeTestJSON(w, map[string]any{"dlpJobStatus": "COMPLETED", "policyAction": "ALLOW"})
 	})
 	mux.HandleFunc("/integration/quick-work/user-info", func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.userInfos++
+		g.mu.Unlock()
 		writeTestJSON(w, map[string]any{"userArn": "arn:aws:sso:::instance/test", "email": "tester@example.com"})
 	})
 	mux.HandleFunc("/integration/quick-work/qbs-event", func(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +268,7 @@ func newMockGateway(t *testing.T) *mockGateway {
 		response := map[string]any{"status": 200, "body": "{}"}
 		lost := false
 		throttled := false
+		refused := 0
 		switch envelope.EventType {
 		case "putOutpost":
 			g.puts = append(g.puts, envelope.EventBody["putOutpost"].(map[string]any))
@@ -264,6 +282,11 @@ func newMockGateway(t *testing.T) *mockGateway {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"eventResponse":`))
 				return
+			} else if g.putStatus != 0 {
+				refused, g.putStatus = g.putStatus, 0
+			} else if g.refuseInnerPuts > 0 {
+				g.refuseInnerPuts--
+				response = map[string]any{"status": 400, "body": `{"message":"Tool input schema is invalid"}`}
 			}
 		case "unregisterOutpost":
 			g.unregisters++
@@ -347,6 +370,10 @@ func newMockGateway(t *testing.T) *mockGateway {
 			}
 		}
 		g.mu.Unlock()
+		if refused != 0 {
+			http.Error(w, `{"message":"Tool input schema is invalid"}`, refused)
+			return
+		}
 		if throttled {
 			http.Error(w, "throttled", http.StatusTooManyRequests)
 			return
@@ -778,15 +805,30 @@ func TestConversationImportsHistoryOnce(t *testing.T) {
 }
 
 // quickPermissionRequest is a permission_request as Quick sends it: snake_case
-// fields, and a request body whose key order the reply must keep.
-func quickPermissionRequest(connector, action string) string {
+// fields, and a request body whose key order the reply must keep. thread and
+// device name the session and device that asked; an empty one is left out.
+func quickPermissionRequest(connector, action, thread, device string) string {
+	origin := ""
+	if thread != "" {
+		origin += `"conversation_id": "` + thread + `", "kernel_thread_id": "` + thread + `", `
+	}
+	if device != "" {
+		origin += `"outpost_id": "` + device + `", "invoking_outpost_id": "` + device + `", `
+	}
 	return `{"type": "permission_request", "payload": {` +
 		`"type": "permission_request", "connector_id": "` + connector + `", "action_id": "` + action + `", ` +
 		`"tool_name": "` + action + `", "ask_id": "ask-1", "approval_scope": "ALLOW_ONCE", ` +
 		`"available_scopes": ["ALLOW_ONCE", "ALLOW_SESSION", "ALLOW_ALWAYS", "DENY"], ` +
-		`"call_tool_use_id": "tooluse_1", "conversation_id": "conv-1", "kernel_thread_id": "conv-1", ` +
-		`"params_hash": "a3ff9a9be3d9", "outpost_id": "out-1", "invoking_outpost_id": "out-1", ` +
+		`"call_tool_use_id": "tooluse_1", ` + origin + `"params_hash": "a3ff9a9be3d9", ` +
 		`"request_body": {"params": {"name": "` + action + `", "arguments": {"path": "a.go"}, "_quickwork": {"trace_id": "t1"}}}}}`
+}
+
+// ownPermissionRequest is a permission_request from the conversation whose
+// user message is payload.
+func ownPermissionRequest(connector, action string, payload map[string]any) string {
+	thread, _ := payload["thread_id"].(string)
+	device, _ := payload["outpostId"].(string)
+	return quickPermissionRequest(connector, action, thread, device)
 }
 
 func emitRawInnerFrame(ws *websocket.Conn, inner string) error {
@@ -806,7 +848,7 @@ func TestConversationApprovalEchoesPermissionRequest(t *testing.T) {
 	manager := newTestManager(t, gateway.srv.URL)
 	alias := toolAlias("read_file")
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
-		_ = emitRawInnerFrame(ws, quickPermissionRequest(connectorName, alias))
+		_ = emitRawInnerFrame(ws, ownPermissionRequest(connectorName, alias, payload))
 		_ = emitInnerFrame(ws, map[string]any{"type": "tool_call", "payload": map[string]any{
 			"tool_call_id": "tc1", "tool_name": alias, "arguments": map[string]any{"params": map[string]any{"path": "a.go"}},
 		}})
@@ -841,7 +883,7 @@ func TestConversationApprovalEchoesPermissionRequest(t *testing.T) {
 		"sessionId":      gateway.userMessages[0]["thread_id"],
 		"params":         `{"params":{"name":"` + alias + `","arguments":{"path":"a.go"},"_quickwork":{"trace_id":"t1"}}}`,
 		"paramsHash":     "a3ff9a9be3d9",
-		"conversationId": "conv-1",
+		"conversationId": gateway.userMessages[0]["thread_id"],
 		"toolUseId":      "tooluse_1",
 	}
 	for key, value := range want {
@@ -854,43 +896,265 @@ func TestConversationApprovalEchoesPermissionRequest(t *testing.T) {
 	}
 }
 
-func TestConversationDeniesForeignPermission(t *testing.T) {
+// permissionTurn runs one read_file turn whose user message the gateway
+// answers with frames, then "done"; it returns the turn's events.
+func permissionTurn(t *testing.T, frames func(payload map[string]any) []string) (*mockGateway, []StreamEvent) {
+	t.Helper()
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
-
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
-		_ = emitRawInnerFrame(ws, quickPermissionRequest("mcp__someone_else", toolAlias("read_file")))
+		for _, frame := range frames(payload) {
+			_ = emitRawInnerFrame(ws, frame)
+		}
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "done"}})
 	}
-
 	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
-	turn := toolTurn([]chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "go"}}}}, tools)
-	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), turn)
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("go")}, tools))
 	if err != nil {
 		t.Fatalf("turn failed: %v", err)
 	}
-	var sawError bool
-	for _, event := range collectEvents(t, events) {
-		if event.Kind == "error" {
-			sawError = true
+	return gateway, collectEvents(t, events)
+}
+
+// replyText is the text of a turn that must succeed.
+func replyText(t *testing.T, events []StreamEvent) string {
+	t.Helper()
+	var text string
+	for _, event := range events {
+		switch event.Kind {
+		case "text_delta":
+			text += event.Text
+		case "error":
+			t.Fatalf("unexpected error event: %+v", event)
 		}
 	}
-	if !sawError {
-		t.Fatal("expected the foreign permission request to fail the turn")
+	return text
+}
+
+// awaitPermissions waits for n permission replies and returns them.
+func (g *mockGateway) awaitPermissions(t *testing.T, n int) []map[string]any {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("%d permission replies", n), func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return len(g.permissions) >= n
+	})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]map[string]any(nil), g.permissions...)
+}
+
+// A permission this conversation asked for a tool it does not have, or one
+// naming no conversation at all, is denied and the reply goes on.
+func TestConversationDeniesUnregisteredPermissionAndContinues(t *testing.T) {
+	gateway, events := permissionTurn(t, func(payload map[string]any) []string {
+		return []string{
+			ownPermissionRequest("mcp__someone_else", toolAlias("read_file"), payload),
+			quickPermissionRequest(connectorName, toolAlias("write_file"), "", ""),
+		}
+	})
+	if text := replyText(t, events); text != "done" {
+		t.Fatalf("the reply must go on after a denial, got %q", text)
 	}
-	waitFor(t, "the denial to reach the gateway", func() bool {
+	permissions := gateway.awaitPermissions(t, 2)
+	if len(permissions) != 2 || permissions[0]["type"] != "permission_denied" || permissions[1]["type"] != "permission_denied" {
+		t.Fatalf("expected two permission_denied frames, got %v", permissions)
+	}
+	// Like the desktop app, a denial names no scope but still identifies the call.
+	denial := permissions[0]
+	if _, ok := denial["scope"]; ok || denial["paramsHash"] != "a3ff9a9be3d9" || denial["toolUseId"] != "tooluse_1" {
+		t.Fatalf("unexpected denial: %v", denial)
+	}
+}
+
+// Quick sends a permission request to every socket of the account. One that
+// names another conversation gets no reply here, even for a tool of the
+// same name, and the turn is not disturbed.
+func TestConversationIgnoresAnotherConversationsPermission(t *testing.T) {
+	alias := toolAlias("read_file")
+	gateway, events := permissionTurn(t, func(payload map[string]any) []string {
+		return []string{
+			quickPermissionRequest(connectorName, alias, "other-thread", "other-device"),
+			// This conversation's own request follows; its reply comes first
+			// only if the other one got none.
+			ownPermissionRequest(connectorName, alias, payload),
+		}
+	})
+	if text := replyText(t, events); text != "done" {
+		t.Fatalf("another conversation's request must not disturb the turn, got %q", text)
+	}
+	var decisions []any
+	for _, event := range events {
+		if event.Kind == "diagnostic" && event.Diag.Event == "permission" {
+			decisions = append(decisions, event.Diag.Detail["decision"])
+		}
+	}
+	if len(decisions) != 2 || decisions[0] != "ignored" || decisions[1] != "tool_approval" {
+		t.Fatalf("diagnostics must record the ignored request, got %v", decisions)
+	}
+	permissions := gateway.awaitPermissions(t, 1)
+	gateway.mu.Lock()
+	thread := gateway.userMessages[0]["thread_id"]
+	gateway.mu.Unlock()
+	if len(permissions) != 1 || permissions[0]["type"] != "tool_approval" || permissions[0]["conversationId"] != thread {
+		t.Fatalf("only this conversation's request may be answered, got %v", permissions)
+	}
+}
+
+// Denials are capped per turn: past maxPermissionDenials the turn fails.
+func TestConversationPermissionDenialsAreCapped(t *testing.T) {
+	for _, n := range []int{maxPermissionDenials, maxPermissionDenials + 1} {
+		gateway, events := permissionTurn(t, func(payload map[string]any) []string {
+			frames := make([]string, n)
+			for i := range frames {
+				frames[i] = ownPermissionRequest(connectorName, toolAlias("write_file"), payload)
+			}
+			return frames
+		})
+		var failure *StreamEvent
+		for _, event := range events {
+			if event.Kind == "error" {
+				failure = &event
+			}
+		}
+		if n <= maxPermissionDenials {
+			if failure != nil {
+				t.Fatalf("%d denials must not fail the turn: %+v", n, failure)
+			}
+			gateway.awaitPermissions(t, n)
+			continue
+		}
+		if failure == nil || !strings.Contains(failure.ErrorMsg, "outside this API session's tools") {
+			t.Fatalf("%d denials must fail the turn, got %+v", n, failure)
+		}
+	}
+}
+
+// approval_requested follows the same rule: another conversation's approval
+// is left to it, this conversation's is denied.
+func TestConversationIgnoresAnotherConversationsApproval(t *testing.T) {
+	gateway, events := permissionTurn(t, func(payload map[string]any) []string {
+		thread, _ := payload["thread_id"].(string)
+		return []string{
+			`{"type": "approval_requested", "payload": {"approval_id": "ap-other", "thread_id": "other-thread", "tool_name": "bash"}}`,
+			`{"type": "approval_requested", "payload": {"approval_id": "ap-own", "thread_id": "` + thread + `", "tool_name": "bash"}}`,
+		}
+	})
+	replyText(t, events)
+	waitFor(t, "the approval decision", func() bool {
 		gateway.mu.Lock()
 		defer gateway.mu.Unlock()
-		return len(gateway.permissions) > 0
+		return len(gateway.approvals) > 0
 	})
 	gateway.mu.Lock()
 	defer gateway.mu.Unlock()
-	if len(gateway.permissions) != 1 || gateway.permissions[0]["type"] != "permission_denied" {
-		t.Fatalf("expected one permission_denied frame, got %v", gateway.permissions)
+	if len(gateway.approvals) != 1 || gateway.approvals[0]["approval_id"] != "ap-own" || gateway.approvals[0]["decision"] != "deny" {
+		t.Fatalf("only this conversation's approval may be denied, got %v", gateway.approvals)
 	}
-	// Like the desktop app, a denial names no scope but still identifies the call.
-	denial := gateway.permissions[0]
-	if _, ok := denial["scope"]; ok || denial["paramsHash"] != "a3ff9a9be3d9" || denial["toolUseId"] != "tooluse_1" {
-		t.Fatalf("unexpected denial: %v", denial)
+}
+
+// Every session the conversation has been on is its own; any other named
+// session is another conversation's, whatever device it names. A pool device
+// serves several conversations in turn (devices.go), so a device match alone
+// says nothing once a session is named; only a request naming no session is
+// settled by its device.
+func TestConversationRequestOwnership(t *testing.T) {
+	c := &conversation{thread: "root", outpost: "device"}
+	c.setThread("branch-1")
+	c.setThread("branch-2")
+	for _, tc := range []struct {
+		payload map[string]any
+		foreign bool
+	}{
+		{map[string]any{"conversation_id": "root"}, false},
+		{map[string]any{"conversationId": "branch-1"}, false},
+		{map[string]any{"kernel_thread_id": "branch-2"}, false},
+		{map[string]any{"thread_id": "branch-2"}, false},
+		{map[string]any{"invoking_outpost_id": "device"}, false},
+		// A session it never saw, asked from its device: another
+		// conversation's, whose device this one may have leased since.
+		{map[string]any{"conversation_id": "task-1", "invokingOutpostId": "device"}, true},
+		{map[string]any{}, false},
+		{map[string]any{"outpost_id": "elsewhere"}, false},
+		{map[string]any{"conversation_id": "other"}, true},
+		{map[string]any{"session_id": "other", "invoking_outpost_id": "elsewhere"}, true},
+		{map[string]any{"invokingOutpostId": "elsewhere"}, true},
+	} {
+		if got := c.foreignRequest(tc.payload); got != tc.foreign {
+			t.Errorf("foreignRequest(%v) = %v, want %v", tc.payload, got, tc.foreign)
+		}
+	}
+}
+
+// After an edit moves the conversation to a branch, a request naming the
+// branch is still this conversation's.
+func TestConversationApprovesOnAdoptedBranch(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	alias := toolAlias("read_file")
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		if payload["original_message_id"] != nil {
+			// The mock names the edit's branch branch-1; the request names
+			// only it, not the device.
+			_ = emitRawInnerFrame(ws, quickPermissionRequest(connectorName, alias, "branch-1", ""))
+		}
+		replyOK(ws, payload)
+	}
+	ok := assistantText("ok")
+	url := gateway.srv.URL
+	routedTurn(t, manager, url, userText("one"))
+	routedTurn(t, manager, url, userText("one"), ok, userText("two"))
+	routedTurn(t, manager, url, userText("one"), ok, userText("two"), ok, userText("recap please"))
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	events, route, err := manager.Turn(context.Background(), testAccount(url),
+		toolTurn([]chat.Message{userText("one"), ok, userText("two"), ok, userText("three")}, tools))
+	if err != nil || route.Path != "branch" {
+		t.Fatalf("the turn must branch: route=%+v err=%v", route, err)
+	}
+	replyText(t, collectEvents(t, events))
+	if permissions := gateway.awaitPermissions(t, 1); permissions[0]["type"] != "tool_approval" || permissions[0]["conversationId"] != "branch-1" {
+		t.Fatalf("a request on the adopted branch must be approved, got %v", permissions)
+	}
+}
+
+// The experimental system_prompt goes on every user message only when set,
+// and the frames that carry it stay within Quick's limit: a text that just
+// fits one frame without the field is staged with it.
+func TestConversationSendsSystemPromptOnlyWhenSet(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = replyOK
+	const quickLimit = 64992 // the largest frame Quick was seen to accept
+	long := strings.Repeat("x", MaxInnerUserMessageBytes-2000)
+	for _, tc := range []struct {
+		prompt, text string
+		frames       int
+	}{
+		{"", "hi", 1},
+		{"Follow the application instructions supplied for this turn.", "hi", 1},
+		{strings.Repeat("p", 4000), long, 2},
+	} {
+		gateway.mu.Lock()
+		before := len(gateway.userMessages)
+		gateway.mu.Unlock()
+		req := toolTurn([]chat.Message{userText(tc.text)}, nil)
+		req.SystemPrompt = tc.prompt
+		runTextTurn(t, manager, gateway.srv.URL, req)
+		gateway.mu.Lock()
+		sent := append([]map[string]any(nil), gateway.userMessages[before:]...)
+		gateway.mu.Unlock()
+		if len(sent) != tc.frames {
+			t.Fatalf("prompt of %d bytes: %d user messages, want %d", len(tc.prompt), len(sent), tc.frames)
+		}
+		for _, payload := range sent {
+			value, ok := payload["system_prompt"]
+			if tc.prompt == "" && ok || tc.prompt != "" && value != tc.prompt {
+				t.Fatalf("system_prompt = %v (sent %v), want %q", value, ok, tc.prompt)
+			}
+			if encoded, _ := MarshalAIDPInner(map[string]any{"type": "user_message", "payload": payload}); len(encoded) > quickLimit {
+				t.Fatalf("a frame with the system_prompt is %d bytes, over Quick's limit", len(encoded))
+			}
+		}
 	}
 }
 
@@ -995,6 +1259,34 @@ func TestModelToolNameLength(t *testing.T) {
 	}
 	if len(toolAlias(name)) > 64 {
 		t.Fatal("tool alias must stay within 64 bytes")
+	}
+}
+
+// A tool description longer than Quick takes is cut in the tool definition,
+// which points to the rest, and the rest follows in the tool routing prompt;
+// nothing is lost, even where the cut falls inside a character.
+func TestLongToolDescriptionContinuesInRoutingPrompt(t *testing.T) {
+	long := strings.Repeat("小心使用这个工具。Use it with care. ", 400)
+	registry, err := newToolRegistry([]chat.Tool{{Name: "read_file", Description: "short"}, {Name: "edit_file", Description: long}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := registry.capability()["tools"].([]map[string]any)
+	if tools[0]["description"] != "Client tool: read_file\nshort" {
+		t.Fatalf("a short description must stay whole: %q", tools[0]["description"])
+	}
+	cut, _ := tools[1]["description"].(string)
+	if len(cut) > maxToolDescription || !utf8.ValidString(cut) || !strings.HasSuffix(cut, prompts.ToolDescriptionCut) {
+		t.Fatalf("the definition must fit Quick's limit and point to the rest: %d bytes", len(cut))
+	}
+	full := "Client tool: edit_file\n" + long
+	head := strings.TrimSuffix(cut, prompts.ToolDescriptionCut)
+	routing := registry.routingInstructions("out-1", "device")
+	if !strings.HasPrefix(full, head) || !strings.Contains(routing, prompts.ToolDescriptionRest("edit_file", modelToolName("device", "edit_file"), full[len(head):])) {
+		t.Fatal("the rest of the description must follow in the routing prompt")
+	}
+	if strings.Contains(routing, "Description of read_file") {
+		t.Fatal("a description that fits must not be repeated in the routing prompt")
 	}
 }
 
@@ -1333,6 +1625,57 @@ func TestConversationToolResultImageUploadedAsSessionFile(t *testing.T) {
 	}
 }
 
+// An image the user adds while a tool runs reaches the model as a session
+// file named in the user update the tool result carries, beside the text.
+func TestConversationDeliversImagesTheUserAddsDuringATool(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "tool_call", "payload": map[string]any{
+			"tool_call_id": "tc1", "tool_name": toolAlias("read_file"), "arguments": map[string]any{"params": map[string]any{"path": "a.go"}},
+		}})
+	}
+	gateway.onToolResult = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "Seen."}})
+	}
+	tools := []chat.Tool{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}}
+	history := []chat.Message{
+		userText("read a.go"),
+		{Role: "assistant", Blocks: []chat.Block{{Type: "tool_use", ID: "tc1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)}}},
+		{Role: "user", Blocks: []chat.Block{
+			{Type: "tool_result", ToolUseID: "tc1", Content: []chat.Block{{Type: "text", Text: "package main"}}},
+			{Type: "text", Text: "also check this screenshot"},
+			{Type: "image", Digest: "sha256:shot"},
+		}},
+	}
+	events, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history[:1], tools))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collectEvents(t, events)
+	second := toolTurn(history, tools)
+	second.Images = []chat.Image{{Name: "shot.png", MimeType: "image/png", Data: noisePNG(t, 8<<10)}}
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), second)
+	if err != nil || route.Path != "reuse" {
+		t.Fatalf("second turn: route=%+v err=%v", route, err)
+	}
+	if text := replyText(t, collectEvents(t, events)); text != "Seen." {
+		t.Fatalf("reply %q", text)
+	}
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	if len(gateway.uploads) != 1 || !strings.HasPrefix(gateway.uploads[0], "user-image-") || len(gateway.toolResults) != 1 {
+		t.Fatalf("uploads=%v toolResults=%d", gateway.uploads, len(gateway.toolResults))
+	}
+	content := gateway.toolResults[0]["result"].(map[string]any)["content"].([]any)
+	update, _ := content[len(content)-1].(map[string]any)["text"].(string)
+	for _, want := range []string{"[Quick2API client user update]", "also check this screenshot", "The user attached an image", "/workspace/attached_files/"} {
+		if !strings.Contains(update, want) {
+			t.Fatalf("the user update lacks %q: %q", want, update)
+		}
+	}
+}
+
 func TestConversationImportedToolResultImageRidesContinuation(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
@@ -1503,6 +1846,58 @@ func TestToolResultFitsQuickFrameLimit(t *testing.T) {
 		!strings.Contains(got, "over Quick's 1 MiB message limit") {
 		t.Fatalf("frame %d bytes (limit %d); head=%v tail=%v", len(encoded), maxToolResultFrame,
 			strings.HasPrefix(got, "HEAD-MARK"), strings.HasSuffix(got, "TAIL-MARK"))
+	}
+}
+
+// A result answers its call under the prefix a layer in front of the gateway
+// added to Quick's id, in any order, and Quick is sent its own ids in the
+// results' order; a result for a call that is not pending matches nothing.
+func TestPendingCallsKnowPrefixedIDs(t *testing.T) {
+	const first, second = "0ef1b55e-4fa3-43d1-8659-4efcd42f5bb6", "65cf2aaf-ffc6-4147-8b0b-76d21d53ee8f"
+	got, err := pendingCalls([]string{first, second, "tc1"}, []string{"call_" + second, "tc1", "toolu_" + first})
+	if err != nil || !slices.Equal(got, []string{second, "tc1", first}) {
+		t.Fatalf("pendingCalls = %v, %v", got, err)
+	}
+	for _, answered := range [][]string{
+		{"toolu_" + first, "toolu_" + first},
+		{"toolu_" + first, "toolu_tc1"},
+		{"toolu_" + first},
+	} {
+		if _, err := pendingCalls([]string{first, "tc1"}, answered); err == nil {
+			t.Fatalf("results %v must not match the pending calls", answered)
+		}
+	}
+}
+
+// Quick refusing the tools with a 4xx that is not about the token or the rate,
+// as the HTTP status or as the operation's, fails the setup as
+// tools_rejected with what Quick said; a 429 stays a rate limit.
+func TestRefusedToolRegistrationIsTyped(t *testing.T) {
+	for name, setup := range map[string]func(g *mockGateway){
+		"http 400":      func(g *mockGateway) { g.putStatus = http.StatusBadRequest },
+		"operation 400": func(g *mockGateway) { g.refuseInnerPuts = 1 },
+		"http 429":      func(g *mockGateway) { g.putStatus = http.StatusTooManyRequests },
+	} {
+		gateway := newMockGateway(t)
+		manager := newTestManager(t, gateway.srv.URL)
+		gateway.mu.Lock()
+		setup(gateway)
+		gateway.mu.Unlock()
+		_, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL),
+			toolTurn([]chat.Message{userText("hi")}, []chat.Tool{{Name: "read_file"}}))
+		var upstream *UpstreamError
+		if !errors.As(err, &upstream) {
+			t.Fatalf("%s: error = %#v, want an upstream error", name, err)
+		}
+		if name == "http 429" {
+			if IsToolsRejected(err) || upstream.Kind != "rate_limited" {
+				t.Fatalf("%s: error = %#v, want a rate limit", name, err)
+			}
+			continue
+		}
+		if !IsToolsRejected(err) || upstream.Retryable || !strings.Contains(err.Error(), "Tool input schema is invalid") {
+			t.Fatalf("%s: error = %#v, want a tools_rejected carrying Quick's answer", name, err)
+		}
 	}
 }
 

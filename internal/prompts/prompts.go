@@ -42,6 +42,17 @@ func ToolRoutingEntry(clientName, modelName, wireName string) string {
 	return fmt.Sprintf("- %s: %s (wire name %s)\n", clientName, modelName, wireName)
 }
 
+// ToolDescriptionCut ends a client tool's description cut to the length
+// Quick takes; ToolDescriptionRest, in the tool routing prompt, carries the
+// rest.
+const ToolDescriptionCut = "\n[Continued in the system prompt under \"Quick2API tool routing\".]"
+
+// ToolDescriptionRest is the end of a client tool's description that did not
+// fit its tool definition.
+func ToolDescriptionRest(clientName, modelName, rest string) string {
+	return fmt.Sprintf("\nDescription of %s (%s), continued from its tool definition:\n%s\n", clientName, modelName, rest)
+}
+
 // ---- Appended to one turn's system prompt, from the request's options ----
 
 // ToolChoiceRequired is tool_choice "required": Quick's agent only chooses
@@ -67,6 +78,11 @@ func OutputFormatJSONSchema(schema string) string {
 // StagingDirective is the system prompt of every part but the last: the model
 // only acknowledges it.
 const StagingDirective = "[Direct API Mode] Do NOT invoke any AWS Quick built-in tools. Acknowledge each incoming part briefly with 'OK' and wait for the final part."
+
+// StagedPartAck is how a part but the last is answered: the model's reply to
+// StagingDirective, and the reply imported after each part when the parts go
+// in as history (staging_mode import).
+const StagedPartAck = "OK"
 
 // StagingFallback is the final part's system prompt when the request carries
 // no compact one of its own.
@@ -155,23 +171,40 @@ func ToolResultTruncated(total, removed int) string {
 const ImageOmitted = "[image omitted]"
 
 // ToolFileSaved tells the model where the image or file a tool returned was
-// saved in the session.
+// saved in the session; UserFileSaved, one the user attached while a tool
+// ran.
 func ToolFileSaved(file bool, mimeType string, size int, path string) string {
+	return fileSaved("The tool returned", file, mimeType, size, path)
+}
+
+func UserFileSaved(file bool, mimeType string, size int, path string) string {
+	return fileSaved("The user attached", file, mimeType, size, path)
+}
+
+func fileSaved(source string, file bool, mimeType string, size int, path string) string {
 	article, kind, verb := "an", "image", "View"
 	if file {
 		article, kind, verb = "a", "file", "Read"
 	}
-	return fmt.Sprintf("[The tool returned %s %s (%s, %d bytes), saved at %s. %s that file to see it.]", article, kind, mimeType, size, path, verb)
+	return fmt.Sprintf("[%s %s %s (%s, %d bytes), saved at %s. %s that file to see it.]", source, article, kind, mimeType, size, path, verb)
 }
 
 // ToolFileUndelivered tells the model the image or file a tool returned could
-// not be delivered, and why.
+// not be delivered, and why; UserFileUndelivered, one the user attached.
 func ToolFileUndelivered(file bool, reason string) string {
+	return fileUndelivered("The tool returned", file, reason)
+}
+
+func UserFileUndelivered(file bool, reason string) string {
+	return fileUndelivered("The user attached", file, reason)
+}
+
+func fileUndelivered(source string, file bool, reason string) string {
 	article, kind := "an", "image"
 	if file {
 		article, kind = "a", "file"
 	}
-	return "[The tool returned " + article + " " + kind + " that could not be delivered: " + reason + "]"
+	return "[" + source + " " + article + " " + kind + " that could not be delivered: " + reason + "]"
 }
 
 // ---- Standing in for what Quick cannot take (Anthropic and Responses input) ----

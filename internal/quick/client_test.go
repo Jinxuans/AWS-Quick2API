@@ -100,7 +100,7 @@ func TestReconcileReloadSelectiveInvalidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial %s: %v", id, err)
 		}
-		conv.publishSession("key-"+id, true, false)
+		conv.publishSession("key-"+id, nil, false)
 		conversations[id] = conv
 	}
 
@@ -436,6 +436,18 @@ func TestPlanTurnFramesSingleAndStaged(t *testing.T) {
 	var ovErr *ContextOverflowError
 	if !errors.As(err, &ovErr) {
 		t.Fatalf("expected ContextOverflowError for 1.5MB prompt, got %v", err)
+	}
+	// The error carries the token estimate the HTTP layer words for clients:
+	// 16 frames of 63,000 bytes is the staging ceiling, and a request over it
+	// must estimate above that ceiling even where per-frame overhead hides.
+	if want := MaxStagedTurns * MaxInnerUserMessageBytes / bytesPerToken; ovErr.Limit != want {
+		t.Fatalf("Limit = %d, want %d", ovErr.Limit, want)
+	}
+	if ovErr.Tokens <= ovErr.Limit {
+		t.Fatalf("Tokens = %d must exceed Limit = %d", ovErr.Tokens, ovErr.Limit)
+	}
+	if ovErr.Tokens < 1_500_000/bytesPerToken {
+		t.Fatalf("Tokens = %d understates the 1.5MB prompt", ovErr.Tokens)
 	}
 }
 

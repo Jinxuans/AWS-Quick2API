@@ -85,3 +85,138 @@ func TestStorePersistence(t *testing.T) {
 		t.Fatal("a damaged policy file must fail to open")
 	}
 }
+
+// A key's concurrency slot comes back on release, after a failed request and
+// after a panic: one HTTP request holds exactly one slot.
+func TestBeginTurnConcurrencyReleasesOnEveryPath(t *testing.T) {
+	s := NewMemory()
+	if err := s.SetPolicy("k", &Policy{MaxConcurrent: 1}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := s.BeginTurn("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginTurn("k"); !errors.Is(err, ErrConcurrentLimit) {
+		t.Fatalf("second turn = %v, want ErrConcurrentLimit", err)
+	}
+	var limit *LimitError
+	if _, err := s.BeginTurn("k"); !errors.As(err, &limit) || limit.RetryAfter <= 0 {
+		t.Fatalf("a concurrency refusal must carry a retry hint, got %v", err)
+	}
+	release()
+
+	func() {
+		release, err := s.BeginTurn("k")
+		if err != nil {
+			t.Fatalf("a released slot must be reusable: %v", err)
+		}
+		defer release()
+		defer func() { _ = recover() }()
+		panic("handler panic")
+	}()
+
+	release, err = s.BeginTurn("k")
+	if err != nil {
+		t.Fatalf("the slot must come back after a panic: %v", err)
+	}
+	release()
+}
+
+// RPM counts a rolling 60 seconds; once the oldest request leaves the window
+// the next one is admitted, with a retry hint until then.
+func TestBeginTurnRPMWindow(t *testing.T) {
+	s := NewMemory()
+	if err := s.SetPolicy("k", &Policy{RPM: 2}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	for i := range 2 {
+		release, err := s.BeginTurn("k")
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		release()
+	}
+	_, err := s.BeginTurn("k")
+	var limit *LimitError
+	if !errors.Is(err, ErrRateLimit) || !errors.As(err, &limit) {
+		t.Fatalf("third request = %v, want ErrRateLimit", err)
+	}
+	if limit.RetryAfter <= 0 || limit.RetryAfter > time.Minute {
+		t.Fatalf("RetryAfter = %v, want within a minute", limit.RetryAfter)
+	}
+	now = now.Add(61 * time.Second)
+	release, err := s.BeginTurn("k")
+	if err != nil {
+		t.Fatalf("after the window: %v", err)
+	}
+	release()
+}
+
+func TestPolicyRejectsNegativeConcurrencyAndRPM(t *testing.T) {
+	for _, p := range []Policy{{MaxConcurrent: -1}, {RPM: -1}} {
+		if err := p.Validate(); err == nil {
+			t.Fatalf("policy %+v must not validate", p)
+		}
+	}
+}
+
+// Per-key daily usage survives a restart in the same file, and the window
+// keeps only the last 31 days.
+func TestUsageDaysPersistAndExpire(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "policies.json")
+	s := NewMemory()
+	s.path = file
+	s.RecordUsage("k", "2026-01-31", "claude-opus-5-5", 10, 20, 30, 5)
+	s.RecordUsage("k", "2026-02-01", "claude-opus-5-5", 1, 2, 3, 4)
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	days := again.UsageDays("k")
+	if len(days) != 2 || days[0].Day != "2026-01-31" || days[1].Day != "2026-02-01" {
+		t.Fatalf("days = %+v", days)
+	}
+	use := days[1].Models["claude-opus-5-5"]
+	if use == nil || use.Requests != 1 || use.Input != 1 || use.CacheRead != 2 || use.CacheWrite != 3 || use.Output != 4 {
+		t.Fatalf("use = %+v", use)
+	}
+
+	// A record 32 days after 2026-02-01 keeps only that day and the new one.
+	again.RecordUsage("k", "2026-03-05", "claude-sonnet-5", 7, 0, 0, 1)
+	days = again.UsageDays("k")
+	if len(days) != 1 || days[0].Day != "2026-03-05" || days[0].Models["claude-sonnet-5"] == nil {
+		t.Fatalf("after expiry days = %+v", days)
+	}
+}
+
+// allowed_ips accepts bare addresses and CIDRs, both families, and rejects
+// anything that is neither.
+func TestPolicyValidateAllowedIPs(t *testing.T) {
+	for _, good := range [][]string{
+		{"203.0.113.4"},
+		{"203.0.113.0/24"},
+		{"2001:db8::1"},
+		{"2001:db8::/32"},
+		{"::1"},
+	} {
+		if err := (Policy{AllowedIPs: good}).Validate(); err != nil {
+			t.Errorf("%v: %v", good, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{""},
+		{"not-an-ip"},
+		{"10.0.0.0/33"},
+		{"2001:db8::/129"},
+	} {
+		if err := (Policy{AllowedIPs: bad}).Validate(); err == nil {
+			t.Errorf("%v was accepted", bad)
+		}
+	}
+}

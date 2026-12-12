@@ -72,7 +72,7 @@ func (s *Server) handleAdminAccountsExport(w http.ResponseWriter, r *http.Reques
 		writeBadRequest(w, badRequest("format must be csv or json"))
 		return
 	}
-	rows, err := selectRows(s.store.Statuses(), filterFromQuery(r), q.Get("sort"), q.Get("order") == "desc", true)
+	rows, err := s.selectRows(s.store.Statuses(), filterFromQuery(r), q.Get("sort"), q.Get("order") == "desc", true)
 	if err != nil {
 		writeBadRequest(w, err)
 		return

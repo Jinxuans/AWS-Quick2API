@@ -2,6 +2,7 @@ package quick
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -69,6 +70,46 @@ func TestSideRequestBranchesInsteadOfImport(t *testing.T) {
 	gateway.mu.Unlock()
 	if deleted != root || manager.DormantSessions() != 0 {
 		t.Fatalf("expected the root %s deleted and nothing dormant, deleted %s dormant %d", root, deleted, manager.DormantSessions())
+	}
+}
+
+// A branch keeps the device the conversation started on, and Quick knows the
+// tools by that device's name: a turn on the branch routes them by the name
+// the device was registered with, not one made from the branch.
+func TestBranchKeepsTheDeviceName(t *testing.T) {
+	gateway := newMockGateway(t)
+	manager := newTestManager(t, gateway.srv.URL)
+	gateway.onUserMessage = replyOK
+	ok := assistantText("ok")
+	turn := func(messages ...chat.Message) Route {
+		t.Helper()
+		events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(messages, []chat.Tool{{Name: "read_file"}}))
+		if err != nil {
+			t.Fatalf("turn failed: %v", err)
+		}
+		for _, event := range collectEvents(t, events) {
+			if event.Kind == "error" {
+				t.Fatalf("unexpected error: %+v", event)
+			}
+		}
+		return route
+	}
+	root := turn(userText("one")).Thread
+	turn(userText("one"), ok, userText("two"))
+	turn(userText("one"), ok, userText("two"), ok, userText("recap please"))
+	if route := turn(userText("one"), ok, userText("two"), ok, userText("three")); route.Path != "branch" {
+		t.Fatalf("expected a branch, got %+v", route)
+	}
+	if route := turn(userText("one"), ok, userText("two"), ok, userText("three"), ok, userText("four")); route.Path != "reuse" || route.Thread != "branch-1" {
+		t.Fatalf("expected the next turn on the branch, got %+v", route)
+	}
+	gateway.mu.Lock()
+	registered, _ := gateway.puts[0]["name"].(string)
+	prompt, _ := gateway.userMessages[len(gateway.userMessages)-1]["custom_prompt"].(string)
+	gateway.mu.Unlock()
+	if registered != outpostName(root) || !strings.Contains(prompt, modelToolName(registered, "read_file")) ||
+		strings.Contains(prompt, modelToolName(outpostName("branch-1"), "read_file")) {
+		t.Fatalf("the routing on the branch must name the registered device %q:\n%s", registered, prompt)
 	}
 }
 

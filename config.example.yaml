@@ -6,6 +6,36 @@
 listen_addrs:
   - 127.0.0.1:18082
 
+# 内置 HTTPS（可选）：证书和私钥都设置后，所有监听地址都改用 HTTPS（最低 TLS 1.2），
+# 控制台和 /v1/* 不需要 Nginx 也能走加密连接，管理员会话 Cookie 自动带 Secure。
+# 只设置其中一个会拒绝启动。证书与私钥写相对路径时按本配置文件所在目录解析。
+# 前面已有 Nginx 等反向代理终止 TLS 时不要设置；换证书后需要重启进程。
+tls_cert_file: ""
+tls_key_file: ""
+
+# 可信反向代理的 IP / CIDR 列表：只有直连对端在列表里时，才相信它传来的
+# client_ip_header（默认 X-Forwarded-For）、X-Forwarded-Proto 和 X-Forwarded-Host。
+# 默认只信任本机回环；不在列表里的来源伪造这些头无效。
+# Docker 里 Nginx 在宿主机上时，容器看到的对端是 compose 网络的网关（如
+# 192.168.250.1，见 compose.yaml 固定的网段），只把这一个地址加进来，不要加
+# 整个子网：任何能从可信网段连进来的客户端都能自己写一跳、自选地址。
+trusted_proxies:
+  - 127.0.0.1/32
+  - ::1/128
+
+# 采信哪个转发头作为客户端地址，默认 X-Forwarded-For：只在直连对端属于
+# trusted_proxies 时生效，从右往左读，跳过 trusted_proxies 里的跳，第一个
+# 不受信的跳就是客户端；空跳或无法解析的跳按对端计算，其它转发头一律不采信。
+# 反代只设 proxy_set_header X-Real-IP $remote_addr、不转发 X-Forwarded-For 时，
+# 填 X-Real-IP。反代既不改写也不追加这个头时，客户端能自己选地址：allowed_ips
+# 也按这个地址匹配。保存即生效。
+client_ip_header: X-Forwarded-For
+
+# 对外地址（可选）：控制台「客户端接入」用它生成 Claude Code / Codex / OpenAI 的配置片段。
+# 留空时使用管理员浏览器访问控制台时的协议与主机（可信代理透传时按它们生成）。
+# 例子：https://quick.example.com
+public_base_url: ""
+
 # 数据目录：账号、自动生成的 API Key、Key 限制、会话状态和请求日志都放在这里，备份或迁移只需复制这一个目录。
 # 相对路径按本配置文件所在目录解析，与从哪个目录启动无关；下面 accounts_dir、api_key_file、
 # api_key_policy_file、session_state_file、request_log_dir 写相对路径时都放在这个目录下，写绝对路径则原样使用。
@@ -96,6 +126,37 @@ warm_spare_sec: 300
 # 同时持有的备用连接数上限；0 表示只按到达速率自动决定。调低会立即关闭多出的（最旧的先关）。
 warm_spare_max: 0
 
+# 不带工具的新对话优先发往该秒数内用同样系统提示词和档位服务过的账号：Quick 的提示词缓存按账号保存、约 5 分钟，
+# 同账号的新对话能直接读缓存，省下缓存写入。该账号必须有空闲连接且可用（冷却、配额停用照常生效），
+# 备用连接也优先拨在这些账号上。0 或 < 0 关闭（默认），建议 300。
+prompt_affinity_sec: 0
+
+# 实验，默认关闭。开启后每个账号的对话轮流使用一组固定的虚拟设备（数量等于 max_connections_per_account，
+# 同一时间只给一个对话用），不再每个对话新建一个，让带同样工具的新对话有机会读到之前对话写下的提示词缓存。
+# 休眠会话保留自己的设备；设备在对话结束后不注销，每次租用都重新登记工具。关闭只影响之后的对话。
+# 对比方法见 README「实验：设备池」。
+device_pool: false
+
+# 等待客户端回传工具结果的会话占着连接，超过该秒数后，账号需要连接时就把它退役（先停止生成再删除），
+# 之后才到的工具结果会导入历史续接。默认 240（线上 99.6% 的工具结果在此之前回来），< 0 从不为腾连接退役。
+# 同一个推理 Key 的客户端重发同一请求、改写那条消息或在别处接着聊下去时，会话随即退役，不等这个时限。
+pending_tool_retire_sec: 240
+
+# Quick 不理会请求里的 max_tokens / max_completion_tokens / max_output_tokens，回复可能超出客户端要的长度。开启后网关估算
+# 回复正文的 token 数（每个中日韩字符算 1 个，其余约 4 字节 1 个；思考过程和工具调用不算），到了上限就像停止序列一样停止生成，
+# 并按各协议报告到达上限（length / max_tokens / incomplete）。工具调用总是完整送出，不会被截断。默认关闭。
+enforce_max_tokens: false
+
+# 实验分组：开着的实验（device_pool、staging_mode import、quick_system_prompt、prompt_affinity_sec）只用在这一比例的账号上
+# （0–100，默认 100 即全部）。账号按 sha256(账号 ID) % 100 固定分组，小于该值的是实验组（exp），其余是对照组（ctl）；
+# 请求日志每次尝试和账号详情都标出分组。做对比时开一个实验、设为 50，在同一时段比较两组。见 README「实验分组」。
+experiment_percent: 100
+
+# 实验，默认 frames。新建或导入的会话里一帧装不下的消息怎么分段送达：frames 每段都作为一条用户消息发出、由模型回 OK；
+# import 把前面的段连同历史一起导入（每段后补一条 OK 回复），只发最后一段，省掉多出的模型调用和重复写入的缓存。
+# 带附件、紧跟工具结果、复用或接回的会话仍按 frames。对比方法见 README「实验：分段导入」。
+staging_mode: frames
+
 # 重复的简短请求（问候、一行算术探测）直接用内存里的回复应答，不占用 Quick 会话。该值是回复的保留秒数
 # （从上一次由 Quick 确认起算）；0 或 < 0 关闭（默认）。只缓存单条纯文本消息、无工具、无图片的请求；
 # 含时间、天气、随机等随时变化内容的请求不缓存。需要至少一个可用账号才会命中，否则照常走上游并返回真实错误。
@@ -123,13 +184,25 @@ session_state_file: ""
 usage_state_file: ""
 
 # 所有账号的连接都在用时，请求排队等待空闲连接的最长时间（秒）；< 0 不排队，直接返回 429。
+# 排队的请求按到达顺序拿到空出来的连接。
 queue_wait_sec: 60
+
+# 收到 SIGTERM/SIGINT 后，等待处理中的 /v1 请求（含流式）结束的最长时间（秒，默认 60）；
+# 期间新请求返回 503 server_restarting，超时后取消剩余请求并写入所有状态文件后退出。第二次信号立即退出。
+# 设为 < 0 不等待，直接退出。systemd 的 TimeoutStopSec 和 Compose 的 stop_grace_period 应大于此值。
+shutdown_grace_sec: 60
 
 # 会话或月度用量达到该百分比（0–100）时提前冷却账号，冷却类型与时长同配额耗尽；0 关闭。
 quota_stop_percent: 0
 
 # 后台重新查询每个账号配额的间隔（秒，最小 60），用于按剩余配额分配新对话；< 0 关闭。
+# 一次配额刷新按这个间隔均匀分配，每分钟最多查 30 个账号。
 quota_refresh_sec: 600
+
+# 新对话如何分摊会话配额：even（默认）按“会话剩余 × 月度剩余”加权；
+# stagger 优先用会话窗口已经开始、且未到 quota_stop_percent（为 0 时按 95%）
+# 的账号，把还没开始的窗口留作储备，只在没有可用账号时使用；月度剩余仍参与加权。
+quota_weighting: even
 
 # 首轮没装上客户端工具的会话，对所在账号的不利影响按这个半衰期（秒，最小 60）衰减：
 # 落空比例越高，该账号分到的新对话越少（最少保留 5%，好转后自动恢复）；< 0 关闭。
@@ -160,10 +233,40 @@ cloud_skills_auto_disable: true
 # 只影响发给 Quick 的提示词，不改写模型输出；默认开启，设为 false 则原样转发客户端提示词。
 claude_identity: true
 
+# 把回复里出现的服务账号身份换成中性占位，客户端看不出是哪个账号在服务：
+# 邮箱换成 user@example.com（8 个字符以上的邮箱用户名单独出现时换成 user），显示名（两个词以上或 6 个字符以上）换成 the user，
+# AWS 账号 ID 换成 000000000000，QuickSight 用户 ARN 换成占位 ARN。不区分大小写，只匹配完整的词。
+# 作用于正文、思考过程和工具调用参数，三种协议的流式与非流式响应都生效；默认开启，设为 false 则原样转发。
+redact_account_identity: true
+
+# 实验，默认留空即不发送：非空时每条 user_message 都带上这个 system_prompt 字段。
+# Quick 用它代替自带系统提示里约 6.8k token 的人设 / surface 片段，模型读不到它的内容，网关自己的指示仍在 custom_prompt 里。
+# 最长 4096 字节；开启前后要对比的指标见 README「实验：短 system_prompt」。
+# quick_system_prompt: "Follow the application instructions supplied for this turn."
+quick_system_prompt: ""
+
 # 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 SHA256SUMS，替换程序文件后原地重启。
 # 检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭，需要时设为 true。
 # 程序文件所在目录必须对运行用户可写，详见 README「在控制台更新」。
 self_update: false
+
+# 运维告警 Webhook（可选）：池子告警、账号掉线、成功率下降等事件推送到这里，留空关闭。
+# 只在服务端发出，消息里可能包含账号邮箱；请求本身永远不会等待或依赖它。
+alert_webhook_url: ""
+# 推送格式：generic（默认，带 event/severity/message/time/details 的 JSON）、
+# feishu（飞书）、dingtalk（钉钉）、wecom（企业微信）、slack。
+alert_webhook_format: generic
+# 同一事件的最小重复间隔秒数，默认 900；冷却期内重复事件不再推送。
+alert_min_interval_sec: 900
+# 可用账号少于这个数时告警（pool_low）；0 关闭这项检查。
+alert_pool_min: 3
+# 按最近 6 小时的月度用量估算，剩余额度可支撑的小时数低于该值时告警（pool_runway_low）；
+# 至少需要 1 小时的读数，同一告警最多每 6 小时发一次，不受 alert_min_interval_sec 影响。0 关闭。
+alert_runway_hours: 24
+
+# Prometheus 抓取 /metrics 用的 Bearer Token。留空时只有管理员会话或管理 Key 能读取；
+# 设置后抓取端用 Authorization: Bearer <token> 即可，无需管理员凭据。
+metrics_token: ""
 
 # 按会话记录请求日志（默认只记元数据，不记对话正文）。
 request_log: true

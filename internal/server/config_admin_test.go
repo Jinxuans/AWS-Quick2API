@@ -69,6 +69,7 @@ func adminCall(t *testing.T, srv *Server, cookie *http.Cookie, method, path stri
 	req := httptest.NewRequest(method, path, reader)
 	req.AddCookie(cookie)
 	req.Header.Set(adminCSRFHeader, adminCSRFValue)
+	withConsoleOrigin(req)
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)
 	var out map[string]any

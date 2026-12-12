@@ -261,6 +261,36 @@ func TestClaudeIdentityDefaultsOnAndCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+func TestRedactAccountIdentityDefaultsOnAndCanBeTurnedOff(t *testing.T) {
+	t.Setenv("QUICK2API_REDACT_ACCOUNT_IDENTITY", "")
+	cfg, err := Load(writeConfig(t, "# nothing set\n"))
+	if err != nil || !cfg.RedactAccountIdentity {
+		t.Fatalf("default: on=%v err=%v, want on", cfg.RedactAccountIdentity, err)
+	}
+	cfg, err = Load(writeConfig(t, "redact_account_identity: false\n"))
+	if err != nil || cfg.RedactAccountIdentity {
+		t.Fatalf("explicit false: on=%v err=%v, want off", cfg.RedactAccountIdentity, err)
+	}
+	t.Setenv("QUICK2API_REDACT_ACCOUNT_IDENTITY", "false")
+	cfg, err = Load(writeConfig(t, "redact_account_identity: true\n"))
+	if err != nil || cfg.RedactAccountIdentity {
+		t.Fatalf("env false over file true: on=%v err=%v, want off", cfg.RedactAccountIdentity, err)
+	}
+}
+
+func TestQuickSystemPromptIsOffByDefaultAndBounded(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "# nothing set\n"))
+	if err != nil || cfg.QuickSystemPrompt != "" {
+		t.Fatalf("default: %q err=%v, want no system_prompt", cfg.QuickSystemPrompt, err)
+	}
+	if cfg, err = Load(writeConfig(t, "quick_system_prompt: \"Be brief.\"\n")); err != nil || cfg.QuickSystemPrompt != "Be brief." {
+		t.Fatalf("set: %q err=%v", cfg.QuickSystemPrompt, err)
+	}
+	if _, err = Load(writeConfig(t, "quick_system_prompt: \""+strings.Repeat("x", MaxQuickSystemPrompt+1)+"\"\n")); err == nil {
+		t.Fatal("a quick_system_prompt over the limit must be refused")
+	}
+}
+
 func TestSelfUpdateIsOffByDefaultAndEnvCanLockIt(t *testing.T) {
 	t.Setenv("QUICK2API_SELF_UPDATE", "")
 	cfg, err := Load(writeConfig(t, "# nothing set\n"))
@@ -375,5 +405,68 @@ func TestReplyCacheDefaultsOffAndNormalizesItsBounds(t *testing.T) {
 	cfg, err = Load(writeConfig(t, "reply_cache_sec: -5\nreply_cache_variants: -1\nreply_cache_entries: 0\n"))
 	if err != nil || cfg.ReplyCacheTTL() != 0 || cfg.ReplyCacheVariants != 3 || cfg.ReplyCacheEntries != 512 {
 		t.Fatalf("a negative ttl is off and bad bounds fall back: %+v err=%v", cfg, err)
+	}
+}
+
+func TestLoadQuotaWeighting(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "# unset\n"))
+	if err != nil || cfg.QuotaWeighting != "even" {
+		t.Fatalf("default quota_weighting = %q, err %v; want \"even\"", cfg.QuotaWeighting, err)
+	}
+	cfg, err = Load(writeConfig(t, "quota_weighting: stagger\n"))
+	if err != nil || cfg.QuotaWeighting != "stagger" {
+		t.Fatalf("quota_weighting = %q, err %v; want \"stagger\"", cfg.QuotaWeighting, err)
+	}
+	if _, err := Load(writeConfig(t, "quota_weighting: random\n")); err == nil || !strings.Contains(err.Error(), "quota_weighting") {
+		t.Fatalf("an unknown weighting must be rejected, got %v", err)
+	}
+}
+
+// client_ip_header names the one forwarding header believed behind a trusted
+// proxy: empty means the default, the name is canonicalized the way net/http
+// stores it, and anything that is not one header name is refused.
+func TestClientIPHeaderNormalization(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", DefaultClientIPHeader},
+		{"   ", DefaultClientIPHeader},
+		{"  X-Forwarded-For  ", "X-Forwarded-For"},
+		{"x-real-ip", "X-Real-Ip"},
+		{"CF-Connecting-IP", "Cf-Connecting-Ip"},
+	} {
+		got, err := NormalizeClientIPHeader(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeClientIPHeader(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"X Forwarded For", "X-Forwarded-For, X-Real-IP", "X-Forwarded-For:",
+		`"X-Forwarded-For"`, "X-Forwärts",
+	} {
+		if _, err := NormalizeClientIPHeader(bad); err == nil || !strings.Contains(err.Error(), "client_ip_header") {
+			t.Errorf("NormalizeClientIPHeader(%q) = %v, want a client_ip_header error", bad, err)
+		}
+	}
+}
+
+// Parse applies that validation: a hand-edited file and a console save both
+// refuse a bad client_ip_header, and the default is read from a file that
+// omits it.
+func TestClientIPHeaderInConfigFile(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "client_ip_header: x-real-ip\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClientIPHeader != "X-Real-Ip" {
+		t.Fatalf("client_ip_header = %q, want X-Real-Ip", cfg.ClientIPHeader)
+	}
+	plain, err := Load(writeConfig(t, "debug: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.ClientIPHeader != DefaultClientIPHeader {
+		t.Fatalf("client_ip_header = %q, want the default %q", plain.ClientIPHeader, DefaultClientIPHeader)
+	}
+	if _, err := Load(writeConfig(t, "client_ip_header: \"X Forwarded For\"\n")); err == nil || !strings.Contains(err.Error(), "client_ip_header") {
+		t.Fatalf("Load accepted a bad client_ip_header: %v", err)
 	}
 }

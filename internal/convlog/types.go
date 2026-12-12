@@ -99,16 +99,31 @@ type Attempt struct {
 	// SpareAgeMs is how long that socket had waited for it.
 	Warm       bool  `json:"warm,omitempty"`
 	SpareAgeMs int64 `json:"spare_age_ms,omitempty"`
+	// StagingMode is "import" when the earlier parts of the attempt's staged
+	// message went in with the imported history (staging_mode import).
+	StagingMode string `json:"staging_mode,omitempty"`
+	// Cohort is the account's experiment cohort, "exp" or "ctl"
+	// (experiment_percent): whether the experiments that are on applied.
+	Cohort string `json:"cohort,omitempty"`
 }
 
 // AttemptEnd closes an attempt. Retry names the recovery the gateway chose
 // after a failed attempt.
 type AttemptEnd struct {
-	N      int    `json:"n"`
-	OK     bool   `json:"ok"`
-	Frames int    `json:"frames,omitempty"`
-	Retry  string `json:"retry,omitempty"`
-	Error  *Error `json:"error,omitempty"`
+	N      int  `json:"n"`
+	OK     bool `json:"ok"`
+	Frames int  `json:"frames,omitempty"`
+	// UsageFrames counts the turn_usage frames Quick sent in the attempt,
+	// staged parts included; UsageRepeats those of them equal to the frame
+	// before and not counted. UsageMode is how a reply's frames after its
+	// first were combined: "single" (none had another), "summed",
+	// "cumulative" (a frame covering the reply's usage so far replaced it)
+	// or "mixed".
+	UsageFrames  int    `json:"usage_frames,omitempty"`
+	UsageRepeats int    `json:"usage_repeats,omitempty"`
+	UsageMode    string `json:"usage_mode,omitempty"`
+	Retry        string `json:"retry,omitempty"`
+	Error        *Error `json:"error,omitempty"`
 }
 
 // Error is an error code with its upstream message.

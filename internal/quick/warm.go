@@ -241,9 +241,18 @@ func (m *Manager) takeSpare(ctx context.Context, acct auth.Account, req TurnRequ
 	if err != nil {
 		return nil
 	}
+	// A spare is a connection too: a request waiting for one comes first.
+	queued := m.queuedAhead(req.RequestID, acct.ID)
 	p := &m.warm
 	p.mu.Lock()
 	s := p.spares[acct.ID]
+	if queued {
+		p.mu.Unlock()
+		if s != nil {
+			m.wakeFor(acct.ID)
+		}
+		return nil
+	}
 	delete(p.spares, acct.ID)
 	p.mu.Unlock()
 	if s == nil {
@@ -439,7 +448,8 @@ func (m *Manager) dialSpare() {
 // drawSpareAccount draws the account a spare is dialed on, the way a new
 // conversation draws its own: weighted by quota left, health and free
 // connections, among the accounts that hold no spare and have a connection to
-// spare. The account is marked as being dialed.
+// spare. An account that prompt affinity points new conversations at comes
+// first, the most recent first. The account is marked as being dialed.
 func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 	p := &m.warm
 	exclude := make(map[string]bool)
@@ -458,24 +468,55 @@ func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 			exclude[status.ID] = true
 		}
 	}
-	for range 3 {
-		acct, err := m.store.PickAccountExcluding(ctx, exclude, m.ConnectionLoad)
-		if err != nil {
-			return auth.Account{}, false
+	preferred := m.affinityAccounts()
+	draw := func(exclude map[string]bool) (auth.Account, bool) {
+		queue := preferred
+		pick := func() (auth.Account, error) {
+			for len(queue) > 0 {
+				id := queue[0]
+				queue = queue[1:]
+				if !exclude[id] {
+					if acct, err := m.store.EnsureAvailable(ctx, id); err == nil {
+						return acct, nil
+					}
+				}
+			}
+			return m.store.PickAccountExcluding(ctx, exclude, m.ConnectionLoad)
 		}
-		p.mu.Lock()
-		taken := p.stopped || p.dialing[acct.ID] || p.spares[acct.ID] != nil
-		if !taken {
-			p.dialing[acct.ID] = true
+		for range 3 {
+			acct, err := pick()
+			if err != nil {
+				return auth.Account{}, false
+			}
+			p.mu.Lock()
+			taken := p.stopped || p.dialing[acct.ID] || p.spares[acct.ID] != nil
+			if !taken {
+				p.dialing[acct.ID] = true
+			}
+			p.mu.Unlock()
+			if !taken {
+				return acct, true
+			}
+			// Another placement took it while this one drew.
+			exclude[acct.ID] = true
 		}
-		p.mu.Unlock()
-		if !taken {
+		return auth.Account{}, false
+	}
+	// Stagger mode keeps unstarted session windows for when no started
+	// account can take a spare; a failed held draw releases them.
+	if reserve := m.store.StaggerReserve(m.ConnectionLoad, time.Now()); len(reserve) > 0 {
+		held := make(map[string]bool, len(exclude)+len(reserve))
+		for id := range exclude {
+			held[id] = true
+		}
+		for id := range reserve {
+			held[id] = true
+		}
+		if acct, ok := draw(held); ok {
 			return acct, true
 		}
-		// Another placement took it while this one drew.
-		exclude[acct.ID] = true
 	}
-	return auth.Account{}, false
+	return draw(exclude)
 }
 
 // dropSpare closes the account's spare to free its connection and reports

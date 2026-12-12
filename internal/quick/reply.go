@@ -16,13 +16,30 @@ const usageLimitNotice = "You've reached your usage limit. Check your profile fo
 // renders. Tool calls arrive structured, so nothing is ever parsed out of the
 // assistant's text.
 type replyTranslator struct {
-	model      string
-	registry   *toolRegistry
+	model    string
+	registry *toolRegistry
+	// owns reports a session this conversation answers for (ownsThread), so a
+	// tool call another conversation made on its device is not delivered;
+	// nil when the translator speaks for no conversation.
+	owns       func(string) bool
 	textPrefix string
 	text       string // raw upstream text, for snapshot reconciliation
 	visible    string // filtered text the client received, for history
 	filter     *clientText
 	tools      []chat.Block
+	// redact replaces the serving account's identity in what the client
+	// receives (redact.go); nil when it is kept. textRedact and
+	// thinkingRedact hold back the end of the text and of the reasoning
+	// while it could still begin a secret.
+	redact         *redactor
+	textRedact     *redactStream
+	thinkingRedact *redactStream
+	// refusal holds back the opening of the text while the reply could be
+	// a soft refusal of the client tools (refusal.go); nil unless the turn
+	// may fail for one. shown is set once reasoning or text went to the
+	// client: a refusal after that passes on.
+	refusal *refusalCheck
+	shown   bool
 
 	hasUsage bool
 
@@ -53,8 +70,30 @@ type replyTranslator struct {
 	active bool
 }
 
-func newReplyTranslator(model, textPrefix string, registry *toolRegistry) *replyTranslator {
-	return &replyTranslator{model: model, registry: registry, textPrefix: textPrefix, filter: newClientText()}
+func newReplyTranslator(model, textPrefix string, registry *toolRegistry, redact *redactor, owns func(string) bool) *replyTranslator {
+	return &replyTranslator{
+		model: model, registry: registry, textPrefix: textPrefix, filter: newClientText(),
+		redact: redact, textRedact: redact.stream(), thinkingRedact: redact.stream(),
+		owns: owns,
+	}
+}
+
+// offloadSession names the conversation a tool call was made in: Quick puts it
+// in the arguments' _quickwork block, which sits beside the dispatch
+// envelope's params, so both places are read.
+func offloadSession(payload map[string]any) string {
+	args, _ := payload["arguments"].(map[string]any)
+	inner, _ := args["params"].(map[string]any)
+	for _, holder := range []map[string]any{args, inner} {
+		meta, ok := holder["_quickwork"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := meta["offload_session_id"].(string); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func (t *replyTranslator) textSeen() string {
@@ -103,7 +142,7 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 			return nil, false, nil
 		}
 		t.sawThinking = true
-		return []StreamEvent{{Kind: "thinking_delta", Text: delta}}, false, nil
+		return t.thinking(t.thinkingRedact.push(delta, false)), false, nil
 	case "turn_usage":
 		usage := parseUsage(payload)
 		if usage == nil {
@@ -113,11 +152,28 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		return []StreamEvent{{Kind: "turn_usage", Usage: usage}}, false, nil
 	case "tool_call":
 		t.active = true
+		// Quick routes a client tool call by the device that offers the
+		// tool, and a pool device serves several conversations in turn:
+		// the frame names the conversation that made the call, and another
+		// conversation's call is not this client's to answer.
+		if session := offloadSession(payload); session != "" && t.owns != nil && !t.owns(session) {
+			return []StreamEvent{{Kind: "diagnostic", Diag: &Diagnostic{
+				Event: "tool_call",
+				Detail: map[string]any{
+					"reason":  "another conversation made this call",
+					"tool":    stringField(payload, "tool_name"),
+					"call":    stringField(payload, "tool_call_id"),
+					"session": truncateBytes(session, maxDiagString),
+				},
+			}}}, false, nil
+		}
 		block, err := t.decodeTool(payload)
 		if err != nil {
 			return nil, false, err
 		}
+		block.Input = t.redact.json(block.Input)
 		t.tools = append(t.tools, block)
+		t.refusal.standDown()
 		encoded := block.Input
 		if len(encoded) == 0 {
 			encoded = json.RawMessage("{}")
@@ -148,8 +204,12 @@ func (t *replyTranslator) ingest(event inbound) ([]StreamEvent, bool, error) {
 		if !t.textReleased && !t.hasUsage && strings.TrimSpace(t.text) == usageLimitNotice {
 			return nil, false, &UpstreamError{Kind: "usage_blocked", Code: "usage_blocked", Msg: usageLimitNotice}
 		}
+		events := t.emit(out, true)
+		if t.refusal != nil && t.refusal.failed {
+			return nil, false, softRefusalFailure()
+		}
 		t.finished = true
-		return t.emit(out, true), true, nil
+		return events, true, nil
 	case "stream_ended", "turn_ended", "turn_completed", "chat_complete":
 		if event.kind != "stream_ended" && !t.active {
 			// Names other clients treat as terminal; at the start of a turn
@@ -307,31 +367,47 @@ func (t *replyTranslator) blocks() []chat.Block {
 
 // emit filters newly streamed raw text for the client and records exactly
 // what the client receives, so the history it replays matches the pooled
-// session key.
+// session key. Reasoning still held back goes first: the text ends it.
 func (t *replyTranslator) emit(raw string, finish bool) []StreamEvent {
+	events := t.thinking(t.thinkingRedact.push("", true))
 	// Quick can deliver its quota notice as ordinary text without token usage.
 	// Hold a matching prefix so the server can switch accounts before sending it.
 	if !t.textReleased {
 		t.held += raw
 		if !finish && !t.hasUsage && strings.HasPrefix(usageLimitNotice, strings.TrimSpace(t.text)) {
-			return nil
+			return events
 		}
 		t.textReleased = true
 		raw, t.held = t.held, ""
 	}
-	text := t.filter.push(raw, finish)
+	text, refused := t.refusal.push(t.textRedact.push(t.filter.push(raw, finish), finish), finish)
+	if refused && !t.shown {
+		// The turn fails for a retry; the client saw nothing of it.
+		t.refusal.failed = true
+		return events
+	}
 	if text == "" {
-		return nil
+		return events
 	}
 	if t.visible == "" {
 		if invisible(text) {
 			t.blank += text
-			return nil
+			return events
 		}
 		text, t.blank = t.blank+text, ""
 	}
 	t.visible += text
-	return []StreamEvent{{Kind: "text_delta", Text: text}}
+	t.shown = true
+	return append(events, StreamEvent{Kind: "text_delta", Text: text})
+}
+
+// thinking is the event carrying reasoning for the client, if any.
+func (t *replyTranslator) thinking(text string) []StreamEvent {
+	if text == "" {
+		return nil
+	}
+	t.shown = true
+	return []StreamEvent{{Kind: "thinking_delta", Text: text}}
 }
 
 // invisible reports text that shows nothing: whitespace, NUL and format

@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -12,7 +13,11 @@ import (
 // SetFields returns src with the given top-level keys set, rewriting only the
 // lines each key spans: comments, blank lines and order elsewhere stay as the
 // user wrote them (a full yaml.v3 round trip drops every blank line). A key
-// absent from src is appended. Values are int, bool, string or []string.
+// absent from src is appended only when its value differs from the default: a
+// key the file does not mention already reads as that default, and an older
+// release decodes config.yaml strictly (KnownFields), so a save must not
+// introduce a key an admin never changed. Values are int, bool, string or
+// []string.
 func SetFields(src []byte, values map[string]any) ([]byte, error) {
 	eol := "\n"
 	if bytes.Contains(src, []byte("\r\n")) {
@@ -79,12 +84,18 @@ func SetFields(src []byte, values map[string]any) ([]byte, error) {
 	}
 	var replacements []replacement
 	var appended []string
+	defaults := Default()
 	for _, key := range keys {
+		sp, ok := spans[key]
+		if !ok && reflect.DeepEqual(values[key], defaults.Get(key)) {
+			// The file does not mention the key, so it already reads as this
+			// value; adding a line could break an older release.
+			continue
+		}
 		rendered, err := renderField(key, values[key])
 		if err != nil {
 			return nil, err
 		}
-		sp, ok := spans[key]
 		if !ok {
 			appended = append(appended, rendered...)
 			continue

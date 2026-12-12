@@ -2,6 +2,7 @@ package quick
 
 import (
 	"context"
+	"log"
 	"time"
 
 	"quick2api/internal/auth"
@@ -131,7 +132,7 @@ func (m *Manager) takeConversation(c *conversation) bool {
 		if entry.conv != c {
 			continue
 		}
-		if !entry.evictable || c.closed.Load() {
+		if entry.waiting() || c.closed.Load() {
 			return false
 		}
 		delete(m.sessions, key)
@@ -265,7 +266,7 @@ func (c *conversation) settleStopped() {
 	m.markStick(c.currentStickKey(), c, stickStopped)
 	// Pooled under a key no request history produces, as one-shot so a full
 	// account retires it first and never keeps it dormant; takeFork finds it.
-	c.publishSession("stopped:"+NewUUID(), true, true)
+	c.publishSession("stopped:"+NewUUID(), nil, true)
 }
 
 // awaitStopped consumes the stopped reply's frames until Quick ends it.
@@ -284,13 +285,23 @@ func (c *conversation) awaitStopped(wait time.Duration) bool {
 				c.noteInbound(event.kind)
 				switch event.kind {
 				case "permission_request":
-					_, _ = c.answerPermission(c.registry, event)
+					if _, err := c.permission(event); err != nil {
+						return false
+					}
 				case "tool_call", "error", "stream_ended", "turn_failed", "session_error", "stream_error":
 					// A tool call nobody will answer or a broken stream:
 					// the session cannot be kept.
 					return false
 				case "turn_aborted":
 					return true
+				case "turn_usage":
+					// Evidence for an open question: whether Quick reports the
+					// usage of a reply it was asked to stop. A stopped turn's
+					// usage reaches no client either way.
+					if usage := parseUsage(event.payload); usage != nil {
+						log.Printf("[quick-ws] usage after stop_generation %s in=%d cr=%d cw=%d out=%d",
+							c.logTag(), usage.InputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usage.OutputTokens)
+					}
 				case "message_complete":
 					if event.payload["continuation_expected"] != true {
 						return true

@@ -4,6 +4,7 @@ import { useApp, usePoll } from "../store";
 import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
 import { Modal } from "../components/Modal";
 import { Button, ErrorLine, Field, IconButton, Pill, SearchInput, copyText } from "../components/ui";
+import { OnboardingSection } from "../components/Onboarding";
 
 /* ───────── wire types ───────── */
 
@@ -17,9 +18,15 @@ interface ConfigField {
   in_file?: boolean;
   comment?: string;
 }
+interface KeyUsageTotals {
+  requests?: number;
+  total_tokens?: number;
+}
 interface KeyLimits {
-  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number } | null;
+  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[] } | null;
   usage?: { day_requests?: number; requests?: number; tokens?: number };
+  today?: KeyUsageTotals;
+  month?: KeyUsageTotals;
   blocked?: string;
 }
 interface KeyList {
@@ -194,6 +201,8 @@ export function Settings() {
       <KeyCard title="管理 API Key" desc={<>脚本调用 <span className="mono">/admin/*</span>，不能访问 <span className="mono">/v1/*</span>。</>} list={view.admin_api_keys} kind="admin_api_keys"
         onCreate={() => void keyAction("admin_api_keys", "create")} onRevoke={(id) => void keyAction("admin_api_keys", "revoke", id)} onLimit={() => {}} />
 
+      <OnboardingSection keys={view.api_keys.keys} />
+
       <PasswordCard view={view} onDone={() => cfg.reload()} onError={onError} />
 
       {dirtyKeys.length > 0 && (
@@ -209,7 +218,7 @@ export function Settings() {
         <div className="dialog-body">
           <p>这是完整 Key <strong>唯一一次</strong>显示，关闭后只能看到打码形式。请现在复制保存。</p>
           <div className="copy-row">
-            <input className="mono-input" readOnly value={newKey} aria-label="新 Key" onFocus={(e) => e.target.select()} autoFocus />
+            <input id="new-key" name="new_key" className="mono-input" readOnly value={newKey} aria-label="新 Key" onFocus={(e) => e.target.select()} autoFocus />
             <Button onClick={async () => toast((await copyText(newKey)) ? "已复制" : "剪贴板不可用，请手动复制")}>复制</Button>
           </div>
         </div>
@@ -268,6 +277,10 @@ function limitsLine(l?: KeyLimits) {
   if (p?.expires_at) parts.push("到期 " + fmtFullDateTime(p.expires_at));
   parts.push(`今日 ${fmtNum(u.day_requests)}${p?.daily_requests ? " / " + fmtNum(p.daily_requests) : ""} 次`);
   parts.push(`Token ${fmtCompact(u.tokens)}${p?.total_tokens ? " / " + fmtCompact(p.total_tokens) : ""}`);
+  if (p?.max_concurrent) parts.push(`并发 ${p.max_concurrent}`);
+  if (p?.rpm) parts.push(`${p.rpm} RPM`);
+  if (l.today) parts.push(`今日 ${fmtNum(l.today.requests ?? 0)} 次 · ${fmtCompact(l.today.total_tokens ?? 0)} Token`);
+  if (l.month) parts.push(`本月 ${fmtNum(l.month.requests ?? 0)} 次 · ${fmtCompact(l.month.total_tokens ?? 0)} Token`);
   const blocked = l.blocked ? BLOCKED[l.blocked] : "";
   return <span className={`key-limits${blocked ? " is-blocked" : ""}`}>{blocked ? blocked + " · " : ""}{parts.join(" · ")}</span>;
 }
@@ -292,7 +305,8 @@ function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLim
               {inference && limitsLine(k.limits)}
             </div>
             <div className="btn-row">
-              {inference && <Button size="sm" variant="ghost" onClick={() => onLimit(k.id)} title="可用模型、过期时间、每日请求数、总 Token 数">限制</Button>}
+              {inference && <Button size="sm" variant="ghost" onClick={() => onLimit(k.id)} title="可用模型、过期时间、每日请求数、总 Token 数、并发与每分钟请求数">限制</Button>}
+              {inference && <a className="btn btn-ghost btn-sm" href={`/admin/keys/${k.id}/usage.csv`} download title="导出最近 31 天按模型拆分的用量 CSV">CSV</a>}
               <Button size="sm" variant="danger-ghost" disabled={!!list.locked_by || last} title={last ? "最后一个推理 Key 不能吊销" : "吊销后立即失效"} onClick={() => onRevoke(k.id)}>吊销</Button>
             </div>
           </div>
@@ -319,6 +333,9 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
   const [expires, setExpires] = useState("");
   const [daily, setDaily] = useState("0");
   const [tokens, setTokens] = useState("0");
+  const [concurrent, setConcurrent] = useState("0");
+  const [rpm, setRpm] = useState("0");
+  const [allowedIps, setAllowedIps] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -328,6 +345,9 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
     setExpires(p?.expires_at ? toLocalInput(p.expires_at) : "");
     setDaily(String(p?.daily_requests ?? 0));
     setTokens(String(p?.total_tokens ?? 0));
+    setConcurrent(String(p?.max_concurrent ?? 0));
+    setRpm(String(p?.rpm ?? 0));
+    setAllowedIps((p?.allowed_ips ?? []).join("\n"));
     setError("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keyId]);
@@ -341,6 +361,9 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
         expires_at: expires ? Math.floor(new Date(expires).getTime() / 1000) : 0,
         daily_requests: Math.max(0, parseInt(daily, 10) || 0),
         total_tokens: Math.max(0, parseInt(tokens, 10) || 0),
+        max_concurrent: Math.max(0, parseInt(concurrent, 10) || 0),
+        rpm: Math.max(0, parseInt(rpm, 10) || 0),
+        allowed_ips: allowedIps.split("\n").map((line) => line.trim()).filter(Boolean),
       };
     }
     if (action === "reset_usage" && !(await confirm({ title: "重置用量", body: "把这个 Key 的今日请求数、累计请求数和 Token 用量清零？", confirmLabel: "重置", danger: true }))) return;
@@ -367,6 +390,13 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
             <Field label="每日请求数" htmlFor="kl-daily" hint="0 表示不限。"><input id="kl-daily" type="number" min={0} value={daily} onChange={(e) => setDaily(e.target.value)} /></Field>
             <Field label="总 Token 数" htmlFor="kl-tokens" hint="0 表示不限。"><input id="kl-tokens" type="number" min={0} value={tokens} onChange={(e) => setTokens(e.target.value)} /></Field>
           </div>
+          <div className="form-row">
+            <Field label="同时进行" htmlFor="kl-concurrent" hint="同一时刻最多几个请求，0 表示不限。"><input id="kl-concurrent" type="number" min={0} value={concurrent} onChange={(e) => setConcurrent(e.target.value)} /></Field>
+            <Field label="每分钟请求" htmlFor="kl-rpm" hint="滚动 60 秒内的请求数，0 表示不限。"><input id="kl-rpm" type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} /></Field>
+          </div>
+          <Field label="允许的 IP" htmlFor="kl-ips" hint="每行一个 IP 或 CIDR，留空表示不限；按可信代理后的客户端地址判断。">
+            <textarea id="kl-ips" className="mono-input" rows={3} value={allowedIps} onChange={(e) => setAllowedIps(e.target.value)} placeholder={"203.0.113.4\n10.0.0.0/8\n2001:db8::/32"} />
+          </Field>
           {error && <div className="error-line" role="alert">{error}</div>}
         </div>
         <div className="dialog-foot">
@@ -408,7 +438,7 @@ function PasswordCard({ view, onDone, onError }: { view: ConfigView; onDone: () 
       <div className="card-head"><div><h2 className="card-title">管理员密码</h2><p className="card-desc">修改后其他已登录的控制台会话会退出。</p></div></div>
       <form className="card-body stack pass-form" onSubmit={submit}>
         {locked && <p className="field-hint">管理员密码由环境变量 {locked} 设置，不能在这里修改。</p>}
-        <input type="text" value="root" autoComplete="username" readOnly hidden />
+        <input id="admin-username" name="username" type="text" value="root" autoComplete="username" readOnly hidden />
         <Field label="当前密码" htmlFor="pw-cur"><input id="pw-cur" type="password" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} disabled={!!locked} /></Field>
         <div className="form-row">
           <Field label="新密码" htmlFor="pw-new" hint="至少 12 个字符"><input id="pw-new" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} disabled={!!locked} /></Field>

@@ -27,8 +27,8 @@ func TestSkillPreloadMissIsRetriedThenReported(t *testing.T) {
 	if response.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502 once the retries are used up: %s", response.Code, response.Body.String())
 	}
-	if text := response.Body.String(); !strings.Contains(text, "gave up") && !strings.Contains(text, "client tools") {
-		t.Fatalf("the error should say the client tools were not loaded: %s", text)
+	if text := response.Body.String(); !strings.Contains(text, "(request id: ") {
+		t.Fatalf("the error must name the request id: %s", text)
 	}
 	if strings.Contains(response.Body.String(), "I cannot use the tools") {
 		t.Fatalf("a reply without the client tools must not reach the client: %s", response.Body.String())

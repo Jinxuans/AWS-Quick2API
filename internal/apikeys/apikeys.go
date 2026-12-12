@@ -13,12 +13,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"quick2api/internal/tempfiles"
 )
 
 // Policy limits one key. A zero field sets no limit.
@@ -34,6 +38,14 @@ type Policy struct {
 	DailyRequests int `json:"daily_requests,omitempty"`
 	// TotalTokens caps the tokens the key may consume in all.
 	TotalTokens int64 `json:"total_tokens,omitempty"`
+	// MaxConcurrent caps the turns this key may have in flight at once.
+	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// RPM caps requests in a rolling 60 seconds.
+	RPM int `json:"rpm,omitempty"`
+	// AllowedIPs limits where the key may be used: IPs or CIDRs, each entry
+	// checked against the trusted-proxy-aware client address. Empty allows
+	// any address.
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
 }
 
 // Usage is what a key has consumed.
@@ -48,19 +60,66 @@ type Usage struct {
 
 // Limit errors returned by Admit.
 var (
-	ErrExpired     = errors.New("this API key has expired")
-	ErrDailyLimit  = errors.New("this API key has used its requests for today")
-	ErrTokenQuota  = errors.New("this API key has used its token quota")
-	errUnknownFile = errors.New("unrecognized API key policy file")
+	ErrExpired         = errors.New("this API key has expired")
+	ErrDailyLimit      = errors.New("this API key has used its requests for today")
+	ErrTokenQuota      = errors.New("this API key has used its token quota")
+	ErrConcurrentLimit = errors.New("this API key has too many requests in flight")
+	ErrRateLimit       = errors.New("this API key is sending requests too fast")
+	errUnknownFile     = errors.New("unrecognized API key policy file")
+)
+
+// LimitError is a per-key limit that clears on its own; RetryAfter says when.
+type LimitError struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *LimitError) Error() string { return e.Err.Error() }
+
+func (e *LimitError) Unwrap() error { return e.Err }
+
+// ModelUse is one day's requests and tokens for one served model.
+type ModelUse struct {
+	Requests   int   `json:"requests"`
+	Input      int64 `json:"input"`
+	CacheRead  int64 `json:"cache_read"`
+	CacheWrite int64 `json:"cache_write"`
+	Output     int64 `json:"output"`
+}
+
+// DayUse is one UTC day's use by served model, kept for the direct-sale
+// reports. Days are plain dates so the file stays readable.
+type DayUse struct {
+	Day    string               `json:"day"`
+	Models map[string]*ModelUse `json:"models"`
+}
+
+const (
+	// maxUsageDays is the reporting window: today and the 30 days before it.
+	maxUsageDays = 31
+	// maxUsageModelsPerDay bounds a day's model names, so a client sending
+	// made-up names cannot grow the file without limit.
+	maxUsageModelsPerDay = 32
+	otherUsageModel      = "(other)"
 )
 
 type entry struct {
 	Policy *Policy `json:"policy,omitempty"`
 	Usage  Usage   `json:"usage"`
+	// Days keeps the per-model usage of the reporting window, oldest first.
+	Days []DayUse `json:"days,omitempty"`
 }
 
 type fileFormat struct {
 	Keys map[string]*entry `json:"keys"`
+}
+
+// runtime is what a key is doing right now: its turns in flight and the
+// request times of the last rolling minute. Neither is saved: a restart starts
+// the window and the slots empty, which is what a fresh process can serve.
+type runtime struct {
+	inflight int
+	recent   []time.Time
 }
 
 // Store holds the limits and usage of every key. The zero value is not
@@ -74,6 +133,7 @@ type Store struct {
 	flushMu sync.Mutex
 	mu      sync.Mutex
 	entries map[string]*entry
+	runtime map[string]*runtime
 	dirty   bool
 	now     func() time.Time
 }
@@ -86,13 +146,14 @@ func ID(key string) string {
 
 // NewMemory returns a store that keeps nothing on disk.
 func NewMemory() *Store {
-	return &Store{entries: map[string]*entry{}, now: time.Now}
+	return &Store{entries: map[string]*entry{}, runtime: map[string]*runtime{}, now: time.Now}
 }
 
 // Open loads the store kept at file, which need not exist yet. A file that
 // exists but cannot be read is an error: starting without it would lift
 // every limit it sets.
 func Open(file string) (*Store, error) {
+	_, _ = tempfiles.Sweep(filepath.Dir(file), filepath.Base(file)+".*.tmp", tempfiles.StaleAge)
 	s := NewMemory()
 	s.path = file
 	data, err := os.ReadFile(file)
@@ -136,17 +197,8 @@ func (s *Store) Admit(key string, count bool) error {
 	defer s.mu.Unlock()
 	e := s.entries[id]
 	now := s.now()
-	if e != nil && e.Policy != nil {
-		p := e.Policy
-		if p.ExpiresAt > 0 && now.Unix() >= p.ExpiresAt {
-			return ErrExpired
-		}
-		if p.TotalTokens > 0 && e.Usage.Tokens >= p.TotalTokens {
-			return ErrTokenQuota
-		}
-		if p.DailyRequests > 0 && e.Usage.Day == today(now) && e.Usage.DayRequests >= p.DailyRequests {
-			return ErrDailyLimit
-		}
+	if err := checkPolicy(e, now); err != nil {
+		return err
 	}
 	if !count {
 		return nil
@@ -163,6 +215,86 @@ func (s *Store) Admit(key string, count bool) error {
 	e.Usage.LastUsedAt = now.Unix()
 	s.dirty = true
 	return nil
+}
+
+// checkPolicy applies the limits a policy puts on a request, without counting
+// it.
+func checkPolicy(e *entry, now time.Time) error {
+	if e == nil || e.Policy == nil {
+		return nil
+	}
+	p := e.Policy
+	if p.ExpiresAt > 0 && now.Unix() >= p.ExpiresAt {
+		return ErrExpired
+	}
+	if p.TotalTokens > 0 && e.Usage.Tokens >= p.TotalTokens {
+		return ErrTokenQuota
+	}
+	if p.DailyRequests > 0 && e.Usage.Day == today(now) && e.Usage.DayRequests >= p.DailyRequests {
+		return ErrDailyLimit
+	}
+	return nil
+}
+
+// BeginTurn admits one counted request for key: it checks the policy, counts
+// the request, records it in the rolling minute and takes a concurrency slot.
+// release must run exactly once on every exit path, including a panic.
+func (s *Store) BeginTurn(key string) (release func(), err error) {
+	id := ID(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	e := s.entries[id]
+	if err := checkPolicy(e, now); err != nil {
+		return nil, err
+	}
+	rt := s.runtime[id]
+	if rt == nil {
+		rt = &runtime{}
+		s.runtime[id] = rt
+	}
+	cutoff := now.Add(-time.Minute)
+	recent := rt.recent[:0]
+	for _, at := range rt.recent {
+		if at.After(cutoff) {
+			recent = append(recent, at)
+		}
+	}
+	rt.recent = recent
+	var p *Policy
+	if e != nil {
+		p = e.Policy
+	}
+	if p != nil && p.RPM > 0 && len(rt.recent) >= p.RPM {
+		retry := time.Minute - now.Sub(rt.recent[0])
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return nil, &LimitError{Err: ErrRateLimit, RetryAfter: retry}
+	}
+	if p != nil && p.MaxConcurrent > 0 && rt.inflight >= p.MaxConcurrent {
+		return nil, &LimitError{Err: ErrConcurrentLimit, RetryAfter: time.Second}
+	}
+	if e == nil {
+		e = &entry{}
+		s.entries[id] = e
+	}
+	if day := today(now); e.Usage.Day != day {
+		e.Usage.Day, e.Usage.DayRequests = day, 0
+	}
+	e.Usage.DayRequests++
+	e.Usage.Requests++
+	e.Usage.LastUsedAt = now.Unix()
+	s.dirty = true
+	rt.recent = append(rt.recent, now)
+	rt.inflight++
+	return func() {
+		s.mu.Lock()
+		if rt.inflight > 0 {
+			rt.inflight--
+		}
+		s.mu.Unlock()
+	}, nil
 }
 
 // AllowsModel reports whether key may call model.
@@ -184,6 +316,95 @@ func matchModel(patterns []string, model string) bool {
 		}
 	}
 	return false
+}
+
+// RecordUsage adds one finished request's tokens to key's day and served
+// model. It only touches memory; the store's usual flush saves it. model is
+// the served model as a client names it.
+func (s *Store) RecordUsage(key, day, model string, input, cacheRead, cacheWrite, output int64) {
+	if key == "" || day == "" {
+		return
+	}
+	if strings.TrimSpace(model) == "" {
+		model = "unknown"
+	}
+	id := ID(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[id]
+	if e == nil {
+		e = &entry{}
+		s.entries[id] = e
+	}
+	if when, err := time.Parse("2006-01-02", day); err == nil {
+		cutoff := when.AddDate(0, 0, -(maxUsageDays - 1)).Format("2006-01-02")
+		keep := e.Days[:0]
+		for _, d := range e.Days {
+			if d.Day >= cutoff {
+				keep = append(keep, d)
+			}
+		}
+		e.Days = keep
+	}
+	var dayUse *DayUse
+	for i := range e.Days {
+		if e.Days[i].Day == day {
+			dayUse = &e.Days[i]
+			break
+		}
+	}
+	if dayUse == nil {
+		e.Days = append(e.Days, DayUse{Day: day, Models: map[string]*ModelUse{}})
+		sort.Slice(e.Days, func(i, j int) bool { return e.Days[i].Day < e.Days[j].Day })
+		for i := range e.Days {
+			if e.Days[i].Day == day {
+				dayUse = &e.Days[i]
+				break
+			}
+		}
+	}
+	if dayUse.Models == nil {
+		dayUse.Models = map[string]*ModelUse{}
+	}
+	m := dayUse.Models[model]
+	if m == nil && len(dayUse.Models) >= maxUsageModelsPerDay {
+		model = otherUsageModel
+		m = dayUse.Models[model]
+	}
+	if m == nil {
+		m = &ModelUse{}
+		dayUse.Models[model] = m
+	}
+	m.Requests++
+	m.Input += input
+	m.CacheRead += cacheRead
+	m.CacheWrite += cacheWrite
+	m.Output += output
+	s.dirty = true
+}
+
+// UsageDays returns a key's daily per-model use for the reporting window,
+// oldest day first.
+func (s *Store) UsageDays(key string) []DayUse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[ID(key)]
+	if e == nil {
+		return nil
+	}
+	out := make([]DayUse, len(e.Days))
+	for i, d := range e.Days {
+		models := make(map[string]*ModelUse, len(d.Models))
+		for name, use := range d.Models {
+			if use == nil {
+				continue
+			}
+			copied := *use
+			models[name] = &copied
+		}
+		out[i] = DayUse{Day: d.Day, Models: models}
+	}
+	return out
 }
 
 // AddTokens charges tokens a request of key consumed.
@@ -220,12 +441,13 @@ func (s *Store) Lookup(key string) (*Policy, Usage) {
 	}
 	p := *e.Policy
 	p.Models = append([]string(nil), p.Models...)
+	p.AllowedIPs = append([]string(nil), p.AllowedIPs...)
 	return &p, usage
 }
 
 // Validate rejects a policy that could not work as written.
 func (p Policy) Validate() error {
-	if p.DailyRequests < 0 || p.TotalTokens < 0 || p.ExpiresAt < 0 {
+	if p.DailyRequests < 0 || p.TotalTokens < 0 || p.ExpiresAt < 0 || p.MaxConcurrent < 0 || p.RPM < 0 {
 		return errors.New("limits must not be negative")
 	}
 	for _, m := range p.Models {
@@ -234,6 +456,21 @@ func (p Policy) Validate() error {
 		}
 		if _, err := path.Match(m, ""); err != nil {
 			return fmt.Errorf("model pattern %q is invalid", m)
+		}
+	}
+	for _, entry := range p.AllowedIPs {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return errors.New("allowed_ips entries must not be empty")
+		}
+		if strings.Contains(entry, "/") {
+			if _, err := netip.ParsePrefix(entry); err != nil {
+				return fmt.Errorf("allowed_ips entry %q is not an IP or CIDR", entry)
+			}
+			continue
+		}
+		if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("allowed_ips entry %q is not an IP or CIDR", entry)
 		}
 	}
 	return nil
@@ -251,6 +488,10 @@ func (s *Store) SetPolicy(key string, p *Policy) error {
 		clean.Models = nil
 		for _, m := range p.Models {
 			clean.Models = append(clean.Models, strings.TrimSpace(m))
+		}
+		clean.AllowedIPs = nil
+		for _, entry := range p.AllowedIPs {
+			clean.AllowedIPs = append(clean.AllowedIPs, strings.TrimSpace(entry))
 		}
 		p = &clean
 	}
@@ -283,6 +524,7 @@ func (s *Store) ResetUsage(key string) error {
 	s.mu.Lock()
 	if e := s.entries[ID(key)]; e != nil {
 		e.Usage = Usage{}
+		e.Days = nil
 		s.dirty = true
 	}
 	s.mu.Unlock()

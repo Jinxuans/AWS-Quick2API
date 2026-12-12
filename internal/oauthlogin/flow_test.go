@@ -227,6 +227,52 @@ func TestPastedAddressesRunTheStepsAndStrayOnesAreRefused(t *testing.T) {
 	}
 }
 
+// The consent page's own address carries this login's state but no code. A
+// paste of it must not end the login, and neither the sign-in link nor the
+// consent page is a callback to run.
+func TestConsentAddressWithoutCodeIsRefusedAndTheLoginSurvives(t *testing.T) {
+	aws := newFakeAWS(t)
+	var got Result
+	flow := startFlow(t, aws.options(func(_ context.Context, r Result) (string, error) {
+		got = r
+		return "", nil
+	}))
+	nonce, port := signInParts(t, flow)
+	next, err := flow.Paste(callbackURL(port, nonce, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consent, _ := url.Parse(next)
+	state := consent.Query().Get("state")
+
+	if _, err := flow.Paste("http://127.0.0.1:" + port + "/?state=" + url.QueryEscape(state)); !IsRejected(err) || !strings.Contains(err.Error(), "carries no code") {
+		t.Fatalf("consent address without a code: got %v, want a refusal", err)
+	}
+	if flow.Phase() != PhaseAuthorize {
+		t.Fatalf("the refusal ended the login: phase %s", flow.Phase())
+	}
+	if _, err := flow.Paste(next); !IsRejected(err) || !strings.Contains(err.Error(), "consent page") {
+		t.Fatalf("the consent page itself: got %v, want a refusal naming it", err)
+	}
+	if _, err := flow.Paste(flow.URL()); !IsRejected(err) || !strings.Contains(err.Error(), "sign-in link") {
+		t.Fatalf("the sign-in link itself: got %v, want a refusal naming it", err)
+	}
+	// Repeating step 1 is idempotent; the loopback listener relies on it.
+	if again, err := flow.Paste(callbackURL(port, nonce, nil)); err != nil || again != next {
+		t.Fatalf("repeating step 1: %q %v", again, err)
+	}
+	if flow.Phase() != PhaseAuthorize {
+		t.Fatalf("phase after the refusals: %s", flow.Phase())
+	}
+	if next, err := flow.Paste("http://127.0.0.1:" + port + "/?code=the-code&state=" + url.QueryEscape(state)); err != nil || next != "" {
+		t.Fatalf("a valid code after the refusals: %q %v", next, err)
+	}
+	<-flow.Done()
+	if flow.Phase() != PhaseDone || flow.Err() != nil || got.Email != "a@example.com" {
+		t.Fatalf("phase %s err %v result %+v", flow.Phase(), flow.Err(), got)
+	}
+}
+
 // The tenant comes from the sign-in callback only: one without it fails the
 // login instead of guessing an address whose quota could never be read.
 func TestSignInWithoutTenantFailsTheLogin(t *testing.T) {

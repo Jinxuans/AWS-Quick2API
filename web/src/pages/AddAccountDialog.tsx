@@ -10,6 +10,7 @@ interface LoginView {
   phase: "login" | "authorize" | "saving" | "done" | "failed";
   url: string;
   authorize_url?: string;
+  callback_port?: number;
   expires_in_sec?: number;
   error?: string;
   account?: { id: string; email?: string };
@@ -26,8 +27,6 @@ const PHASE: Record<LoginView["phase"], [string, "ok" | "warn" | "err" | "info"]
   failed: ["未完成", "err"],
 };
 const HINT: Partial<Record<LoginView["phase"], string>> = {
-  login: "在打开的页面登录要添加的账号，再在 AWS 授权页点「允许」。浏览器在这台机器上时会自动完成，不需要复制任何链接。",
-  authorize: "已登录，请在 AWS 授权页点「允许」。浏览器不在这台机器上时，打开上面的授权链接。",
   saving: "正在换取 Token 并保存账号…",
 };
 
@@ -61,6 +60,7 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
   const [proxy, setProxy] = useState("");
   const [view, setView] = useState<LoginView | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pasteBusy, setPasteBusy] = useState(false);
   const [paste, setPaste] = useState("");
   const [msg, setMsg] = useState<{ kind: "error" | "warn" | "ok"; text: string } | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -126,15 +126,40 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
   };
 
   const submitPaste = async () => {
-    if (!view || !paste.trim()) return;
+    const raw = paste.trim();
+    if (!view || !raw || pasteBusy) return;
+    const wasLogin = view.phase === "login";
+    // Opened inside the click so the popup blocker lets it through: the
+    // sign-in step answers with the consent page to open in it.
+    const win = wasLogin ? window.open("", "_blank") : null;
+    setPasteBusy(true);
     try {
-      const v = await api<LoginView>("/admin/oauth/paste", { body: { login_id: view.login_id, url: paste.trim() } });
+      const v = await api<LoginView>("/admin/oauth/paste", { body: { login_id: view.login_id, url: raw } });
       setPaste("");
-      setMsg(null);
+      if (win) {
+        if (v.phase === "authorize" && v.authorize_url) {
+          win.opener = null;
+          win.location.href = v.authorize_url;
+        } else {
+          win.close();
+        }
+      }
       apply(v);
+      const nextAddress = `http://127.0.0.1:${v.callback_port || view.callback_port || "<port>"}/?code=…&state=…`;
+      if (wasLogin && v.phase === "authorize") {
+        const opened = win ? "AWS 授权页已在新标签页打开" : "请点上面的「打开 AWS 授权页」";
+        setMsg({ kind: "ok", text: `第 1 步已完成，${opened}。请点「允许」，然后把浏览器停住的 ${nextAddress} 地址粘贴到这里。` });
+      } else if (!wasLogin && v.phase === "authorize" && (/[?&]nonce=/.test(raw) || /\/callback(\?|$)/.test(raw))) {
+        setMsg({ kind: "warn", text: `第 1 步已经完成，这条是登录后的回调地址。现在需要第 2 步：点「允许」后浏览器停住的 ${nextAddress} 地址。` });
+      } else if (v.phase === "login" || v.phase === "authorize") {
+        setMsg(null);
+      }
     } catch (e) {
+      win?.close();
       setMsg({ kind: "error", text: errMessage(e) });
       void poll(view.login_id);
+    } finally {
+      setPasteBusy(false);
     }
   };
 
@@ -147,7 +172,10 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
   };
 
   const ended = view && (view.phase === "done" || view.phase === "failed");
-  const link = view ? (view.phase === "authorize" && view.authorize_url ? view.authorize_url : view.url) : "";
+  const port = view?.callback_port ? String(view.callback_port) : "<port>";
+  const loginAddress = `http://localhost:${port}/callback?nonce=…`;
+  const consentAddress = `http://127.0.0.1:${port}/?code=…&state=…`;
+  const consentPhase = view?.phase === "authorize";
 
   return (
     <>
@@ -162,17 +190,46 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
             <Pill tone={PHASE[view.phase][1]}>{PHASE[view.phase][0]}</Pill>
             {view.expires_in_sec ? <span className="t-caption">{Math.ceil(view.expires_in_sec / 60)} 分钟内有效</span> : null}
           </div>
+          {!ended && (
+            <>
+              <ol className="login-steps" aria-label="浏览器不在网关这台机器上时的两步">
+                <li className={`login-step${consentPhase ? " is-done" : " is-current"}`}>
+                  <div className="step-head"><span className="step-no">1</span>登录 quick.aws.com</div>
+                  <p className="field-hint">打开下面的登录链接，登录要添加的账号。浏览器会停在这个地址：</p>
+                  <code className="step-addr">{loginAddress}</code>
+                </li>
+                <li className={`login-step${consentPhase ? " is-current" : ""}`}>
+                  <div className="step-head"><span className="step-no">2</span>在 AWS 授权页点「允许」</div>
+                  <p className="field-hint">授权后浏览器会停在这个地址：</p>
+                  <code className="step-addr">{consentAddress}</code>
+                </li>
+              </ol>
+              <p className="field-hint">浏览器停住的页面打不开是正常的，要复制的是地址栏里的完整地址。浏览器就在网关这台机器上时，两步都会自动完成，不需要粘贴。</p>
+            </>
+          )}
           <div className="copy-row">
-            <input className="mono-input" readOnly value={link} aria-label="登录链接" onFocus={(e) => e.target.select()} />
-            <IconButton icon="copy" label="复制链接" onClick={async () => toast((await copyText(link)) ? "已复制链接" : "剪贴板不可用，请手动复制", "ok")} />
-            <a className="icon-btn" href={link} target="_blank" rel="noopener noreferrer" aria-label="在新标签页打开" title="在新标签页打开"><Icon name="external" size={16} /></a>
+            <input className="mono-input" readOnly value={view.url} aria-label="登录链接" onFocus={(e) => e.target.select()} />
+            <IconButton icon="copy" label="复制登录链接" onClick={async () => toast((await copyText(view.url)) ? "已复制登录链接" : "剪贴板不可用，请手动复制", "ok")} />
+            <a className="icon-btn" href={view.url} target="_blank" rel="noopener noreferrer" aria-label="打开登录链接" title="打开登录链接"><Icon name="external" size={16} /></a>
           </div>
+          {consentPhase && view.authorize_url && (
+            <>
+              <a className="btn btn-primary btn-md login-open" href={view.authorize_url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={16} />打开 AWS 授权页</a>
+              <div className="copy-row">
+                <input className="mono-input" readOnly value={view.authorize_url} aria-label="AWS 授权链接" onFocus={(e) => e.target.select()} />
+                <IconButton icon="copy" label="复制授权链接" onClick={async () => toast((await copyText(view.authorize_url!)) ? "已复制授权链接" : "剪贴板不可用，请手动复制", "ok")} />
+              </div>
+            </>
+          )}
           {HINT[view.phase] && <p className="field-hint">{HINT[view.phase]}</p>}
           {!ended && (
-            <Field label="浏览器不在这台机器上？" hint="授权后浏览器会跳到一个本机地址，把它复制到这里。">
+            <Field
+              label={consentPhase ? "第 2 步：点「允许」后浏览器停住的地址" : "第 1 步：登录后浏览器停住的地址"}
+              hint={consentPhase ? "点「允许」后浏览器会停在 127.0.0.1 地址；页面打不开是正常的，粘贴地址栏里的完整地址。" : "登录后浏览器会停在 localhost 地址；页面打不开是正常的，粘贴地址栏里的完整地址。"}
+            >
               <div className="copy-row">
-                <input className="mono-input" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder="http://127.0.0.1:…/callback?code=…" aria-label="跳转后的地址" />
-                <Button onClick={() => void submitPaste()} disabled={!paste.trim()}>提交</Button>
+                <input className="mono-input" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder={consentPhase ? consentAddress : loginAddress} aria-label="跳转后的地址" />
+                <Button loading={pasteBusy} onClick={() => void submitPaste()} disabled={!paste.trim() || pasteBusy}>提交</Button>
               </div>
             </Field>
           )}

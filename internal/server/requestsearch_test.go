@@ -146,6 +146,7 @@ func TestAdminRequestSearchNeedsContentAndAdmin(t *testing.T) {
 	post := httptest.NewRequest(http.MethodPost, "/admin/requests/search?q=job", nil)
 	post.AddCookie(adminCookie(t, srv))
 	post.Header.Set("X-Requested-With", "quick2api-ui")
+	withConsoleOrigin(post)
 	wp := httptest.NewRecorder()
 	srv.ServeHTTP(wp, post)
 	if wp.Code != http.StatusMethodNotAllowed {

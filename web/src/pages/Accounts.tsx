@@ -386,7 +386,7 @@ export function Accounts() {
                       <StateBadge state={a.state} />
                       <div className="cell-sub">{stateSub(a, cd)}</div>
                     </td>
-                    <td><QuotaCell used={a.quota?.monthly_used} limit={a.quota?.monthly_limit} /></td>
+                    <td><QuotaCell used={a.quota?.monthly_used} limit={a.quota?.monthly_limit} age={a.quota_age_sec} /></td>
                     <td className="col-hide-md"><QuotaCell used={a.quota?.session_used} limit={a.quota?.session_limit} /></td>
                     <td className="col-hide-md"><span className={`mono proxy-cell truncate${a.proxy ? "" : " t-muted"}`} title={a.proxy}>{a.proxy ? a.proxy.replace(/^[a-z0-9+]+:\/\//i, "") : "直连"}</span></td>
                     <td className="col-hide-lg mono">{a.access_expires_in_sec > 0 ? fmtShortDuration(a.access_expires_in_sec) : <span className="t-muted">待刷新</span>}</td>
@@ -470,13 +470,14 @@ function stateSub(a: Account, cd: number): string {
   return "";
 }
 
-function QuotaCell({ used, limit }: { used?: number; limit?: number }) {
+function QuotaCell({ used, limit, age }: { used?: number; limit?: number; age?: number }) {
   if (used === undefined || !limit) return <span className="t-muted">未拉取</span>;
   const p = pct(used, limit);
   return (
     <div className="quota-cell">
       <div className="row-between"><span className="mono">{fmtNum(used)}<span className="t-muted">/{fmtNum(limit)}</span></span><span className="mono t-muted">{p}%</span></div>
       <Meter value={p} label="配额已用" />
+      {age !== undefined && age > 0 && <div className="cell-sub">读数 {Math.max(1, Math.round(age / 60))} 分钟前</div>}
     </div>
   );
 }

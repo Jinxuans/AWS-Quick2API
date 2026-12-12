@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -160,5 +161,60 @@ func TestResponsesStreamCompletesWithServedModel(t *testing.T) {
 	}
 	if models["response.created"] != "quick-opus-5.5" || models["response.completed"] != testClientModel {
 		t.Fatalf("created must echo the request on a cold start and completed must name the served model, got %v", models)
+	}
+}
+
+// The monitor counts what each mode is really served over 24 hours, keeps the
+// last model per account, and raises served_model_changed once when a mode or
+// an account drifts from the majority.
+func TestServedModelMonitorCountsAndAlerts(t *testing.T) {
+	var m servedModels
+	clock := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+	type alert struct {
+		key     string
+		details map[string]any
+	}
+	var alerts []alert
+	m.onMismatch = func(key, message string, details map[string]any) {
+		alerts = append(alerts, alert{key: key, details: details})
+	}
+	sonnet := &quick.TurnUsage{ServedModelID: "us.anthropic.claude-sonnet-5"}
+	opus := &quick.TurnUsage{ServedModelID: "us.anthropic.claude-opus-5-5"}
+	for range 30 {
+		m.record("a1", "smart", sonnet)
+	}
+	for range 20 {
+		m.record("a2", "smart", opus)
+	}
+	// a2 serves a model that is not the mode's majority: one account alert.
+	// Its last 20 turns are opus while the 24-hour majority is still sonnet:
+	// one mode alert.
+	if len(alerts) != 2 {
+		t.Fatalf("alerts = %+v, want one account and one mode event", alerts)
+	}
+	if alerts[0].details["account_id"] != "a2" || alerts[0].details["model"] != "claude-opus-5-5" {
+		t.Fatalf("account alert = %+v", alerts[0])
+	}
+	if alerts[1].details["mode"] != "smart" || alerts[1].details["recent"] != "claude-opus-5-5" || alerts[1].details["majority"] != "claude-sonnet-5" {
+		t.Fatalf("mode alert = %+v", alerts[1])
+	}
+
+	snap := m.snapshot()
+	if len(snap.Modes) != 1 || snap.Modes[0].Mode != "smart" || snap.Modes[0].Total != 50 ||
+		snap.Modes[0].Models["claude-sonnet-5"] != 30 || snap.Modes[0].Models["claude-opus-5-5"] != 20 ||
+		snap.Modes[0].Majority != "claude-sonnet-5" {
+		t.Fatalf("snapshot modes = %+v", snap.Modes)
+	}
+	if len(snap.Accounts) != 2 || snap.Accounts[0] != (ServedAccount{AccountID: "a1", Mode: "smart", Model: "claude-sonnet-5"}) {
+		t.Fatalf("snapshot accounts = %+v", snap.Accounts)
+	}
+
+	// A day later the old counts are gone: the mode's majority is what it
+	// serves now.
+	clock = clock.Add(25 * time.Hour)
+	m.record("a1", "smart", opus)
+	if got := m.snapshot().Modes[0]; got.Total != 1 || got.Majority != "claude-opus-5-5" {
+		t.Fatalf("after pruning = %+v", got)
 	}
 }

@@ -101,3 +101,49 @@ func TestEnvLockedNamesTheOverridingVariable(t *testing.T) {
 		t.Fatal("an ignored QUICK2API_DEBUG value must not lock debug")
 	}
 }
+
+// A key the file does not mention already reads as its default. A console
+// save must not append it: v1.3.0 decodes config.yaml with KnownFields and
+// would refuse to start on a key it has never heard of.
+func TestSetFieldsSkipsAbsentKeysAtTheirDefaults(t *testing.T) {
+	src := []byte("# mine\nsession_ttl_sec: 300\n")
+	// quota_weighting is new in this build; both it and dormant_ttl_sec are
+	// at their defaults here.
+	out, err := SetFields(src, map[string]any{"quota_weighting": "even", "dormant_ttl_sec": 1800})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(src) {
+		t.Fatalf("a default-valued absent key was written:\n%s", out)
+	}
+}
+
+// An absent key the admin changed is still written, even though the file did
+// not mention it; rollback needs the key removed first.
+func TestSetFieldsAppendsAbsentKeyWithNonDefaultValue(t *testing.T) {
+	src := []byte("session_ttl_sec: 300\n")
+	out, err := SetFields(src, map[string]any{"quota_weighting": "stagger"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "quota_weighting: stagger\n") {
+		t.Fatalf("changed absent key not appended:\n%s", out)
+	}
+	cfg, err := Parse(out, "edited")
+	if err != nil || cfg.QuotaWeighting != "stagger" || cfg.SessionTTLSec != 300 {
+		t.Fatalf("edited file reads back as %+v, %v", cfg, err)
+	}
+}
+
+// A key the file already carries is rewritten even when the new value equals
+// the default.
+func TestSetFieldsUpdatesPresentKeyToDefault(t *testing.T) {
+	src := []byte("quota_weighting: stagger\n")
+	out, err := SetFields(src, map[string]any{"quota_weighting": "even"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "quota_weighting: even\n" {
+		t.Fatalf("present key not rewritten:\n%s", out)
+	}
+}

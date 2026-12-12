@@ -133,7 +133,14 @@ func (m *Manager) qbsEvent(ctx context.Context, acct auth.Account, kind string, 
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
+		err := httpFailure(response.StatusCode, "qbs-event "+kind+" failed")
+		var refused *refusedError
+		if errors.As(err, &refused) {
+			// What Quick answered is the only clue to why it refused.
+			body, _ := io.ReadAll(io.LimitReader(response.Body, maxRefusalText))
+			refused.body = string(body)
+		}
+		return nil, err
 	}
 	var outer map[string]any
 	if err := decodeResponse(ctx, io.LimitReader(response.Body, maxAPIResponseBytes), proxy, "qbs-event "+kind, &outer); err != nil {
@@ -625,6 +632,9 @@ func (m *Manager) heldOutposts() map[string]bool {
 		held[spare.conv.outpost] = true
 	}
 	m.warm.mu.Unlock()
+	for _, id := range m.poolDeviceIDs() {
+		held[id] = true
+	}
 	return held
 }
 

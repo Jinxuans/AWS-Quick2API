@@ -3,6 +3,7 @@ package convlog
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -320,5 +321,66 @@ func TestContentRetentionKeepsMetadata(t *testing.T) {
 	}
 	if _, err := l.LookupContent("r2"); err != ErrNotFound {
 		t.Fatalf("expired text: got %v, want ErrNotFound", err)
+	}
+}
+
+// A failed rename (Windows refuses it while another process holds the index
+// open) must not leave the rewritten index behind as a temp file.
+func TestRewriteIndexRemovesTempOnRenameFailure(t *testing.T) {
+	root := t.TempDir()
+	l, err := Open(root, 14*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	orig := renameFile
+	defer func() { renameFile = orig }()
+	renameFile = func(oldpath, newpath string) error {
+		return errors.New("the process cannot access the file because it is being used by another process")
+	}
+	if err := l.rewriteIndex(); err == nil {
+		t.Fatal("expected the injected rename failure")
+	}
+	if temps, _ := filepath.Glob(filepath.Join(root, sessionsDir, indexName+".*.tmp")); len(temps) != 0 {
+		t.Fatalf("a failed rename left temp files behind: %v", temps)
+	}
+}
+
+// Temps an interrupted write left behind are swept once they are old enough;
+// a write still in progress keeps its temp file.
+func TestSweepRemovesStaleTemps(t *testing.T) {
+	root := t.TempDir()
+	l, err := Open(root, 14*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	write := func(path string, age time.Duration) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(-age)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	sessions := filepath.Join(root, sessionsDir)
+	staleIndex := write(filepath.Join(sessions, indexName+".123.tmp"), 2*time.Hour)
+	freshIndex := write(filepath.Join(sessions, indexName+".456.tmp"), time.Minute)
+	staleMedia := write(filepath.Join(root, mediaDir, "ab", mediaTempPrefix+"deadbeef-1"), 2*time.Hour)
+
+	l.removeStaleTemps()
+	for _, path := range []string{staleIndex, staleMedia} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s must be swept: %v", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Stat(freshIndex); err != nil {
+		t.Fatalf("a temp file younger than the stale age must survive: %v", err)
 	}
 }

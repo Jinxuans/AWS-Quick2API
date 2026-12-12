@@ -93,8 +93,8 @@ func TestOpenAIEndpointsReportCacheWriteInDetails(t *testing.T) {
 				t.Fatalf("%s = %v, want %d (read and write stay inside the prompt total)\n%v", tc.total, usage[tc.total], prompt, usage)
 			}
 			details := tc.details(usage)
-			if numberOf(details["cached_tokens"]) != read || numberOf(details["cache_creation_input_tokens"]) != write {
-				t.Fatalf("details must carry the read %d and the write %d, got %v", read, write, details)
+			if numberOf(details["cached_tokens"]) != read || numberOf(details["cache_creation_input_tokens"]) != write || numberOf(details["cache_write_tokens"]) != write {
+				t.Fatalf("details must carry the read %d and the write %d under both names, got %v", read, write, details)
 			}
 		})
 	}
@@ -104,6 +104,9 @@ func TestOpenAIEndpointsReportCacheWriteInDetails(t *testing.T) {
 func TestResponsesUsageOmitsCacheWriteWhenNone(t *testing.T) {
 	details, _ := responsesUsage(&quick.TurnUsage{InputTokens: 4, CacheReadTokens: 100, OutputTokens: 3})["input_tokens_details"].(map[string]any)
 	if _, has := details["cache_creation_input_tokens"]; has || details["cached_tokens"] != 100 {
+		t.Fatalf("details = %v", details)
+	}
+	if _, has := details["cache_write_tokens"]; has {
 		t.Fatalf("details = %v", details)
 	}
 }

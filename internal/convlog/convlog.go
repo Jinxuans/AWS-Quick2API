@@ -29,6 +29,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"quick2api/internal/tempfiles"
 )
 
 const (
@@ -121,6 +123,7 @@ func open(root string, retention time.Duration, now func() time.Time, opts ...Op
 		opt(l)
 	}
 	l.retention.Store(int64(retention))
+	l.removeStaleTemps()
 	if err := l.loadIndex(); err != nil {
 		return nil, err
 	}
@@ -462,6 +465,10 @@ func (l *Logger) rewriteIndex() error {
 	if err != nil {
 		return err
 	}
+	// Windows refuses the rename while another process holds the index open;
+	// the temp file must not stay behind when that happens.
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
 	buffered := bufio.NewWriter(tmp)
 	for _, entry := range entries {
 		line, _ := json.Marshal(entry)
@@ -469,14 +476,35 @@ func (l *Logger) rewriteIndex() error {
 	}
 	if err := buffered.Flush(); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmp.Name())
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return renameFile(tmpName, path)
+}
+
+// renameFile is os.Rename; a variable so a test can fail it the way Windows
+// does when another handle holds the target open.
+var renameFile = os.Rename
+
+// removeStaleTemps deletes temp files an interrupted index rewrite or
+// attachment store left behind. A rename that fails now is cleaned up by its
+// writer; these are the leftovers of a process that died (or a second
+// instance sharing the directory) more than tempfiles.StaleAge ago.
+func (l *Logger) removeStaleTemps() {
+	_, _ = tempfiles.Sweep(filepath.Join(l.root, sessionsDir), indexName+".*.tmp", tempfiles.StaleAge)
+	root := filepath.Join(l.root, mediaDir)
+	cutoff := time.Now().Add(-tempfiles.StaleAge)
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasPrefix(entry.Name(), mediaTempPrefix) {
+			return nil
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
 }
 
 // writer serializes every write so concurrent requests never interleave
@@ -554,6 +582,7 @@ func (w *writer) closeAll() {
 // sweep deletes files idle past the retention and compacts the index.
 // Handles are closed first: Windows cannot delete or replace an open file.
 func (w *writer) sweep() {
+	w.l.removeStaleTemps()
 	if w.l.retentionPeriod() <= 0 && w.l.contentPeriod() <= 0 {
 		return
 	}

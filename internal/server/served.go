@@ -2,8 +2,10 @@ package server
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"quick2api/internal/quick"
 )
@@ -15,10 +17,28 @@ import (
 // report stands in. Quick may serve a mode with a different model on one
 // account than on another (e.g. smart on Sonnet instead of Opus), so one
 // account's report must not name another account's stream.
+//
+// It also keeps a 24-hour count per mode and served model and the last
+// reports, so the owner can see what Quick is actually serving and hear when
+// one account drifts away from the mode's usual model.
 type servedModels struct {
 	mu   sync.Mutex
 	last map[string]string
+	// hours[mode][hour][model] counts the turns of the last 24 hours.
+	hours map[string]map[int64]map[string]int
+	// recent[mode] holds the last servedTurnsPerMode model names, oldest first.
+	recent map[string][]string
+	// notified remembers what a mismatch alert was last sent for, so one
+	// account (or mode) is reported once per distinct divergence.
+	notified map[string]string
+	// onMismatch raises served_model_changed; nil drops it.
+	onMismatch func(key, message string, details map[string]any)
+	// now is the clock; nil means time.Now.
+	now func() time.Time
 }
+
+// servedTurnsPerMode is the window compared with the 24-hour majority.
+const servedTurnsPerMode = 20
 
 func servedKey(accountID, agentMode string) string { return accountID + "|" + agentMode }
 
@@ -38,12 +58,176 @@ func (m *servedModels) record(accountID, agentMode string, usage *quick.TurnUsag
 	if served == "" {
 		return
 	}
+	now := time.Now()
+	if m.now != nil {
+		now = m.now()
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.last == nil {
 		m.last = make(map[string]string)
 	}
+	if m.hours == nil {
+		m.hours = make(map[string]map[int64]map[string]int)
+	}
+	if m.recent == nil {
+		m.recent = make(map[string][]string)
+	}
+	if m.notified == nil {
+		m.notified = make(map[string]string)
+	}
 	m.last[servedKey(accountID, agentMode)] = served
+
+	byHour := m.hours[agentMode]
+	if byHour == nil {
+		byHour = make(map[int64]map[string]int)
+		m.hours[agentMode] = byHour
+	}
+	hour := now.Truncate(time.Hour).Unix()
+	counts := byHour[hour]
+	if counts == nil {
+		counts = make(map[string]int)
+		byHour[hour] = counts
+	}
+	counts[served]++
+	oldest := now.Add(-24 * time.Hour).Truncate(time.Hour).Unix()
+	for at := range byHour {
+		if at < oldest {
+			delete(byHour, at)
+		}
+	}
+
+	recent := append(m.recent[agentMode], served)
+	if len(recent) > servedTurnsPerMode {
+		recent = recent[len(recent)-servedTurnsPerMode:]
+	}
+	m.recent[agentMode] = recent
+
+	majority := m.majorityLocked(agentMode)
+	type mismatch struct {
+		key, message string
+		details      map[string]any
+	}
+	var events []mismatch
+	if len(recent) >= servedTurnsPerMode {
+		if recentMajority := majorityOf(recent); recentMajority != majority {
+			ev := mismatch{
+				key:     "mode:" + agentMode,
+				message: "The model served for a mode has drifted from its 24-hour majority.",
+				details: map[string]any{"mode": agentMode, "recent": recentMajority, "majority": majority, "turns": servedTurnsPerMode},
+			}
+			if m.notified[ev.key] != recentMajority+"|"+majority {
+				m.notified[ev.key] = recentMajority + "|" + majority
+				events = append(events, ev)
+			}
+		}
+	}
+	if majority != "" && served != majority {
+		key := "account:" + accountID + "|" + agentMode
+		if m.notified[key] != served {
+			m.notified[key] = served
+			events = append(events, mismatch{
+				key:     key,
+				message: "An account is serving a different model than the majority for this mode.",
+				details: map[string]any{"account_id": accountID, "mode": agentMode, "model": served, "majority": majority},
+			})
+		}
+	}
+	onMismatch := m.onMismatch
+	m.mu.Unlock()
+
+	if onMismatch != nil {
+		for _, ev := range events {
+			onMismatch(ev.key, ev.message, ev.details)
+		}
+	}
+}
+
+// majorityLocked is the most served model for a mode over 24 hours; ties go
+// to the lexicographically first name so the answer is stable.
+func (m *servedModels) majorityLocked(agentMode string) string {
+	total := make(map[string]int)
+	for _, counts := range m.hours[agentMode] {
+		for model, n := range counts {
+			total[model] += n
+		}
+	}
+	return majorityOfCounts(total)
+}
+
+// majorityOf is the most frequent model among the last turns.
+func majorityOf(models []string) string {
+	counts := make(map[string]int, len(models))
+	for _, model := range models {
+		counts[model]++
+	}
+	return majorityOfCounts(counts)
+}
+
+func majorityOfCounts(counts map[string]int) string {
+	best, bestCount := "", 0
+	for model, n := range counts {
+		if n > bestCount || n == bestCount && (best == "" || model < best) {
+			best, bestCount = model, n
+		}
+	}
+	return best
+}
+
+// ServedMode is one mode's served-model counts over the last 24 hours.
+type ServedMode struct {
+	Mode     string         `json:"mode"`
+	Total    int            `json:"total"`
+	Majority string         `json:"majority"`
+	Models   map[string]int `json:"models"`
+}
+
+// ServedAccount is the last model an account reported for one mode.
+type ServedAccount struct {
+	AccountID string `json:"account_id"`
+	Mode      string `json:"mode"`
+	Model     string `json:"model"`
+}
+
+// ServedSnapshot is what /admin/status reports about served models.
+type ServedSnapshot struct {
+	Modes    []ServedMode    `json:"modes"`
+	Accounts []ServedAccount `json:"accounts"`
+}
+
+// snapshot copies the served-model state for the console. Modes are sorted
+// by name and accounts by id and mode.
+func (m *servedModels) snapshot() ServedSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// The console reads these as arrays; an empty pool must encode [] rather
+	// than null, or a fresh upgrade blanks the overview.
+	out := ServedSnapshot{Modes: []ServedMode{}, Accounts: []ServedAccount{}}
+	for mode, byHour := range m.hours {
+		counts := make(map[string]int)
+		total := 0
+		for _, models := range byHour {
+			for model, n := range models {
+				counts[model] += n
+				total += n
+			}
+		}
+		out.Modes = append(out.Modes, ServedMode{Mode: mode, Total: total, Majority: majorityOfCounts(counts), Models: counts})
+	}
+	sort.Slice(out.Modes, func(i, j int) bool { return out.Modes[i].Mode < out.Modes[j].Mode })
+	for key, model := range m.last {
+		accountID, mode, ok := strings.Cut(key, "|")
+		if !ok {
+			continue
+		}
+		out.Accounts = append(out.Accounts, ServedAccount{AccountID: accountID, Mode: mode, Model: model})
+	}
+	sort.Slice(out.Accounts, func(i, j int) bool {
+		if out.Accounts[i].AccountID != out.Accounts[j].AccountID {
+			return out.Accounts[i].AccountID < out.Accounts[j].AccountID
+		}
+		return out.Accounts[i].Mode < out.Accounts[j].Mode
+	})
+	return out
 }
 
 // servedModelID is the model Quick says served the turn, as Quick names it

@@ -21,8 +21,12 @@ import (
 type gatewayStub struct {
 	srv *httptest.Server
 
-	mu          sync.Mutex
-	dials       int
+	mu    sync.Mutex
+	dials int
+	// tokens is the access token of every dial, naming its account; stops
+	// counts stop_generation frames.
+	tokens      []string
+	stops       int
 	toolAlias   string
 	onUser      func(ws *websocket.Conn, payload map[string]any)
 	onToolReply func(ws *websocket.Conn, payload map[string]any)
@@ -36,6 +40,13 @@ type gatewayStub struct {
 	// userInfoDelay holds each one open unless its client leaves first.
 	userInfoCalls int
 	userInfoDelay time.Duration
+	// refusePuts answers that many upcoming putOutpost calls with a 400;
+	// putTokens is the access token, naming the account, of every call.
+	refusePuts int
+	putTokens  []string
+	// rejectDials answers that many upcoming dials with Quick's connection
+	// limit, as when other clients of the account use its connections.
+	rejectDials int
 }
 
 func newGatewayStub(t *testing.T) *gatewayStub {
@@ -51,6 +62,7 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 		defer ws.Close()
 		stub.mu.Lock()
 		stub.dials++
+		stub.tokens = append(stub.tokens, r.URL.Query().Get("token"))
 		stub.mu.Unlock()
 		for {
 			frame, err := readGatewayFrame(ws)
@@ -62,6 +74,18 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 			switch kind {
 			case "session_connect":
 				if payload["session_id"] == nil {
+					stub.mu.Lock()
+					reject := stub.rejectDials > 0
+					if reject {
+						stub.rejectDials--
+					}
+					stub.mu.Unlock()
+					if reject {
+						_ = emitGatewayFrame(ws, map[string]any{"type": "error", "payload": map[string]any{
+							"code": "LimitExceededException", "message": "Too many active connections. Maximum allowed: 5",
+						}})
+						continue
+					}
 					_ = emitGatewayFrame(ws, map[string]any{"type": "connected", "payload": map[string]any{}})
 				}
 			case "user_message":
@@ -83,6 +107,10 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 				if hook != nil {
 					hook(ws, payload)
 				}
+			case "stop_generation":
+				stub.mu.Lock()
+				stub.stops++
+				stub.mu.Unlock()
 			}
 		}
 	})
@@ -118,6 +146,17 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&envelope)
 		if envelope.EventType == "putOutpost" {
+			stub.mu.Lock()
+			stub.putTokens = append(stub.putTokens, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			refuse := stub.refusePuts > 0
+			if refuse {
+				stub.refusePuts--
+			}
+			stub.mu.Unlock()
+			if refuse {
+				http.Error(w, `{"message":"Tool input schema is invalid"}`, http.StatusBadRequest)
+				return
+			}
 			outpost, _ := envelope.EventBody["putOutpost"].(map[string]any)
 			capabilities, _ := outpost["capabilities"].([]any)
 			if len(capabilities) > 0 {

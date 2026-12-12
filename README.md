@@ -15,6 +15,7 @@
 - [账号接入与多账号池管理](#账号接入与多账号池管理)
 - [内置 Web 管理控制台](#内置-web-管理控制台)
 - [客户端调用示例](#客户端调用示例)
+- [通过 new-api 等平台转售](#通过-new-api-等平台转售)
 - [生产环境部署指南](#生产环境部署指南)
 - [HTTP 接口速查](#http-接口速查)
 - [注意事项与许可证](#注意事项与许可证)
@@ -30,19 +31,19 @@
 - **完整 OpenAI Chat Completions 兼容**
   - 支持非流式与 SSE 流式输出（`stream: true`、`stream_options.include_usage`、`reasoning_content` 思维链增量输出）。
   - 支持视觉多模态输入（`image_url`，兼容 Base64 Data URL 与远程图片）、`stop` 停止词、`response_format`（JSON Mode / JSON Schema）。
-  - 工具结果里的图片同样支持（Anthropic `tool_result` 的 `image` 块、Responses `function_call_output` 的 `input_image`、Chat Completions `tool` 消息的 `image_url`）：网关把图片作为附件上传到云端会话，在工具结果里替换为文件路径，由云端 agent 读取，因此不受单帧 64 KB 上限影响。
+  - 工具结果里的图片同样支持（Anthropic `tool_result` 的 `image` 块、Responses `function_call_output` 的 `input_image`、Chat Completions `tool` 消息的 `image_url`）：网关把图片作为附件上传到云端会话，在工具结果里替换为文件路径，由云端 agent 读取，因此不受单帧 64 KB 上限影响。工具运行期间用户随工具结果一起发来的文字、图片和文件，同样上传后写进最后一个工具结果里的「用户追加消息」块。
   - Quick 的附件上传只接受 PNG 和 JPEG；WebP、GIF（取第一帧）、BMP、TIFF 图片由网关转成 PNG 再上传，SVG 等无法解码的格式会报不支持（工具结果里改为一条说明文字）。超过 2500 万像素的图片不转换。
-  - **原生工具通道**：工具调用以 Quick 的结构化 `tool_call` 帧回传，不再从模型文本里解析标签；工具名按客户端声明原样回填。每轮预加载工具所在的技能，新建或导入的会话里模型第一次调用工具就能成功，不会先报 `Unknown tool` 再去加载技能（验证记录见 [`docs/preload-skills-experiment.md`](docs/preload-skills-experiment.md)）。Quick 偶尔不把技能装进新建或导入的会话（复用的会话不受影响），这类会话里模型拿不到工具；网关发现后丢弃该会话并换会话重试，失败率、已知缺口和各种补救办法的实测见 [`docs/preload-miss-investigation.md`](docs/preload-miss-investigation.md)。
+  - **原生工具通道**：工具调用以 Quick 的结构化 `tool_call` 帧回传，不再从模型文本里解析标签；工具名按客户端声明原样回填。每轮预加载工具所在的技能，新建或导入的会话里模型第一次调用工具就能成功，不会先报 `Unknown tool` 再去加载技能（验证记录见 [`docs/preload-skills-experiment.md`](docs/preload-skills-experiment.md)）。Quick 偶尔不把技能装进新建或导入的会话（复用的会话不受影响），这类会话里模型拿不到工具；网关发现后丢弃该会话并换会话重试，失败率、已知缺口和各种补救办法的实测见 [`docs/preload-miss-investigation.md`](docs/preload-miss-investigation.md)。会话偶尔只用几句话回答“看不到客户端工具”（软拒绝，复用的会话也会）：带客户端工具的请求在还能重试时，网关先扣住回复开头（第一句或前 160 个字符），开头不像拒绝就照常输出、之后不再扣留；像拒绝则扣到回复结束（最多 600 个字符）。确认是拒绝、没有工具调用、客户端也还没收到任何内容（含思考过程）时，网关丢弃该会话，换一个账号（只有一个账号时换新会话）导入历史重试一次，重试的回复原样返回；请求日志记一条 `soft_refusal` 诊断，带命中的规则。匹配规则移植自 aws-quick2api。
   - **会话复用**：同一段对话历史命中后复用云端会话，只发送新增一轮；换账号或会话失效后自动通过官方历史导入接口续接。
   - **分支接续代替重新导入**：请求的历史在会话里某条用户文字消息处和会话对不上时（旁路请求如 omp 的回顾、Claude Code 的离开回顾占用过会话，客户端重试或编辑了消息，或用户中途打断了回复），网关对那条消息发 `edit_message`，即桌面端的“编辑 / 重新生成”。Quick 从那里分出分支，之前的历史和提示词缓存都保留，网关在分支上继续，不再新建会话、导入整段历史。客户端中途断开时，网关停止生成但保留会话，等 Quick 结束那一轮（几秒）后，下一条请求从被打断的消息处分支。关闭会话时删除根会话，分支随之一起删除；分支后的会话不进入休眠。分支失败时自动重试，改为导入历史。只能从用户文字消息处分支：最后一条是工具结果的请求仍走导入。请求日志里 `path` 记为 `branch`。
   - **回顾请求走 Quick 原生回顾**：omp 的 `<recap>` 旁路请求和 Claude Code 的离开回顾（`The user stepped away and is coming back. Recap in under 40 words…`）只按客户端发出的固定格式识别，改发 Quick 的 `recap_session`，也就是桌面端用户离开后回来看到的那段回顾。它跟随对话语言，几秒内返回，不在会话上留下问答，所以用户的下一条消息直接复用会话。没有会话持有这段历史时，先导入历史再回顾；Quick 没给出回顾时，按普通一轮在同一会话上回答。请求日志里 `path` 记为 `recap`。
   - **omp 的输入预测（composer prediction）就地应答**：omp 每次回复后会带着整段对话再发一轮“预测用户下一句”的旁路请求。这轮若发给 Quick，会在对话的云端会话上多出一问一答，用户真正的下一轮就对不上会话、只能重新导入整段历史（长对话要一到几分钟，还要重新写入提示词缓存、消耗配额）；omp 约 15 秒后放弃这轮时还会关掉会话。网关识别这种请求，直接回 `NO_PREDICTION`（该提示词允许的“没有把握”回答），不发给 Quick，所以 omp 不再显示输入预测。这条应答带一个很小的非零用量（输入 1、输出 3）：前置网关（new-api 等）收到零用量或没有用量时，会用自己的分词器把整段对话算一遍计费。这类请求不计入控制台的模型与总计统计。请求日志里记为 `side_channel`。
-  - **连接名额管理与会话休眠**：按账号统计全部 Quick 连接（拨号中、处理中、空闲），不超过 Quick 每账号 5 条的上限；名额紧张、空闲超时或 Quick 主动断开时，空闲会话关闭连接但保留云端会话（休眠），下一轮用同一设备 ID 接回，只发送新增一轮。全部账号满时请求排队等待，不直接报错。
-  - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。
+  - **连接名额管理与会话休眠**：按账号统计全部 Quick 连接（拨号中、处理中、空闲），不超过 Quick 每账号 5 条的上限；名额紧张、空闲超时或 Quick 主动断开时，空闲会话关闭连接但保留云端会话（休眠），下一轮用同一设备 ID 接回，只发送新增一轮。全部账号满时请求排队等待，不直接报错；排队的请求按到达顺序拿空出来的连接，后到的请求不会插队。拨号先占连接名额再调 REST 接口，账号满时不浪费 user-info 请求；user-info 的结果按账号和令牌缓存，令牌刷新或鉴权失败后重新获取。
+  - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。Quick 不理会 `max_tokens` / `max_completion_tokens` / `max_output_tokens`；开 `enforce_max_tokens` 后网关按估算在上限处截断，见配置表。
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
   - **响应里的 `model` 是实际服务的模型**：三种协议都按各自规范，用 Quick 每轮 `turn_usage` 报告的 `served_model_id` 填写响应的 `model`，而不是原样回显请求里的 `quick-smart`。Quick 报的是 Bedrock 模型 ID（如 `us.anthropic.claude-opus-5-5`），返回前去掉跨区域推理前缀（`us.` / `eu.` / `apac.` / `global.` 等）、`anthropic.` 与版本后缀 `-v1:0`，写成 Anthropic 官方 API 的名字（`claude-opus-5-5`），客户端据此识别上下文窗口与价格；非 Anthropic 模型原样返回。非流式响应用本轮的报告；流式响应要在本轮用量到达前就写出 `model`，所以用同一账号、同一档位上一轮报告的模型（Quick 可能在不同账号上用不同模型服务同一档位，例如某账号的 smart 改由 Sonnet 服务，因此不跨账号共用），某账号某档位第一次流式请求仍回显请求的模型名；Responses 流最后的 `response.completed` / `response.incomplete` / `response.failed` 改用本轮报告的模型。请求日志 `turn_end.served_model` 与控制台请求列表、请求详情按 Quick 的原始 ID 记录实际模型；`/v1/models` 与按模型统计仍按请求的模型名。
 - **高可靠多账号池与调度**
-  - **按剩余配额分配新对话**：后台每隔 `quota_refresh_sec`（默认 10 分钟）查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；每轮最多查 2 个账号，错开请求。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中、已禁用或达到 `quota_stop_percent` 的账号不参与。
+  - **按剩余配额分配新对话**：后台每隔 `quota_refresh_sec`（默认 10 分钟）查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；查询量按这个间隔均匀摊开，每分钟最多 30 个账号。月度已耗尽的账号在重置时间前最多每 6 小时重查一次，重置时间一过立即重查；会话窗口重置后也立即重查，不等下一个周期。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中、已禁用或达到 `quota_stop_percent` 的账号不参与。`quota_weighting: stagger` 改为优先使用会话窗口已经开始的账号，把还没开始的窗口留作储备，见配置表。
   - 自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。
   - **每个账号一个文件**：账号存放在 `accounts_dir`（默认 `data/accounts/`）下，每个账号一个 JSON 文件，文件名为 `邮箱__账号ID.json`（没有邮箱时为 `账号ID.json`，邮箱转小写，文件名不允许的字符替换为 `_` 并附加哈希）。任何修改（刷新 Token、切换代理、启用 / 禁用、记录内置技能状态、学到邮箱后改名）只原子重写该账号自己的文件（`0600`），服务端与 `quick2api login` / `import-desktop` / Web 导入同时写入不同账号时互不影响；单个文件损坏或格式不对时跳过并记录日志，不影响其他账号，热重载时保留该文件原来的账号。
   - **差异化冷却策略**：区分瞬时限流 `rate_limited`（1m–15m 指数退避）与配额受限 `usage_blocked`（自动查询 `profile/usage` 接口，精准识别会话配额、月度配额耗尽或试用订阅过期并设置对应冷却时长）。可用 `quota_stop_percent` 在用量达到指定百分比时提前冷却账号。冷却、额度读数和失败计数保存在账号文件的 `runtime` 里，重启后接着用（见「账号文件」）。
@@ -96,7 +97,7 @@
 
 ### 环境要求
 
-- Go `1.22` 及以上（编译需要 Go 工具链；编译产物为纯静态单文件，运行时无需任何依赖）。
+- Go `1.27` 及以上（编译需要 Go 工具链；GOTOOLCHAIN=auto 会在首次编译时自动下载所需版本；编译产物为纯静态单文件，运行时无需任何依赖）。
 
 ### 从源码编译
 
@@ -121,7 +122,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o qui
 
 ```bash
 ./quick2api -version
-# quick2api v1.2.3 (commit 0123456789ab, go1.22.12 linux/amd64)
+# quick2api v1.2.3 (commit 0123456789ab, go1.27.5 linux/amd64)
 ```
 
 Release 里的程序会带上标签和提交；自己编译的显示 `dev` 和当前提交（工作区有未提交改动时带 `+dirty`）。要给自己编译的程序写上版本，用链接参数注入：
@@ -230,6 +231,11 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `listen_addrs` | `string[]` | `["127.0.0.1:18082"]` | 监听地址列表，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。 |
+| `tls_cert_file` | `string` | `""` | 内置 HTTPS 的证书链路径，与 `tls_key_file` 成对设置；两者都设置时所有监听地址改用 HTTPS（最低 TLS 1.2），只设置一个会拒绝启动。写相对路径时按配置文件所在目录解析。前面已有 Nginx 等反向代理时留空。 |
+| `tls_key_file` | `string` | `""` | 内置 HTTPS 的私钥路径，见 `tls_cert_file`。换证书后重启进程生效。 |
+| `trusted_proxies` | `string[]` | `["127.0.0.1/32","::1/128"]` | 可信反向代理的 IP/CIDR。只有直连对端在列表里时，才相信它传来的 `client_ip_header`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`；控制台的 Secure Cookie、登录限流按客户端 IP 计数、以及 Host 被反代改写时的 CSRF 校验都依赖它。Docker 中 Nginx 在宿主机上时，加的是这个容器所在网络的**网关地址**（`compose.yaml` 固定为 `192.168.250.1/32`），不是整个网桥子网：任何能从可信网段连进来的客户端都能自己写一跳。保存即生效。规则与各家反代的配置见下文「反向代理与客户端 IP」。 |
+| `client_ip_header` | `string` | `"X-Forwarded-For"` | 采信哪个转发头作为客户端地址（只在对端属于 `trusted_proxies` 时生效）：从右往左读，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端；空跳或无法解析的跳按直连对端计算，其它转发头（包括 `X-Real-IP`）一律不采信。只设 `X-Real-IP` 的反代填 `X-Real-IP`，Cloudflare 直连源站时填 `CF-Connecting-IP`。`allowed_ips`、登录限流和请求日志都按这个地址匹配。保存即生效。见下文「反向代理与客户端 IP」。 |
+| `public_base_url` | `string` | `""` | 对外地址（如 `https://quick.example.com`），控制台「客户端接入」用它生成 Claude Code / Codex / OpenAI 配置片段。留空时用管理员浏览器访问控制台时的协议与主机（可信代理透传 `X-Forwarded-Proto` / `X-Forwarded-Host` 时按它们生成）。不能带查询参数或结尾斜杠。 |
 | `data_dir` | `string` | `"data"` | 数据目录，见上文「数据目录」。不存在时启动自动创建。 |
 | `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用 `api_key_file` 中的 Key（不存在则自动生成）。 |
 | `api_key_file` | `string` | `"api_key.txt"` | `api_keys` 为空时读取/生成推理 Key 的文件（在 `data_dir` 下），只能写一个 Key。文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。 |
@@ -244,40 +250,128 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `user_timezone` | `string` | `"UTC"` | 上报给上游的用户时区（IANA 名称，如 `Asia/Shanghai`）。模型据此判断用户当地的日期和时间，例如“今天”“明天”；拼错的时区名会让启动报错。 |
 | `delete_session` | `bool` | `true` | 会话关闭（空闲到期、出错、换账号）时是否删除上游临时会话。 |
 | `request_timeout_sec` | `int` | `600` | 单次完整请求最大超时秒数，也是一轮 Quick 回复最长可运行的时间；超时返回 504 `request_timeout`。 |
-| `stream_idle_timeout_sec` | `int` | `120` | 回复没有任何进展时的空闲超时秒数（设为 `< 0` 关闭）。Quick 的保活帧和其他会话的状态帧不算进展；Quick 自带工具运行期间不计时，由 `request_timeout_sec` 兜底。 |
+| `stream_idle_timeout_sec` | `int` | `120` | 回复没有任何进展时的空闲超时秒数（设为 `< 0` 关闭）。Quick 的保活帧和其他会话的状态帧不算进展；Quick 自带工具运行期间不计时，由 `request_timeout_sec` 兜底。超时后网关让 Quick 停止这一轮并丢弃会话；客户端还没收到任何内容时，若有别的账号且请求剩余时间（从请求开始按 `request_timeout_sec` 算）不少于 60 秒，换一个账号重试一次，重试只用剩余时间；否则返回 504 `stream_idle_timeout`。 |
 | `sse_keepalive_sec` | `int` | `15` | 流式等待上游思考期间发送 SSE 心跳注释的间隔秒数（设为 `< 0` 关闭）。 |
 | `max_body_mb` | `int` | `64` | 单次 HTTP 请求体最大体积（MB，含 Base64 图片）。 |
 | `refresh_lead_sec` | `int` | `600` | Token 过期前多少秒自动触发后台刷新。 |
 | `max_concurrent_turns` | `int` | `8` | 全局最大并发上游对话数。 |
-| `session_ttl_sec` | `int` | `300` | 空闲云端会话保持连接多久；期间每 25 秒发送心跳保活，到期后关闭连接，可续接的会话转为休眠。客户端中途断开时会立即停止生成并清理。 |
-| `max_sessions_per_account` | `int` | `4` | 每个账号池中保留的空闲会话上限；超出时退役价值最低的会话（一次性会话优先），有待回传工具结果的会话不会被退役。 |
+| `session_ttl_sec` | `int` | `300` | 空闲云端会话保持连接多久；期间每 25 秒发送心跳保活，到期后关闭连接，可续接的会话转为休眠。客户端中途断开时会立即停止生成并清理，已经发给客户端的部分照常计费（见「用量与计费」）。 |
+| `max_sessions_per_account` | `int` | `4` | 每个账号池中保留的空闲会话上限；超出时退役价值最低的会话：等工具结果超过 `pending_tool_retire_sec` 的会话最先，其次是一次性会话，再按最久未用；等工具结果还没到时限的会话不会被退役。 |
+| `pending_tool_retire_sec` | `int` | `240` | 等待客户端回传工具结果的会话占着一个连接。等了超过该秒数后，账号需要连接时（新对话要拨号、池中会话超过 `max_sessions_per_account`、保留空闲名额）它可以被退役，而且最先退役：先请 Quick 停止生成，再删除云端会话；之后才到的工具结果导入历史续接，结果照样正确，只是多一次导入。默认 `240`：线上 12-10 至 12-12 回来的工具结果 99.6% 在 240 秒内到达；`< 0` 从不为腾连接退役，可热更新。能确定对话已经走了时会话随即退役，不等这个时限：用同一个推理 Key 的请求重发了产生这些工具调用的请求、在同样的更早历史后改写了那条消息、或在别的会话或账号上接着聊了下去（日志 `retiring ... went on without its tool results`）。只重复同一条首消息不算，别的对话也可能这样开头；别的 Key 的请求也不算，哪怕历史一模一样（比如两个客户端从回复缓存拿到同一个回答）。控制台 Playground 没有 Key，自成一组。 |
 | `max_connections_per_account` | `int` | `5` | 每个账号最多同时持有的 Quick 连接数（含拨号中、处理中与空闲）。Quick 限制为 5 且与该账号其他客户端共享；收到连接超限时按网关实际持有数临时下调 2 分钟。 |
 | `dormant_ttl_sec` | `int` | `1800` | 休眠会话可被接回的时长。接回前校验云端会话（不存在或消息数不足则改为导入历史）；到期后在该账号的活连接上删除云端会话。设为 `< 0` 关闭休眠。 |
 | `warm_spare_sec` | `int` | `300` | 提前拨好备用 Quick 连接，下一次新对话直接使用，省掉拨号（user-info、WebSocket 握手、`connected`、设备注册）；网关离 Quick 越远省得越多（实测新对话首字约快 2.2 秒）。备用连接的账号在拨号时就按新对话的选号规则（剩余额度、健康度、空闲连接）抽定，服务端把下一次新对话直接发往该账号，所以新对话在账号间的分布不变。数量按最近一分钟新对话的到达速率与实测拨号耗时自动决定（覆盖拨一条替补期间预计到达数的两倍，至少 1 条，最近 `warm_spare_sec` 内没有新对话则不保留），每个账号最多一条。未使用的备用连接超过这个秒数后关闭；Quick 自己会在约 8 分钟后断开没有会话的空闲连接（实测约 500 秒），所以设置超过 `420` 没有意义，断开的备用连接会被直接丢弃并重拨。备用连接占用账号的那一个空闲名额（`slotHeadroom`），连接满时先释放它再退役空闲会话，所以不会挤占请求；新对话到达和会话结束时补足。设为 `< 0` 关闭。 |
 | `warm_spare_max` | `int` | `0` | 同时持有的备用连接数上限，可热更新；`0` 表示只按到达速率自动决定，`< 0` 无效。调低会立即关闭多出的备用连接（最旧的先关）。 |
-| `reply_cache_sec` | `int` | `0` | 重复的简短请求（问候、一行算术探测）直接用内存里的回复应答，不占用 Quick 会话；该值是回复的保留秒数（从上一次由 Quick 确认起算），`0` 或 `< 0` 关闭，建议 `3600`，可热更新。只缓存单条纯文本消息、无工具、无图片、无逐轮指令的请求，且回复须正常结束、不含工具调用；含时间、天气、随机、价格等随时变化内容的请求不缓存。命中前要求至少有一个可用账号（未冷却、未停用、未达 `quota_stop_percent`），否则照常走上游并返回真实错误，不会掩盖故障。键包含模型、思考强度、system、请求文本、`max_tokens`、`stop` 和 `claude_identity`、语言、时区、surface。命中的请求不经过 Quick，不计入备用连接的到达数；之后接着聊的一轮由客户端带完整历史发来，导入新会话。回复按小段流式输出，用量按本地应答的小值上报。 |
+| `prompt_affinity_sec` | `int` | `0` | 不带工具的新对话优先发往该秒数内用同样 system 和档位服务过的账号，可热更新。Quick 的提示词缓存按账号保存、约 5 分钟：线上同账号、同档位的无工具新会话，间隔 10 秒内 85% 命中缓存，1–5 分钟 61%，超过 5 分钟 39%，换了账号从不命中。该账号必须有空闲连接且可用（冷却、`quota_stop_percent` 照常生效），否则照常选号；备用连接也优先拨在这些账号上。带工具的对话不受影响：它的提示词里有本会话自己的设备名，别的会话用不上。`0` 或 `< 0` 关闭（默认），建议 `300`。这是实验，只把对话发往实验组的账号（见「实验分组」）；效果看请求日志里无工具 `path=new` 首轮的 `cache_read` 与 `cache_write`，同一时段按分组比较。 |
+| `reply_cache_sec` | `int` | `0` | 重复的简短请求（问候、一行算术探测）直接用内存里的回复应答，不占用 Quick 会话；该值是回复的保留秒数（从上一次由 Quick 确认起算），`0` 或 `< 0` 关闭，建议 `3600`，可热更新。只缓存单条纯文本消息、无工具、无图片、无逐轮指令的请求，且回复须正常结束、不含工具调用；含时间、天气、随机、价格等随时变化内容的请求不缓存。命中前要求至少有一个可用账号（未冷却、未停用、未达 `quota_stop_percent`），否则照常走上游并返回真实错误，不会掩盖故障。键包含模型、思考强度、system、请求文本、`max_tokens`、`stop`、`claude_identity` 和 `redact_account_identity`、语言、时区、surface。命中的请求不经过 Quick，不计入备用连接的到达数；之后接着聊的一轮由客户端带完整历史发来，导入新会话。回复按小段流式输出，用量按本地应答的小值上报。 |
 | `reply_cache_probe_sec` | `int` | `600` | 缓存的回复距上次确认超过该秒数后，下一个相同请求重新发给 Quick 确认：成功则刷新，失败则丢弃缓存，上游故障最多这么久后会被发现。`0` 用默认值，`< 0` 从不重新确认；设得比下游健康探测的间隔长，则探测仍会定期穿透到 Quick。 |
 | `reply_cache_variants` | `int` | `3` | 同一请求保留的不同回复数，命中时轮换，避免同一句话永远相同。`<= 0` 用默认值。 |
 | `reply_cache_max_chars` | `int` | `200` | 缓存的请求文本上限（字符），更长的请求不缓存。`<= 0` 用默认值。 |
 | `reply_cache_entries` | `int` | `512` | 缓存的请求条数上限，最久未用的先淘汰；纯内存，重启后清空。`<= 0` 用默认值。 |
 | `session_state_file` | `string` | `""` | 记录可续接云端会话的状态文件（在 `data_dir` 下，每次会话变化时更新，不含凭据，权限 `0600`）。重启后据此接回空闲会话、只发送新增一轮，接不回的会话（休眠到期、账号已禁用、重启时正在处理请求）则删除。进程被强制结束也能接回，只丢最近约 1 秒的变化。留空时按第一个监听地址命名，如 `data/session_state_127.0.0.1_18082.json`。 |
 | `usage_state_file` | `string` | `""` | 控制台用量统计（总量、按模型与账号的统计、近 48 小时曲线、最近 50 条请求）的状态文件（在 `data_dir` 下，约每分钟和退出时更新，不含凭据，权限 `0600`）。重启后据此接着计，「重置统计」会清空它；已删除账号的统计在启动时丢弃。文件读不了（损坏或版本不符）时统计从零开始，并在下次保存时被替换。留空时按第一个监听地址命名，如 `data/usage_state_127.0.0.1_18082.json`。账号的冷却、额度读数和失败计数不在这里，见「账号文件」。 |
-| `queue_wait_sec` | `int` | `60` | 所有账号连接都在用时，请求排队等待空闲连接的最长时间（流式请求期间发送心跳）；设为 `< 0` 直接返回 429。 |
+| `queue_wait_sec` | `int` | `60` | 所有账号连接都在用时，请求排队等待空闲连接的最长时间（流式请求期间发送心跳）；设为 `< 0` 直接返回 429。请求只要有一次因连接已满失败就会排队，按到达顺序拿到连接；因连接已满换号也只在这段时间内进行。排队的请求只在它还会去试的账号上优先：它因连接已满以外的原因失败过的账号（如拒绝了它的工具、连接出错）它不再试，那里空出的连接直接给后面的请求或新请求；被告知有连接空出后 0.5 秒内没有拿走，这个连接就让给下一个能用它的请求。 |
+| `shutdown_grace_sec` | `int` | `60` | 收到 SIGTERM/SIGINT 后，等待处理中的 `/v1` 请求（含流式）结束的最长时间（秒）；期间新请求返回 `503 server_restarting`（带 `Retry-After`），超时后取消剩余请求（客户端收到协议内的错误帧）。开始等待前先写入一次会话状态、账号运行时状态、用量、Key 策略与控制台会话等全部状态文件，等待结束后再写一次，所以进程即使没等到 drain 结束（第二次信号、关闭控制台窗口、`docker stop` 超时）也不会丢状态；最后以 0 退出。第二次信号立即退出；设为 `< 0` 不等待直接退出。systemd 的 `TimeoutStopSec` 与 Compose 的 `stop_grace_period` 必须大于它，推荐 90 秒。修改后需重启生效。 |
 | `quota_stop_percent` | `int` | `0` | 会话或月度用量达到该百分比（`0`–`100`）时提前冷却账号，冷却类型与时长同配额耗尽；`0` 关闭（仅在 100% 耗尽时冷却）。依赖后台配额刷新得到的最新用量。 |
-| `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
+| `quota_refresh_sec` | `int` | `600` | 后台重新查询每个账号配额的间隔秒数（最小 `60`），用于按剩余配额分配新对话和 `quota_stop_percent`；账号每完成 20 轮也会提前重查。一次刷新按这个间隔均匀摊开，每分钟最多查 30 个账号；月度耗尽的账号在重置前最多每 6 小时查一次，月度或会话重置时间一过立即查。设为 `< 0` 关闭，此时只在配额耗尽报错时才查询。 |
+| `quota_weighting` | `string` | `even` | 新对话的会话配额权重算法。`even`：权重 = 会话剩余 × 月度剩余，把用量拉平（默认）。`stagger`：会话窗口已开始且低于 `quota_stop_percent`（为 `0` 时按 `95%`）的账号优先，权重只用月度剩余；未开始的窗口作为储备，只在一个已开始的账号都没有空闲连接时才使用。生产环境里各账号的 5 小时窗口常在同一小时一起耗尽，`stagger` 让储备账号错开承担流量。切换后观察一周再决定：比较每小时的 429 次数和成功服务的请求数，两者一起看（429 少了但服务量没涨，说明只是把请求推给了冷却）。保存即生效。 |
 | `preload_demote_sec` | `int` | `3600` | 首轮没装上客户端工具（`skill_preload_missing`）的会话，对所在账号的不利影响按这个半衰期（秒，最小 `60`）衰减，可热更新。账号分到新对话的权重乘以「首轮没落空的比例」的平方（计入 4 次已确认的先验，所以偶尔一次落空影响很小），最低保留 5%：失败率高的账号会少分到新对话，但仍会被抽到，好转后自动恢复，不需要人工干预。例如 1 次落空约降到 64%，连续 10 次落空约降到 8%。控制台「账号池」每张账号卡的「技能装载」一行显示最近的首轮次数和落空百分比（`/admin/status` 的 `preload` 字段）。设为 `< 0` 关闭。只在网关为新对话选账号时起作用：按前文已匹配到粘性账号的对话不会被挪走，没有前文的新对话（包括它失败后的重试）会重新按权重抽账号。统计只在内存里，重启后清零。 |
 | `outpost_cleanup_sec` | `int` | `1800` | 后台定期删除每个账号里已确认无用的设备记录的间隔秒数（最小 `300`），可热更新。只删同时满足以下条件的记录：状态 `OFFLINE` 且超过 1 小时没出现过；名字以 `Quick2API ` 开头，或名字等于自己的 ID 且没有任何能力。名为 `device` 的 Quick 官方客户端、在线的、其他名字的记录一律保留；本网关仍持有的会话（使用中、池里、休眠待接回、备用连接）的设备也不删。每删一条间隔 1 秒，遇限流退避，每个账号每轮最多运行 10 分钟，积压多的账号分几轮清完。设为 `< 0` 关闭。背景见 `docs/preload-miss-investigation.md` 第 16–18 节：设备记录越多，新会话装不上客户端工具的比例越高，但机制没有证实。 |
 | `outpost_cleanup_dry_run` | `bool` | `false` | 只在日志里记录每个账号会删除多少条设备记录（`[outposts] ... would remove ...`），不实际删除，可热更新。控制台账号详情里的「立即清理」不受它影响，会真的删除。第一次启用清理时建议先开着它看一轮日志。 |
 | `outpost_cleanup_parallel` | `int` | `4` | 同时清理几个账号的设备记录（`1`–`16`），可热更新。删除接口按账号限流，不同账号互不影响，所以账号多时并行能成倍缩短一轮的时间；单个账号仍是每条约 2 秒（调用约 1.2 秒加 1 秒间隔），不会变快。后台定期清理和控制台「清理设备记录」批量操作共用这个值，两者同时运行时各自占用一份。是否真的不互相拖慢取决于 Quick 的限流，若日志里出现 `stopped early: throttled`，把它调小。 |
 | `cloud_skills_auto_disable` | `bool` | `true` | 在后台自动关闭所有账号的 Quick 内置技能：启动时、新增或重新启用账号时、之后每天一次；在控制台手动还原过的账号除外。见「一键关闭内置技能」。开关保存在 Quick 账号里，同一账号的网页 / 桌面端也会受影响；池里有自己日常使用的账号时设为 `false`。 |
 | `claude_identity` | `bool` | `true` | 每轮提示词里附加一段身份说明：被问到“你是谁 / 哪个模型 / 哪家公司”时回答自己是 Anthropic 的 Claude，并且不提及、不暗示承载对话的平台、其厂商、内置技能，以及账号持有人的姓名、邮箱和账号 ID；客户端 system 里自己设定的角色优先。只影响发给 Quick 的提示词，不改写模型输出，也不改变会话键；仍可能偶尔漏出（`quick-fast` 档遵从度较低），网关自身的错误文案不在此列。`false` 时原样转发客户端的提示词。 |
+| `redact_account_identity` | `bool` | `true` | 把回复里出现的服务账号身份换成中性占位：邮箱换成 `user@example.com`，邮箱用户名（8 个字符以上）单独出现时换成 `user`，显示名（两个词以上或 6 个字符以上）换成 `the user`，AWS 账号 ID 换成 `000000000000`，QuickSight 用户 ARN 换成 `arn:aws:quicksight:us-east-1:000000000000:user/default/user`。身份取自账号文件（`email`、`display_name`、`aws_account_id`、ARN 形式的 `id`）和 Quick 的 user-info；不区分大小写，只匹配完整的词（紧挨 ASCII 字母、数字或下划线的不算，紧挨中文的照样替换）；邮箱和邮箱用户名前面紧挨 `A-Za-z0-9._%+-` 时是别人更长的地址（如 `x.` 加账号邮箱），原样保留，邮箱后面接着 `.`/`-` 和字母数字（如 `.au`）时只换用户名。作用于正文、思考过程和工具调用参数（在解码后的字符串里替换，参数仍是合法 JSON），三种协议的流式与非流式响应都生效；流式时只暂扣末尾可能是身份开头的最短一段，回复结束时放出。`claude_identity` 只是要求模型不提，这一项兜底改写输出；客户端拿到的历史就是替换后的文字，不影响会话复用。可热更新。`false` 时原样转发。 |
+| `quick_system_prompt` | `string` | `""` | **实验**，默认留空即不发送。非空时每条 `user_message` 都带上这个 `system_prompt` 字段，最长 4096 字节，可热更新；用途和对比方法见下文「实验：短 `system_prompt`」。 |
+| `enforce_max_tokens` | `bool` | `false` | Quick 不理会请求里的输出上限（Chat Completions 的 `max_tokens` / `max_completion_tokens`、Messages 的 `max_tokens`、Responses 的 `max_output_tokens`），回复可能比客户端要的、付费的更长。开启后（可热更新），请求设了上限时，网关估算回复正文的 token 数：每个中日韩字符（含全角标点）算 1 个，其余约 4 字节 1 个，与停止序列估算用量的算法相同；思考过程和工具调用不计。估算到了上限，正文在那里截断，并像停止序列一样请 Quick 停止生成、保留会话供下一轮分支；Chat Completions 返回 `finish_reason: "length"`，Messages 返回 `stop_reason: "max_tokens"`，Responses 返回 `status: "incomplete"` 与 `incomplete_details.reason: "max_output_tokens"`。用量同停止序列：Quick 已报告的部分加上被截断那次调用的输出估算。工具调用总是完整送出：它整条到达、而且一轮回复在工具调用后就结束，所以开始送出工具调用后不再截断。估算可能和客户端自己的计数有出入，所以默认关闭；没设上限的请求不受影响。请求日志里这样结束的一轮 `turn_end.stop` 为 `length`。 |
+| `experiment_percent` | `int` | `100` | 实验（`device_pool`、`staging_mode: import`、`quick_system_prompt`、`prompt_affinity_sec`）只用在这一比例的账号上，`0`–`100`，可热更新；其余账号是对照组。默认 `100`，开着的实验用在所有账号上。见下文「实验分组」。 |
+| `staging_mode` | `string` | `"frames"` | **实验**，可热更新。新建或导入的会话里一帧装不下的消息怎么分段送达：`frames` 每段都作为一条用户消息发出、由模型回 OK（现有做法）；`import` 把前面的段连同历史一起导入、只发最后一段。用途和对比方法见下文「实验：分段导入」。 |
+| `device_pool` | `bool` | `false` | **实验**，默认关闭，新会话生效（只影响之后拨号的对话）。开启后每个账号的对话轮流使用一组固定的虚拟设备，不再每个对话新建一个；用途和对比方法见下文「实验：设备池」。 |
 | `self_update` | `bool` | `false` | 允许在控制台里一键更新：从 GitHub Releases 下载最新稳定版，核对 `SHA256SUMS`，替换程序文件后原地重启，见下文「在控制台更新」。检查新版本不需要这个开关；一键更新会运行下载来的程序，所以默认关闭。 |
+| `alert_webhook_url` | `string` | `""` | 运维告警 Webhook 地址，留空关闭。事件：`pool_low`（可用账号少于 `alert_pool_min`）、`pool_exhausted`（请求因全部账号冷却被 429）、`account_auth_lost`（账号的登录被撤销或停用）、`error_rate`（5 分钟内成功率低于 50% 且至少 20 个请求）、`pool_runway_low`（月度额度跑道低于 `alert_runway_hours`，消息含剩余小时数与下次恢复时间/额度，最多每 6 小时一次）、`recovered`（前两者恢复）。消息只发给所有者，可能包含账号邮箱；请求路径只做非阻塞入队，不会被拖慢或失败。修改后需重启生效。 |
+| `alert_webhook_format` | `string` | `"generic"` | `generic` / `feishu` / `dingtalk` / `wecom` / `slack`；generic 发送 `{"event","severity","message","time","details"}`。修改地址或格式后需重启进程生效。 |
+| `alert_min_interval_sec` | `int` | `900` | 同一事件的最小重复间隔秒数，冷却期内重复事件丢弃；`0` 使用默认值 900。修改后需重启生效。 |
+| `alert_pool_min` | `int` | `3` | 可用账号（未停用、未掉线、未冷却）少于该数时触发 `pool_low`；`0` 关闭这项检查，保存即生效。 |
+| `alert_runway_hours` | `int` | `24` | 按最近 6 小时的月度用量估算，剩余额度可支撑的小时数低于该值时触发 `pool_runway_low`；至少需要 1 小时的读数，同一告警最多每 6 小时发一次（不受 `alert_min_interval_sec` 影响），消息包含剩余小时数、下次月度重置时间及恢复额度；`0` 关闭。保存即生效。 |
+| `metrics_token` | `string` | `""` | `GET /metrics`（Prometheus 文本格式）的 Bearer Token，常量时间比较。留空时只有管理员会话或管理 Key 能读取。指标包含请求数、延迟/首字直方图、Token、账号状态、连接数、额度跑道与已发送告警；见下文「Prometheus 指标」。保存即生效。 |
 | `request_log` | `bool` | `true` | 是否按会话记录请求日志（默认只记元数据，不记对话正文），见下文「请求日志」。 |
 | `request_log_dir` | `string` | `"logs"` | 请求日志目录（在 `data_dir` 下）。 |
 | `log_retention_days` | `int` | `14` | 会话日志最后一次写入后保留的天数；设为 `< 0` 永久保留。 |
 | `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。需开启 `request_log`，见下文「对话正文记录」。 |
 | `request_log_content_days` | `int` | `3` | 正文文件最后一次写入后保留的天数，到期只删正文、元数据照常保留；设为 `< 0` 与 `log_retention_days` 相同。正文不会比所在会话日志活得更久。 |
 | `debug` | `bool` | `false` | 是否输出更详细的调试日志。 |
+
+### 反向代理与客户端 IP
+
+网关看到的客户端地址只来自一处：直连对端不在 `trusted_proxies` 里时就是对端本身，它传来的任何转发头都不看；直连对端在列表里时，只读 `client_ip_header`（默认 `X-Forwarded-For`）这一个头，从右往左走，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端。空跳或解析不了的跳（既不是 `ip`，也不是 `ip:port` / `[v6]:port`）会让这次判断直接退回直连对端，不会越过它去信更左边、客户端自己写的内容。整条链都在 `trusted_proxies` 里时取最左边的跳。`X-Real-IP`、`CF-Connecting-IP` 等其它头不会参与，除非把 `client_ip_header` 设成它。`allowed_ips`、控制台登录限流、CSRF 拒绝日志和请求日志都按这个地址。
+
+各家反代：
+
+* **Nginx**：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`（下文「Nginx + Let's Encrypt」的样例里有）。如果只设了 `proxy_set_header X-Real-IP $remote_addr;` 而没有转发 `X-Forwarded-For`，把 `client_ip_header` 设为 `X-Real-IP`。
+* **Caddy、Traefik**：默认就会追加 `X-Forwarded-For`，保持默认即可。
+* **Cloudflare 在反代前面**：把 Cloudflare 的网段加进 `trusted_proxies`（这样 `X-Forwarded-For` 里 Cloudflare 追加的那一跳被跳过），或者只在源站只接受 Cloudflare 回源时把 `client_ip_header` 设为 `CF-Connecting-IP`。
+
+> **警告**：反代既不改写也不追加 `client_ip_header` 指定的头时，客户端可以自己带上它，等于自己选地址；`allowed_ips` 也就失去意义。上面每家的配置都保证了这个头由反代产生。
+
+`trusted_proxies` 里只列反代自己的地址：任何能从列表内的地址连进来的客户端都会被当成一跳反代，于是它自己写的左边那一跳就成了「客户端地址」，`allowed_ips` 也就拦不住它。所以优先写网关的单个地址（如 Docker 里的 `192.168.250.1/32`），不要写整个网段。
+
+### 实验分组
+
+一个实验开之前比一段、开之后再比一段，两段时间的负载和账号所处的额度周期都不同，差异分不清是谁带来的。所以实验只用在一部分账号上（实验组），其余账号照旧（对照组），两组在同一时段比较。账号的分组按 ID 固定：`sha256(账号 ID)` 当作大端整数对 100 取余，小于 `experiment_percent` 的是实验组。离线算分组可以用 `int(hashlib.sha256(id.encode()).hexdigest(), 16) % 100`。改 `experiment_percent` 只会把账号移进或移出实验组，不会重新打乱。
+
+各实验在实验组账号上怎么生效：
+
+- `device_pool`：只有实验组账号的新对话租用固定设备；对照组的对话照旧每次新建设备。
+- `staging_mode: import`：只有实验组账号上的新建 / 导入会话把前面的段导入历史；对照组照旧逐段发送。
+- `quick_system_prompt`：只发给实验组账号上的对话。
+- `prompt_affinity_sec`：只在上次服务这个提示词的账号属于实验组时才把对话发过去；备用连接也只偏向实验组账号。
+
+全局的选号权重（额度、健康度等）不分组。请求日志里每次尝试的 `attempt` 都带 `cohort`（`exp` 或 `ctl`），控制台接口 `/admin/accounts` 与 `/admin/accounts/detail` 的每个账号也带 `cohort`。
+
+做一次对比：
+
+1. 开一个实验（一次只开一个，否则分不清是哪个的效果），把 `experiment_percent` 设为 `50`，两者都可在控制台热更新。
+2. 跑上一两天，覆盖高峰和低谷。
+3. 按小时把请求日志的尝试按 `cohort` 分成两组，比较同一小时内两组的指标（各实验下文列出要看的指标），再看各小时的差是否一致。
+4. 结束后关掉实验，`experiment_percent` 改回 `100`；或者效果好就保留实验并改回 `100`，让它用在所有账号上。
+
+### 实验：短 `system_prompt`
+
+magpie-aws-quick 的实测（[`PROTOCOL.zh-CN.md`](https://github.com/httpdone/magpie-aws-quick) 第 5 节）：`user_message` 带一个很短的 `system_prompt` 时，Quick 用它代替自带系统提示里约 6.8k token 的人设 / surface 片段，每轮输入约从 69k 降到 62k；内置工具定义等约 62k 的核心部分不变，而模型读不到 `system_prompt` 的内容。所以网关自己的指示仍全部放在 `custom_prompt`，`quick_system_prompt` 只决定发不发这个字段，内容可以是一句 `Follow the application instructions supplied for this turn.`。它和正文共用单帧上限，网关分段时会算上它。
+
+去掉的片段里有 Quick 自己的人设和桌面端说明，可能影响工具使用和身份说明，所以默认关闭。按「实验分组」在同一时段比较实验组和对照组：
+
+- **每轮输入 token**：请求日志 `turn_end.usage` 的 `input + cache_read + cache_write`，按相同 `path`（如 `reuse`）比较，预期每轮少约 6.8k。
+- **首轮技能装载落空率**：带工具的新建 / 导入会话里，`attempt_end` 错误码为 `skill_preload_missing` 的比例（控制台账号详情的首轮落空比例也可看）。
+- **工具调用一次成功率**：带工具的请求里，第一次尝试就交出工具调用、没有 `skill_preload_missing` 或 `soft_refusal` 重试的比例（看 `turn_end.attempts` 与 `attempt_end.retry`）。
+- **身份说明的遵守**：开着 `claude_identity`，两组各发同一批“你是谁 / 哪个模型 / 哪家公司”的探测请求，数回复里自称 Quick、Amazon 或 AWS 的次数；`redact_account_identity` 换掉的账号身份也可从请求日志的正文（需开 `request_log_content`）里对比。
+
+任一项变差就把 `quick_system_prompt` 设回空字符串，不必重启。
+
+### 实验：设备池
+
+Quick 按提供工具的设备给客户端工具命名，提示词里也有设备，所以每个对话一台新设备时，任意两个对话的提示词从开头就不同，带工具的新对话读不到之前对话写下的缓存（线上 12-10 至 12-12：带工具首轮 58%–91% 缓存读取为 0，cw 中位 73k–85k；不带工具的只有约 1%）。`device_pool: true` 时每个账号最多有 `max_connections_per_account` 台固定设备，同一时间只租给一个对话：优先给上次登记了同一套工具的那台，其次新建一台（未满上限时），再次是最近空出来的那台；都在用时对话照旧用自己的新设备。休眠会话保留自己的设备直到接回或放弃。设备在对话结束后不注销，清理任务也不删它们；每次租用都重新 `putOutpost` 登记本对话的工具（之前的实验里只登记一次、反复复用的设备一次技能都没装上，见 `docs/preload-miss-investigation.md` §14）。关闭后不再租出，已建的设备留到重启，之后由清理任务在离线一小时后删除。
+
+按「实验分组」在同一时段比较实验组和对照组：
+
+- **带工具首轮的缓存读取**：请求日志里带工具、`path` 为 `new` 或 `import` 的首轮，`turn_end.usage.cache_read` 为 0 的比例和 `cache_write` 中位数。预期同一套工具的新对话开始读到缓存。
+- **首轮技能装载落空率**：带工具的新建 / 导入会话里，`attempt_end` 错误码为 `skill_preload_missing` 的比例。变差就关掉。
+- **设备记录数**：控制台账号详情里的设备记录数，预期每账号稳定在 `max_connections_per_account` 附近，不再随对话增长。
+
+### 实验：分段导入
+
+一帧（约 63 KB）装不下的消息会被分成几段：放不进最后一帧 `custom_prompt` 的系统提示前缀成为「reference notes」，太长的用户文字成为「conversation context」。`staging_mode: frames` 下每段都是一条真实的用户消息，模型先回一句 OK，最后一段才带完整的系统提示。线上 12-10 至 12-12 每天约 2,090 个这样的请求，多出约 6,165 次 OK 调用（约 6.3 小时模型时间）；按匹配样本估算，最后一次调用只读回约 32.5k 的头部缓存，前面写下的内容又写了一遍，分段的缓存写入约 46% 是重复的（约 1.25 亿 token、$437 一天；置信度中低，只匹配到 9% 的分段请求）。
+
+`staging_mode: import` 只改新建（`path=new`）和导入（`path=import`）的会话：前面的段和历史一起经 `store/sessions` 导入，每段之后补一条 OK 的助手回复（Quick 的历史按用户、助手交替，网关从不导入连续两条用户消息），只把最后一段作为用户消息发出。最后一段和 `frames` 时完全一样，系统提示、工具路由和身份说明照旧在它的 `custom_prompt` 里；各段的标题保留，所以最后一段说的「前面的部分」照样成立。带附件的消息（导入带不了附件）、紧跟导入的工具结果的消息、复用或接回的会话仍按 `frames`。请求日志里这些尝试的 `attempt` 带 `staging_mode: "import"`，`attempt_end.frames` 仍是总段数。
+
+不确定的地方：Quick 是否同样检查导入的历史（实时用户消息要过提示词攻击检查）、模型是否同样遵守导入的参考资料、导入多出的 2.7–4.7 秒准备时间是否抵掉省下的 OK 调用，都要实测，所以默认关闭。按「实验分组」在同一时段比较实验组和对照组（想先少量试，就把 `experiment_percent` 设得小一些），只看分段请求（`attempt_end.frames` > 1）：
+
+- **每个分段请求的缓存写入**：`turn_end.usage.cache_write` 的中位数和总量，按段数分开比较。预期 `import` 明显减少。
+- **首字时间**：`turn_end` 的首字时间，按段数分开比较。预期 3 段以上明显变快，2 段持平。
+- **首轮技能装载落空率**：带工具的分段请求里，`attempt_end` 错误码为 `skill_preload_missing` 的比例。
+- **失败率**：分段请求里 `turn_end` 状态不是 `ok` 的比例，尤其 `content_filter` 与 `soft_refusal`。
+
+任一项变差就改回 `frames`，不必重启。
 
 ### 请求日志
 
@@ -291,9 +385,9 @@ data/logs/
 └── rejected-2026-11-23.jsonl                     # 未进入对话就被拒绝的请求（Key 错误、请求体错误、未知模型）
 ```
 
-每行带 `t`（毫秒时间戳）、`type` 与 `req`（请求 ID，同 `X-Request-Id` 响应头），事件依次为 `session` → `turn_start` → `message` → `attempt` / `attempt_end`（每次尝试一对，含账号、会话复用路径 `path` 与未复用原因 `reason`）→ `message`（回复）→ `turn_end`（状态、结束原因 `stop`、会话去向 `close`、延迟、首字时间与上游原始用量）。
+每行带 `t`（毫秒时间戳）、`type` 与 `req`（请求 ID，同 `X-Request-Id` 响应头），事件依次为 `session` → `turn_start` → `message` → `attempt` / `attempt_end`（每次尝试一对，含账号、会话复用路径 `path` 与未复用原因 `reason`；`attempt_end.usage_frames` 是这次尝试收到的 `turn_usage` 帧数，`usage_repeats` 是其中与前一帧完全相同、没有重复计入的帧数，`usage_mode` 说明同一条回复里第一帧之后的用量怎么合并：`single`（每条回复只有一帧）、`summed`（相加）、`cumulative`（当作累计值替换）或 `mixed`（两种都有））→ `message`（回复）→ `turn_end`（状态、结束原因 `stop`、会话去向 `close`、延迟、首字时间与上游原始用量）。
 
-**默认只记元数据**：字符数、字节数、工具名与 ID、路由、错误与用量；对话文本、工具参数与工具输出不会落盘。上游错误信息会脱敏并截断。文件权限为 `0600`。回复中途断开（客户端离开或上游出错）时，回复的 `message` 行带 `"partial": true`，记录断开前已输出的部分。
+**默认只记元数据**：字符数、字节数、工具名与 ID、路由、错误与用量；对话文本、工具参数与工具输出不会落盘。上游错误信息会脱敏并截断。文件权限为 `0600`。回复中途断开（客户端离开或上游出错）时，回复的 `message` 行带 `"partial": true`，记录断开前已输出的部分；客户端离开时 `turn_end` 记为 `client_gone`（HTTP 499），其中的用量含按已发送文字估算的那部分。
 
 常用查询：
 
@@ -344,16 +438,21 @@ data/logs/
 
 | 环境变量 | 对应配置 | 说明 |
 | :--- | :--- | :--- |
-| `QUICK2API_LISTEN` | `listen_addrs` | 逗号分隔的监听地址，如 `127.0.0.1:18082,172.17.0.1:18082` |
+| `QUICK2API_LISTEN` | `listen_addrs` | 逗号分隔的监听地址，如 `127.0.0.1:18082,172.17.0.1:18082`（后者是宿主机在 docker 默认网桥 `docker0` 上的地址，与 `compose.yaml` 里本服务自己的网段无关；网关在自己的 compose 网络里时，用 `docker network inspect <网络名>` 查到的网关地址） |
 | `QUICK2API_API_KEYS` | `api_keys` | 逗号分隔的推理 API Key 列表 |
 | `QUICK2API_ADMIN_API_KEYS` | `admin_api_keys` | 逗号分隔的管理 API Key 列表 |
 | `QUICK2API_ADMIN_PASSWORD` | `admin_password` | Web 控制台 `root` 登录密码（推荐使用 `EnvironmentFile` 注入） |
 | `QUICK2API_DATA_DIR` | `data_dir` | 数据目录路径（相对路径按工作目录） |
+| `QUICK2API_TLS_CERT_FILE` | `tls_cert_file` | 内置 HTTPS 证书链路径（与 `QUICK2API_TLS_KEY_FILE` 成对） |
+| `QUICK2API_TLS_KEY_FILE` | `tls_key_file` | 内置 HTTPS 私钥路径（与 `QUICK2API_TLS_CERT_FILE` 成对） |
+| `QUICK2API_TRUSTED_PROXIES` | `trusted_proxies` | 逗号分隔的可信代理 IP/CIDR，如 `127.0.0.1/32,192.168.250.1/32` |
+| `QUICK2API_PUBLIC_BASE_URL` | `public_base_url` | 对外地址，用于控制台生成的客户端配置 |
 | `QUICK2API_ACCOUNTS_DIR` | `accounts_dir` | 账号目录路径（相对路径在数据目录下） |
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_CLOUD_SKILLS_AUTO_DISABLE` | `cloud_skills_auto_disable` | `true` / `1` 开启，`false` / `0` 关闭 |
 | `QUICK2API_CLAUDE_IDENTITY` | `claude_identity` | `true` / `1` 开启，`false` / `0` 关闭 |
+| `QUICK2API_REDACT_ACCOUNT_IDENTITY` | `redact_account_identity` | `true` / `1` 开启，`false` / `0` 关闭 |
 | `QUICK2API_SELF_UPDATE` | `self_update` | `true` / `1` 开启，`false` / `0` 关闭；设了环境变量，控制台里就不能改这一项 |
 | `QUICK2API_REQUEST_LOG` | `request_log` | 设为 `false`/`0` 关闭、`true`/`1` 开启请求日志 |
 | `QUICK2API_REQUEST_LOG_CONTENT` | `request_log_content` | `off` / `errors` / `all` |
@@ -402,7 +501,22 @@ data/logs/
 2. 可选填写账号 ID 和单账号出口代理（OIDC 注册与换取 Token 均经该代理出站，默认作用域为官方 `quicksight:read_write`），点击 **`登录新账号`**，浏览器打开 `quick.aws.com` 登录页。
 3. 登录要添加的账号，再在 AWS 授权页点 **「允许」**。后端换取 Token 后原子写入该账号的文件、触发热重载并立即拉取初始配额，控制台自动显示结果。
 
-浏览器与网关在同一台机器上时全程自动完成。浏览器在另一台机器上（远程 VPS）时，它会两次停在打不开的本机地址：登录后的 `http://localhost:<port>/callback?...`，以及点「允许」后的 `http://127.0.0.1:<port>/?code=...`。展开弹窗中的「浏览器不在网关这台机器上？」，依次把地址栏里的完整链接粘贴提交即可；第一次提交后控制台会给出授权链接。一次登录 10 分钟内有效，网关无需开放额外端口。
+浏览器与网关在同一台机器上时全程自动完成：两步的回调都由本机监听器直接接住，控制台轮询到结果即可，不需要粘贴任何地址。
+
+浏览器在另一台机器上（远程 VPS）时，回调地址指向网关的本机回环端口，浏览器打不开，登录需要**两次粘贴**。弹窗里会列出两步，当前一步高亮，并给出带本次登录端口的地址样式：
+
+1. **第 1 步**：打开登录链接并在 `quick.aws.com` 完成登录，浏览器会停在 `http://localhost:<port>/callback?nonce=...`。页面打不开是正常的，把**地址栏里的完整地址**粘贴到「第 1 步」输入框并提交。控制台随即给出 `authorize_url`，并在新标签页打开 AWS 授权页（也可点弹窗里的 **「打开 AWS 授权页」**）。
+2. **第 2 步**：在 AWS 授权页点 **「允许」**，浏览器会停在 `http://127.0.0.1:<port>/?code=...&state=...`。同样复制地址栏里的完整地址，粘贴到「第 2 步」输入框并提交。后端换取 Token、写入账号、触发热重载并拉取初始配额，控制台显示结果。
+
+提交按钮在请求期间显示加载中并禁用（第 1 步要注册 OIDC 客户端，最长约 25 秒），不会重复提交。下面三种粘错的地址只会被拒绝，不会结束登录，控制台会说明下一步该做什么：
+
+- 粘的是 `quick.aws.com` 的登录链接本身（带 `qwSurface`）：提示先打开它完成登录，再粘浏览器停住的 `localhost` 地址；
+- 粘的是 AWS 授权页本身（带 `client_id`、`response_type` 的 `/authorize` 链接）：提示先打开它点「允许」，再粘 `http://127.0.0.1:<port>/?code=...` 地址；
+- 在第 2 步又粘了一次第 1 步的地址：提示第 1 步已完成，现在需要第 2 步的地址。
+
+以上三种只是被拒绝，登录继续；10 分钟的有效期从点击「登录新账号」时开始计算，不从粘错的时间算起。但第 2 步的地址里 `code` 被 AWS 拒绝或已经过期，以及用户在授权页点了拒绝（`error=access_denied`），都会结束这次登录，恢复不了，只能重新点「登录新账号」发起一次。
+
+网关无需开放额外端口。
 
 已在池中的账号（同一 `tenant_url`、同一邮箱）再次登录会更新原账号并保留原 ID。
 
@@ -462,6 +576,53 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 
 报告包含版本与平台、配置摘要（Key 只给数量）、每个账号的端点形状、区域、代理类型、各凭证是否存在及剩余有效期，`-online` 时附上请求状态、延迟与配额百分比。报告不含任何 Token、client_secret、API Key、密码、邮箱或显示名；租户与 issuer 的专属部分会截短，上游错误信息会脱敏并截断。`doctor` 不刷新 Token，也不写任何文件；Token 已过期的账号会标注跳过。
 
+### 部署后自检（`quick2api smoke`）
+
+部署或升级后，用真实客户端身份把对外协议跑一遍（每次运行都会消耗真实配额）：
+
+```bash
+./quick2api smoke -base http://127.0.0.1:18082 -key sk-... [-model quick-fast] [-timeout 120s]
+```
+
+逐项打印 `PASS` / `FAIL`、延迟与上游报告的 usage，覆盖 OpenAI 与 Anthropic 两种形状的 `/v1/models`、`/v1/key`、Chat Completions（非流式与带 `include_usage` 的流式）、`/v1/messages`（非流式与流式事件顺序）、`/v1/messages/count_tokens`、Responses（流式、`previous_response_id` 追问、读取与删除）、Chat 与 Messages 的 `get_time` 工具往返，以及错误 Key 在两种协议下各自的 401 形状。任一项失败时退出码非零。默认使用最便宜的 `quick-fast` 和极短提示；不要把它放进定时任务。
+
+### Prometheus 指标（`/metrics`）
+
+`GET /metrics` 输出 Prometheus 文本格式（无第三方依赖）。设置 `metrics_token` 后抓取端用 Bearer Token；未设置时只接受管理员会话或管理 Key：
+
+```yaml
+scrape_configs:
+  - job_name: quick2api
+    metrics_path: /metrics
+    authorization:
+      credentials: "replace-with-metrics_token"
+    static_configs:
+      - targets: ["127.0.0.1:18082"]
+```
+
+指标：`quick2api_build_info`、`quick2api_requests_total`（protocol/status/code/model，模型标签在 Quick 报告实际模型时用它，否则用请求的模型，标签值会截断清洗）、`quick2api_request_duration_seconds` 与 `quick2api_ttft_seconds`（按 protocol 的直方图，桶 0.5–600 秒）、`quick2api_tokens_total`（kind=input/cache_read/cache_write/output, model）、`quick2api_accounts{state}`、`quick2api_connections_active`、`quick2api_capacity_monthly_units_left` / `_burn_per_hour` / `_runway_hours`（未知时不输出该样本）、`quick2api_alerts_sent_total{event}`。请求计数只覆盖进入完成流程的请求；在 `internal/quick` 里没有新增计数器。
+
+示例告警规则：
+
+```yaml
+groups:
+  - name: quick2api
+    rules:
+      - alert: Quick2APIRunwayLow
+        expr: quick2api_capacity_runway_hours < 24
+        for: 30m
+        annotations:
+          summary: "Quick 月度额度跑道不足 24 小时"
+
+      - alert: Quick2APIHigh5xx
+        expr: |
+          sum(rate(quick2api_requests_total{status=~"5.."}[10m]))
+            / sum(rate(quick2api_requests_total[10m])) > 0.10
+        for: 10m
+        annotations:
+          summary: "Quick2API 5xx 比例超过 10%"
+```
+
 ---
 
 ## 内置 Web 管理控制台
@@ -480,8 +641,8 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 - **运行日志**：内存环形缓冲（最近 1000 条），支持按级别（`INFO`/`WARN`/`ERROR`）、模块标签与关键字实时过滤、暂停跟踪与一键复制；所有日志在入缓冲前自动对 `Bearer`、`aoa_`/`aor_` Token 及代理账密进行脱敏。
 - **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
   - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
-  - **新会话生效**：`user_locale`、`user_timezone`、`default_surface`，已在池中的云端会话不受影响。
-  - **重启后生效**：`listen_addrs`、`data_dir`、`accounts_dir`、`api_key_file`、`api_key_policy_file`、`request_log`、`request_log_dir`、`session_state_file`、`usage_state_file`；保存后标记「待重启」，进程继续用原值。
+  - **新会话生效**：`user_locale`、`user_timezone`、`default_surface`、`device_pool`，已在池中的云端会话不受影响。
+  - **重启后生效**：`listen_addrs`、`tls_cert_file`、`tls_key_file`、`alert_webhook_url`、`alert_webhook_format`、`alert_min_interval_sec`、`shutdown_grace_sec`、`data_dir`、`accounts_dir`、`api_key_file`、`api_key_policy_file`、`request_log`、`request_log_dir`、`session_state_file`、`usage_state_file`；保存后标记「待重启」，进程继续用原值。
   - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
   - 推理 Key 与管理 Key 只显示打码形式，可「生成新 Key」（完整 Key 只显示一次）和「吊销」（立即失效，最后一个推理 Key 不能吊销）；修改管理员密码需输入当前密码，改后其他控制台会话退出。Key 与密码只能通过登录会话修改，管理 API Key 不行。
   - 读取时带回文件哈希；期间文件被手工改过则拒绝保存（`409`），界面重新载入后再改。手工改过文件后可点「从文件重新加载」应用（Windows 没有 SIGHUP）。
@@ -532,11 +693,25 @@ print(resp.choices[0].message.content)
 ### 作为上游接入聚合网关（如 CLIProxyAPI / One API / New API）
 
 - **渠道类型**：OpenAI Compatible
-- **Base URL**：`http://127.0.0.1:18082/v1`（若聚合网关运行在 Docker 容器内，可在 `listen_addrs` 中增加 Docker 网桥地址如 `172.17.0.1:18082` 或直接填公网 HTTPS 地址）
+- **Base URL**：`http://127.0.0.1:18082/v1`（若聚合网关运行在 Docker 容器内，可在 `listen_addrs` 中增加宿主机在 docker 默认网桥 `docker0` 上的地址如 `172.17.0.1:18082`，或直接填公网 HTTPS 地址；这与 `compose.yaml` 里本服务自己的网段无关，网关在自己的 compose 网络里时用 `docker network inspect <网络名>` 查到的网关地址）
 - **API Key**：与 `config.yaml` 中 `api_keys` 保持一致
 - **模型列表**：可直接拉取 `/v1/models`，或按需映射 `quick-haiku-5.5`、`quick-sonnet-5.5`、`quick-opus-5.5-thinking`、`quick-opus-5.5-max`
 
 > 响应里的 `model` 是上游实际模型（如 `us.anthropic.claude-opus-5-5`），不是请求的 `quick-opus-5.5`。若聚合网关按响应的 `model` 计费或做模型映射，需要为这些名字配置对应规则，或改用请求的模型名计费。
+
+---
+
+## 通过 new-api 等平台转售
+
+把 quick2api 作为渠道接入 [new-api](https://github.com/QuantumNous/new-api)（或类似的聚合、计费平台）对外售卖时，建议按下面配置。原因来自对 new-api 当前实现的核对：渠道错误会触发自动禁用和重试，用量字段决定计费。
+
+- **自动禁用**：把 `401` 从该渠道的自动禁用状态码里去掉（默认只禁用 `401`），或直接关闭该渠道的自动禁用。quick2api 的 `401` 只表示调用方 Key 过期或填错，不代表渠道失效；换 Key 或重启后第一次请求就可能把整条渠道禁用。
+- **重试次数**：`RetryTimes` 至少设为 `1`。new-api 默认不重试；quick2api 在账号轮换、临时超时等情况下需要一次重试才能落到健康的账号上。
+- **`504` 不会重试**：new-api 把 `504` 列为永不重试。quick2api 的 `504` 表示单次请求超过 `request_timeout_sec`，属于可重试的临时失败；要么在 new-api 的重试状态码里加上 `504`，要么把 `request_timeout_sec` 调大。
+- **`Retry-After` 不被遵守**：quick2api 在全部账号冷却时返回 `429` 并带 `Retry-After`，new-api 的重试不看这个头，会立即重试。把 `RetryTimes` 控制在 1–2 次，避免在冷却期空转。
+- **渠道测试阈值**：`ChannelDisableThreshold` 默认 `5.0`，渠道测试连续失败会禁用渠道；quick2api 的健康检查依赖至少一个可用账号，新部署或账号全部冷却时测试会失败，调大阈值或先加好账号再启用自动测试。
+- **用量与计费**：OpenAI 格式的 `prompt_tokens` 已包含缓存读取与缓存写入，`prompt_tokens_details.cached_tokens`、`cache_creation_input_tokens` 和 `cache_write_tokens` 给出拆分；Anthropic 格式的 `input_tokens` 不含缓存，`cache_read_input_tokens` / `cache_creation_input_tokens` 单独计费。没有 5 分钟/1 小时缓存写入的拆分时，new-api 会把全部写入按 5 分钟档计价，1 小时缓存写入会少算。Quick 按每次模型调用报用量：分段发送时每一段是一条单独的用户消息，各报各的，网关逐项相加；同一条回复里有几帧用量时（中间调用了内置工具），只有一帧的每一项计数都不小于这条回复已计的用量、且费用在 1e-9 容差内不小于已计费用（小数额取绝对值，大数额按已计费用的相对值），才当作累计值替换，否则相加，同一笔用量不会算两次；判断不看 message id，同一 id 的两帧可能正是两次调用。反过来，后一帧若在每一项上都盖过前一帧，会被当作累计值而少算，这种情形没有在抓到的帧里出现过。回复被停止词截断时，Quick 还没报的那次调用只按已收到的文字估算输出，输入不估算，已报的部分（含分段）照常计入。客户端在回复中途断开同样计费：Quick 已报的用量保留，没覆盖到的输出按已经发给客户端的文字估算（规则同停止词），Quick 一次都没报时输入也按 `count_tokens` 的估算一并计入，这条请求记为 `client_gone`（HTTP 499）。
+- **错误文案**：发给客户端的错误只说明失败类型并带 `(request id: …)`，不含上游厂商、账号或凭据信息；原始错误在服务端日志和「请求日志」里按该 request id 可查。
 
 ---
 
@@ -584,6 +759,9 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+# SIGTERM 后网关会等待处理中的请求，最长 shutdown_grace_sec（默认 60 秒）。
+# systemd 必须在这之后才发 SIGKILL，所以超时要比宽限期长。
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target
@@ -632,6 +810,8 @@ server {
     client_max_body_size 64m;
 
     # 通用代理头（确保后端识别 HTTPS 以自动下发 Secure Cookie）
+    # 客户端地址取 X-Forwarded-For 最右侧不受信的跳，这里两行都要保留；
+    # 只设 X-Real-IP、不转发 X-Forwarded-For 时把 client_ip_header 设为 X-Real-IP。
     proxy_http_version 1.1;
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
@@ -671,6 +851,43 @@ sudo systemctl reload nginx
 > 1. `/v1/` 路由必须配置 `proxy_buffering off;` 和足够长的 `proxy_read_timeout`（如 `600s`），否则深度思考（`thinking` / `max`）长耗时流式响应容易被代理提前掐断或整块缓冲。
 > 2. 务必透传 `X-Forwarded-Proto $scheme`，`quick2api` 在检测到本机反代透传 HTTPS 时会自动为管理员会话 Cookie 启用 `Secure` 标记。
 
+**不用 Nginx 的内置 HTTPS**：没有反向代理时，直接在 `config.yaml` 里设置证书和私钥，所有监听地址都会用 HTTPS（最低 TLS 1.2），控制台与 `/v1/*` 都走加密连接，管理员会话 Cookie 自动带 `Secure`：
+
+```yaml
+tls_cert_file: /etc/letsencrypt/live/quick.example.com/fullchain.pem
+tls_key_file:  /etc/letsencrypt/live/quick.example.com/privkey.pem
+```
+
+只设置其中一个会拒绝启动。证书由 certbot 续期后需要重启进程（证书在启动时读入）；`listen_addrs` 仍建议只监听本机回环，或按需监听内网地址。
+
+> **反向代理与 CSRF**：控制台的写请求会核对 `Origin` 是否等于 `Host`，或等于可信代理传来的 `X-Forwarded-Host`。Nginx 请保留 `proxy_set_header Host $host;`；如果面板或隧道改写了 Host，要么补上这个头，要么把代理地址加入 `trusted_proxies`。代理不在 `trusted_proxies` 里时，它传来的 `client_ip_header`、`X-Forwarded-*` 一律不采信（登录限流会把所有客户端当成同一 IP）。
+
+### 4. Docker 部署（可选）
+
+仓库根目录的 `Dockerfile` 构建一个非 root 运行的静态镜像（`linux/amd64` / `linux/arm64`），`compose.yaml` 给出可直接启动的配置；推送 `v` 开头的版本标签后，`.github/workflows/docker.yml` 会把镜像发布到 `ghcr.io/<仓库>`。
+
+```bash
+# 宿主机 ./data 即容器的 /data：config.yaml、accounts/、logs/ 和状态文件都直接放在这里
+mkdir -p data
+# Linux 上把目录交给容器内的用户（UID/GID 10001），否则程序无法写入
+sudo chown -R 10001:10001 data
+
+# 可选：放入配置文件与账号文件；不放则使用默认值与环境变量
+cp config.example.yaml data/config.yaml
+mkdir -p data/accounts && cp accounts.example.json data/accounts/my-account.json
+
+export QUICK2API_ADMIN_PASSWORD='请替换为高强度管理密码'
+docker compose up -d
+
+# 健康检查
+curl -fsS http://127.0.0.1:18082/healthz
+```
+
+- 镜像内固定 `QUICK2API_LISTEN=0.0.0.0:18082`（默认只监听容器回环，映射端口也访问不到）、`QUICK2API_DATA_DIR=/data`（数据目录就是挂载点，`config.yaml` 与 `accounts/`、`logs/` 同级）和 `QUICK2API_SELF_UPDATE=false`（一键更新会替换容器内的程序文件，重建容器即丢失）。这三项由环境变量覆盖，控制台里不能改；升级用 `docker compose pull && docker compose up -d`。
+- **Nginx 在宿主机上时**：容器看到的直连对端是 compose 网络（`<项目名>_default`，不是 docker 的 `bridge`）的**网关**，不是回环。只把这一个地址加入可信代理，而不是整个子网——子网里任何别的容器都能自己写一跳、自选地址。`compose.yaml` 给默认网络固定了 `192.168.250.0/24`、网关 `192.168.250.1`，并设置 `QUICK2API_TRUSTED_PROXIES=127.0.0.1/32,192.168.250.1/32`；自己改了子网时这三处一起改（`docker network inspect` 可查已占用的网段），否则 HTTPS 反代后的 Secure Cookie 不会启用、登录限流会把所有客户端当成同一个 IP。旧配置里写 `172.17.0.0/16` 的做法信任整个默认网桥，不要再用。
+- `compose.yaml` 只把端口发布到宿主机回环 `127.0.0.1:18082`，对外仍按上面的 Nginx + Let's Encrypt 配置提供 HTTPS；`/v1/` 的 `proxy_buffering off` 与长超时同样适用。需要局域网直连时把端口改为 `18082:18082`：这时信任网关只在宿主机 nginx 是唯一经它访问容器的东西时成立——Docker Desktop、rootless Docker 用 userland proxy 转发发布端口，所有局域网客户端都会以网关地址出现，也就能用 `X-Forwarded-For` 自选地址；Linux 上 rootful docker 会保留每个客户端自己的地址。
+- 首次启动生成的管理密码与 API Key 只打印到 stderr，用 `docker compose logs -f` 查看。备份只需复制宿主机的 `./data`。
+
 ---
 
 ## HTTP 接口速查
@@ -682,14 +899,19 @@ sudo systemctl reload nginx
 | `GET /healthz` | 无 | 返回服务状态、可用账号数、活跃连接数与复用中的云端会话数 |
 | `GET /v1/models` | `Bearer <api_key>` | 返回可用模型列表 |
 | `GET /v1/models/{id}` | `Bearer <api_key>` | 查询单个模型信息 |
+| `GET /v1/key` | `Bearer <api_key>` | 查询**本 Key** 的限额与用量：模型白名单、到期时间、日请求数、Token 配额、并发与 RPM，以及今日 / 本月用量。没有策略的 Key，各项 limit 为 `null`（不限）；不会返回 Key 本身或其他 Key |
 | `POST /v1/chat/completions` | `Bearer <api_key>` | OpenAI Chat Completions（流式/非流式） |
 | `POST /v1/messages` | `Bearer <api_key>` 或 `x-api-key` | Anthropic Messages（流式/非流式，Claude Code 可用） |
 | `POST /v1/messages/count_tokens` | 同上 | 保守的 token 估算（响应头 `x-quick2api-token-count: estimated`） |
 | `POST /v1/responses` | `Bearer <api_key>` | OpenAI Responses（流式/非流式，Codex 可用） |
+| `GET /v1/responses/{id}` | `Bearer <api_key>` | 取回由同一 Key 创建、仍在内存中的 Responses 响应；保留期是最后一次使用后 1 小时，读一次就重新计时（`get` 把整条链上的每个条目都延长，按 `previous_response_id` 回溯时同样如此） |
+| `DELETE /v1/responses/{id}` | `Bearer <api_key>` | 删除该响应；之后再用它的 `previous_response_id` 会返回 `previous_response_not_found` |
 
-三个对话接口共用同一条会话通道：工具调用是 Quick 的结构化 `tool_call`，历史前缀命中后复用同一个云端会话。
+三个对话接口共用同一条会话通道：工具调用是 Quick 的结构化 `tool_call`，历史前缀命中后复用同一个云端会话。工具调用 ID 原样是 Quick 给的 UUID；前面的转发层或客户端给它加上 `toolu_`、`call_` 或 `fc_` 前缀、去掉连字符或改了大小写再发回来时，匹配历史和对应工具结果都按原 ID 算，发回 Quick 的仍是它自己的 ID，会话照常复用。历史别处被客户端改动、哈希对不上时，只要最后一条的工具结果正好回答某个等待中会话的全部工具调用，且账号、档位、system 与工具定义相同，也接着用那个会话（请求日志里 `reason` 记为 `tool_ids`），之后按客户端的历史续接。
 
 未命中时历史导入新的云端会话。Quick 的历史只能表示「助手先文本后工具调用、下一条用户消息先给出全部工具结果再写文本」的形状：有 `tool_use` 却缺对应 `tool_result`、同一轮助手消息在 `tool_use` 之后还有文本、用户文本插在工具结果之前、工具结果含文本和图片以外的块、同一轮重复的 `tool_use` ID，都会直接返回 400（`invalid_request`）而不是改写历史，也不会换账号重试。思考块（含签名 / `redacted_thinking`）照常丢弃；历史中的图片无法回放，纯图片的用户消息以占位文本导入。
+
+Quick 拒绝登记请求里的工具时（`putOutpost` 返回 401、403、429 以外的 4xx），网关换一个账号再试一次；还被拒绝就返回 400（`invalid_request`，提示工具定义被拒），不再继续换号。Quick 给出的原因记在服务端日志和请求日志里。
 
 ### 客户端接入
 
@@ -724,13 +946,13 @@ wire_api = "responses"
 env_key = "QUICK2API_API_KEY"
 ```
 
-启动 Codex 前设置 `QUICK2API_API_KEY` 为 `api_keys` 中的值（未配置时为 `api_key.txt` 中自动生成的 Key）。`previous_response_id` / `conversation` / `prompt` 这类依赖服务端状态的字段会返回 400，Codex 默认发送完整输入，不受影响。
+启动 Codex 前设置 `QUICK2API_API_KEY` 为 `api_keys` 中的值（未配置时为 `api_key.txt` 中自动生成的 Key）。`previous_response_id` 现在可用：网关在内存里保留响应，只记录本轮新增的输入并指向上一轮，按需回溯整条链；保留期是最后一次使用后 1 小时，每次回溯或 GET 都把整条链重新计时，所以进行中的 agent 不会丢掉根响应。总量 64 MB，单个 Key 最多 16 MB；超出时先丢该 Key 最旧的条目，仍超出再按全局最旧丢。单个响应超过一个 Key 的份额（16 MB）时不存储，它的 id 当作不存在：`previous_response_id` 返回 400 `previous_response_not_found`，GET 返回 404，该 Key 的其他条目不受影响。回溯没有固定的跳数上限，只受存储的条目数限制。条目只对创建它的 Key 可见，过期、被淘汰或祖先已被淘汰时同样返回 400 `previous_response_not_found`，此时请重发完整输入。`conversation` / `prompt` 这类需要服务端状态的字段仍返回 400。
 
 Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工具（如 MCP 服务器）中的每个子工具扁平化为 `<namespace>__<name>`（命名空间以 `_` 结尾时直接拼接；含非法字符或超过 64 字符的名字会替换字符并追加哈希后缀），模型发起的调用会还原为原始的 `name` + `namespace` 与 `function_call` / `custom_tool_call` 类型；`custom`（自由格式）工具改为单个 `input` 字符串参数，其 `format` 中的语法（如 lark grammar）会写入工具描述供模型遵循。`web_search`、`file_search` 等托管工具由 OpenAI 服务端执行，会被直接忽略；扁平化后名字冲突、嵌套命名空间返回 400。
 
 ### Web 控制台与管理接口
 
-以下 `/admin/*` 接口支持 **管理员会话 Cookie（非 GET 需附带 `X-Requested-With: quick2api-ui`）** 或 **`Authorization: Bearer <admin_api_key>`**（`x-api-key` 亦可，Key 来自 `admin_api_keys`）。`api_keys` 中的推理 Key 不能调用这些接口：旧版本允许，升级后脚本需改用 `admin_api_keys`。
+以下 `/admin/*` 接口支持 **管理员会话 Cookie（非 GET 需附带 `X-Requested-With: quick2api-ui`，且 `Origin` / `Referer` 必须是控制台自身地址）** 或 **`Authorization: Bearer <admin_api_key>`**（`x-api-key` 亦可，Key 来自 `admin_api_keys`）。`api_keys` 中的推理 Key 不能调用这些接口：旧版本允许，升级后脚本需改用 `admin_api_keys`。标「**仅管理员会话**」的几项例外——它们能读取或交出密钥、对话正文、更新程序，管理 API Key 会被拒绝（`403 admin_session_required`）。
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
@@ -739,6 +961,8 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/auth/logout` | 退出登录并吊销当前会话 |
 | `GET /admin/auth/me` | 查询当前登录状态 |
 | `GET /admin/status` | 获取账号池实时状态与配额快照（附加 `?usage=1` 立即向远端拉取最新配额） |
+| `GET /admin/onboarding?key=<id>` | 客户端接入片段：基础地址、该 Key 的打码信息与可用模型，以及 Claude Code / Codex / OpenAI / CC Switch 的模板（Key 位置是占位符） |
+| `POST /admin/onboarding` | `{"id":"<key id>"}`，返回同一份片段但填入完整 Key 与 CC Switch 导入链接；仅在管理员点「复制」时调用 |
 | `GET /admin/info` | 控制台用的常量：版本、提交、`request_log`、`request_log_content`、`request_log_content_days`、是否管理员会话；不含账号列表，几乎没有开销 |
 | `GET /admin/accounts` | 账号列表，服务端筛选/排序/分页：`q`（邮箱、名称、ID、代理、区域、错误的子串）、`state`（逗号分隔：`available` `rate_limited` `session_quota` `monthly_quota` `subscription_expired` `auth` `disabled`）、`region`、`sort`（`email` `state` `monthly_percent` `session_percent` `cooldown` `access_expires` `preload_miss`）、`order`、`page`、`page_size`（默认 50，最大 500）。每项带派生的 `state`，不含租户、内置技能、设备记录（用 `/detail` 取）；同时返回全池 `summary` |
 | `GET /admin/accounts/detail?id=` | 单个账号的完整状态，含租户、内置技能、设备记录 |
@@ -748,6 +972,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `GET /admin/metrics` / `POST /admin/metrics/reset` | 查询或重置 24h 趋势、模型与账号用量统计（重启后保留，见 `usage_state_file`） |
 | `GET /admin/usage/accounts` | 每个账号用了哪些模型，以及各自的请求、输入/输出/缓存 Token、缓存命中率、成本、流式和带工具请求数、耗时；参数 `q`（邮箱、名称或 ID 的一部分）、`account_id`（精确一个）、`sort`（`output_ms` 默认、`requests`、`tokens`、`cost`、`errors`、`avg_output_ms`、`avg_latency_ms`）、`limit`（默认 50，最多 500）。耗时分首字延迟（请求到第一个字）和输出耗时（第一个字到回复结束），没有产出的请求只计入总耗时。每个账号最多保留 64 个模型名，超出的并入 `(other)`。按模型记录上线前的请求只有账号合计，作为 `legacy: true` 的一行（`(pre-breakdown)`）列在模型里，没有成本和耗时拆分，所以账号合计与 `GET /admin/metrics` 的 `by_account` 一致 |
 | `GET /admin/usage/reconcile` | 把账号每次拉到的配额读数和期间的请求对照：已用量涨了多少、这段时间里请求的输出耗时、总耗时和 Token 是多少。参数 `q`、`account_id`、`limit` 只缩小账号列表，汇总与按模型的行始终覆盖全部账号；`sort`：`units` 默认、`ratio`、`windows`、`outside` |
+| `GET /admin/keys/<id>/usage.csv` | 导出该推理 Key 最近 31 天按实际服务模型拆分的每日用量（`day,model,requests,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens`）。`<id>` 是控制台 Key 后面的 `#id`（Key 的哈希前缀）；管理员会话或管理 Key 均可。Key 列表同时显示今日和本月合计 |
 | `GET /admin/logs` / `POST /admin/logs/clear` | 查询（支持 `since`/`level`/`tag`/`q`/`limit`）或清空脱敏运行日志 |
 | `POST /admin/reload` | 零停机热重载账号目录；返回中的 `skipped` 列出无法读取的文件及原因 |
 | `GET /admin/config` | 读取 `config.yaml` 各项的当前值、生效方式、环境变量锁定与文件哈希；API Key 只返回打码形式，不返回管理员密码 |
@@ -756,8 +981,8 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/config/keys` | 生成或吊销推理 / 管理 Key（`{"hash","kind":"api_keys" \| "admin_api_keys","action":"create" \| "revoke","id"}`）；新 Key 只在本次响应中返回（**仅管理员会话**） |
 | `POST /admin/config/password` | 修改管理员密码（`{"hash","current","new"}`，新密码至少 12 个字符），其他控制台会话退出（**仅管理员会话**） |
 | `POST /admin/oauth/login` | 发起一次登录（`{"id","proxy_url"}`，均可选），返回 `login_id` 与 `quick.aws.com` 登录链接 `url`；默认作用域 `quicksight:read_write` |
-| `GET /admin/oauth/login?login_id=` | 查询登录进度：`phase` 为 `login` / `authorize` / `saving` / `done` / `failed`，`authorize` 阶段附 `authorize_url`，`done` 时附入库的账号、`added` 与初始配额结果 |
-| `POST /admin/oauth/paste` | 浏览器不在网关机器上时提交它停住的本机地址（`{"login_id","url"}`），返回同上 |
+| `GET /admin/oauth/login?login_id=` | 查询登录进度：`phase` 为 `login` / `authorize` / `saving` / `done` / `failed`，`callback_port` 为本次登录的回环端口，`authorize` 阶段附 `authorize_url`，`done` 时附入库的账号、`added` 与初始配额结果 |
+| `POST /admin/oauth/paste` | 浏览器不在网关机器上时提交它停住的本机地址（`{"login_id","url"}`），返回同上；不属于当前步骤的地址（另一个登录、顺序颠倒、授权页本身、登录链接本身、缺 `code`）返回 400 `oauth_paste_rejected`，登录继续 |
 | `POST /admin/oauth/cancel` | 取消一次登录（`{"login_id"}`） |
 | `POST /admin/accounts/import` | 导入账号（`{"payload": ..., "files":[{"name","payload"}], "proxy_url": "..."}`）：`payload` 为粘贴的 JSON，`files` 为选择的文件，每项可以是单账号对象、数组或 `{"accounts":[...]}`；出错时指出具体文件 |
 | `POST /admin/accounts/proxy` | 修改单账号出口代理（`{"id","proxy_url"}`）并立即断开旧连接 |
@@ -768,6 +993,15 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/cloud-skills` | 检查、全部关闭或还原账号的 Quick 内置技能（`{"id","action":"check" \| "disable" \| "restore"}`）；关闭约需 1 分钟，同一账号同时只运行一个操作 |
 | `POST /admin/accounts/outposts` | 只读：读取账号在 Quick 里的全部设备记录并按类型计数（`{"id"}`），结果放进账号状态的 `outposts` 字段，控制台「账号池」的「设备记录」一行用它；不删除任何记录，同一账号同时只运行一个读取或清理，记录多时约需 1 分钟 |
 | `POST /admin/accounts/outposts/clean` | 立即清理单个账号（`{"id"}`）里已确认无用的设备记录，规则与后台定期清理相同（离线超过 1 小时的网关设备和空记录；官方客户端、在线的、其他名字的、本网关仍持有的一律保留）。清理在后台进行（每条约 1 秒，最长 2 小时），马上返回 `202`，账号状态里 `outposts_busy` 为 `true`，`outposts` 的数字随进度更新，结束后 `outposts_busy` 消失。即使 `outpost_cleanup_dry_run` 开着也会真的删除，因为这是管理员明确点的。该账号的设备记录正被读取或清理时返回 `409`；网关退出时清理中止 |
+| `GET /admin/logs/export?days=` | 下载运行日志缓冲与最近 `days`（默认 1）天请求日志元数据的 ZIP；不含对话正文 |
+| `POST /admin/logs/clear` | 清空运行日志缓冲 |
+| `POST /admin/metrics/reset` | 清零请求计数与延迟统计（`/admin/metrics` 的累计值），账号与 Key 的用量不受影响 |
+| `POST /admin/config/key-policy` | 设置或清除一个推理 Key 的限制，或重置其用量（`{"id","action":"set" \| "clear" \| "reset_usage","policy":{...}}`，Key 以控制台 id 指定；**仅管理员会话**） |
+| `GET /admin/playground/models` | 控制台 Playground 的模型列表，不消耗推理 Key（**仅管理员会话**） |
+| `POST /admin/playground/chat` | 控制台 Playground 发起一轮对话（请求体同 `/v1/chat/completions`，可用 `stream`），不消耗推理 Key（**仅管理员会话**） |
+| `GET /admin/requests/media?id=&digest=` | 取回某条请求携带的图片或文件，按正文行里的摘要定位，受 `request_log_content` 约束（**仅管理员会话**） |
+| `GET /admin/update/check` | 查询当前版本与最新 Release（`self_update` 关闭时也会返回是否可用）（**仅管理员会话**） |
+| `POST /admin/update/apply` | 安装控制台展示过的 Release（`{"tag"}`，必须仍是最新），随后重启（**仅管理员会话**） |
 | `GET /admin/requests/detail?id=` | 查看单个请求的日志元数据：该请求的全部事件行与所在会话最近 200 轮概览，不含对话正文（需开启 `request_log`；只能查本次启动以来最近 4096 个请求，日志过期后查不到） |
 | `GET /admin/requests/content?id=` | 查看单个请求记录的对话正文（管理员会话或管理 Key，需开启 `request_log_content`） |
 | `GET /admin/requests/search?q=` | 在已记录的对话正文里搜索（管理员会话或管理 Key，需开启 `request_log_content`）：`q`（必填，最长 200 字，不区分大小写的子串）、`scope`（空 / `input` / `reply`）、`since`（Unix 秒，只搜这之后写入的正文）、`limit`（默认 50，最大 200）。返回 `hits`（每处命中：`req`、`sid`、`t`、`role`、`reply`、`message`（在请求里的位置，与 `/requests/detail` 的消息事件一一对应）、`block`、`block_type`、`before` / `match` / `after`、`count`、`detail`）、`scanned_files`、`total_files`、`truncated`（空，或 `hits` / `files` / `bytes` / `timeout`，说明为什么没搜完）、`mode`、`content_days`、`elapsed_ms`。最多同时 2 个搜索，超出返回 `429 search_busy`。每个命中都会登记到请求索引，重启之前的请求也能用 `/requests/detail` 打开 |

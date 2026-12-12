@@ -24,24 +24,25 @@ import (
 // <thinking> text block (see withoutReplayedThinking), and image bytes, which
 // exist only for the current turn (tool-result images become "[image]";
 // runTurn attaches the latest results' images to the continuation message).
-func historyEvents(messages []chat.Message, thread string) ([]map[string]any, error) {
+// The model knows a tool call by the name of the device it ran on.
+func historyEvents(messages []chat.Message, thread, device string) ([]map[string]any, error) {
 	if thread == "" {
 		return nil, fmt.Errorf("history import requires a session id")
 	}
-	return convertHistory(messages, thread)
+	return convertHistory(messages, thread, device)
 }
 
 // validateHistory applies historyEvents' checks without building events, so a
 // caller can reject an unimportable history before it costs a connection.
 func validateHistory(messages []chat.Message) error {
-	_, err := convertHistory(messages, "")
+	_, err := convertHistory(messages, "", "")
 	return err
 }
 
-// convertHistory builds the events for thread; an empty thread only validates.
-func convertHistory(messages []chat.Message, thread string) ([]map[string]any, error) {
+// convertHistory builds the events for thread, naming tool calls after
+// device; an empty thread only validates.
+func convertHistory(messages []chat.Message, thread, device string) ([]map[string]any, error) {
 	build := thread != ""
-	device := outpostName(thread)
 	type call struct {
 		messageID string
 		wireName  string
@@ -222,6 +223,11 @@ func convertHistory(messages []chat.Message, thread string) ([]map[string]any, e
 				push("tool_arguments", messageID, map[string]any{"tool_use_id": block.ID, "arguments": arguments})
 				pending[block.ID] = call{messageID: messageID, wireName: wire}
 				order = append(order, block.ID)
+			}
+			if build {
+				// A client may hold Quick markup it got before the filter knew
+				// it; replayed, a leaked marker teaches the model to repeat it.
+				text = filterClientText(text)
 			}
 			push("message_assistant_complete", messageID, map[string]any{"full_content": text})
 		default:

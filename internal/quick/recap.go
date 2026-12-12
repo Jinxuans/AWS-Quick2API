@@ -39,16 +39,16 @@ func (m *Manager) recapTurn(ctx context.Context, acct auth.Account, req TurnRequ
 	}
 	identity := accountIdentity(acct)
 	events := make(chan StreamEvent, 64)
-	go func() {
+	m.turns.Go(func() {
 		defer close(events)
 		conv.turnMu.Lock()
 		defer conv.turnMu.Unlock()
-		if conv.runRecap(ctx, key, events) {
+		if conv.runRecap(ctx, key, conv.identityRedactor(req), events) {
 			return
 		}
 		// No recap: answer as an ordinary turn, which the session can serve.
 		conv.runTurn(ctx, req, identity, messages, last, events)
-	}()
+	})
 	return events, route, true, nil
 }
 
@@ -94,11 +94,11 @@ func (m *Manager) recapSession(ctx context.Context, acct auth.Account, req TurnR
 	return conv, route, err
 }
 
-// runRecap asks Quick for the session's recap and streams it as the reply.
-// The session is unchanged, so it goes back to the pool under key, the
-// history it held. It reports false, having sent nothing, when Quick produced
-// no recap.
-func (c *conversation) runRecap(ctx context.Context, key string, out chan<- StreamEvent) bool {
+// runRecap asks Quick for the session's recap and streams it as the reply,
+// redacted by redact. The session is unchanged, so it goes back to the pool
+// under key, the history it held. It reports false, having sent nothing,
+// when Quick produced no recap.
+func (c *conversation) runRecap(ctx context.Context, key string, redact *redactor, out chan<- StreamEvent) bool {
 	c.beginTrail()
 	requestID := "recap-" + NewUUID()
 	if err := c.write(map[string]any{"type": "recap_session", "payload": map[string]any{
@@ -112,18 +112,19 @@ func (c *conversation) runRecap(ctx context.Context, key string, out chan<- Stre
 		if ctx.Err() != nil {
 			// The client left; nothing reached the session.
 			out <- errorEvent(ctx.Err())
-			c.publishSession(key, true, false)
+			c.publishSession(key, nil, false)
 			return true
 		}
 		return false
 	}
+	recap = redact.text(recap)
 	reply := chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: recap}}}
 	select {
 	case out <- StreamEvent{Kind: "text_delta", Text: recap}:
 	case <-ctx.Done():
 	}
 	c.mgr.markStick(c.currentStickKey(), c, stickPooled)
-	c.publishSession(key, true, false)
+	c.publishSession(key, nil, false)
 	select {
 	case out <- StreamEvent{Kind: "complete", Reply: &reply, Pooled: true}:
 	case <-ctx.Done():
@@ -149,7 +150,9 @@ func (c *conversation) awaitRecap(ctx context.Context, requestID string) (string
 				c.noteInbound(event.kind)
 				switch event.kind {
 				case "permission_request":
-					_, _ = c.answerPermission(c.registry, event)
+					if _, err := c.permission(event); err != nil {
+						return "", errRecapFailed
+					}
 				case "recap_result":
 					if stringField(event.payload, "request_id") != requestID {
 						continue

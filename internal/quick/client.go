@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -81,17 +83,157 @@ func (u *TurnUsage) add(o TurnUsage) {
 	u.CostUSD += o.CostUSD
 }
 
+// sameCounts reports frames equal in every count and in cost.
+func (u TurnUsage) sameCounts(o TurnUsage) bool {
+	return u.InputTokens == o.InputTokens && u.OutputTokens == o.OutputTokens &&
+		u.CacheReadTokens == o.CacheReadTokens && u.CacheWriteTokens == o.CacheWriteTokens &&
+		u.TotalTokens == o.TotalTokens && u.CostUSD == o.CostUSD
+}
+
+// costTolerance is how far apart two reports of one charge may be. Quick sends
+// cost_usd as a decimal, and a total frame's cost is the decimal sum of the
+// calls it covers: 0.1 + 0.2 is 0.30000000000000004 here and 0.3 there, so an
+// exact comparison misses the total and bills the calls a second time.
+const costTolerance = 1e-9
+
+// coversCost reports u at least o in cost, within costTolerance: absolutely
+// for small costs, relative to o for large ones.
+func (u TurnUsage) coversCost(o TurnUsage) bool {
+	return u.CostUSD >= o.CostUSD-math.Max(costTolerance, math.Abs(o.CostUSD)*costTolerance)
+}
+
+// covers reports a frame at least o in every count and in cost, as a running
+// total that includes o would be.
+func (u TurnUsage) covers(o TurnUsage) bool {
+	return u.InputTokens >= o.InputTokens && u.OutputTokens >= o.OutputTokens &&
+		u.CacheReadTokens >= o.CacheReadTokens && u.CacheWriteTokens >= o.CacheWriteTokens &&
+		u.coversCost(o)
+}
+
+// usageTotal is what one attempt cost. An attempt sends several user messages
+// when it stages a prompt, and Quick answers each with model calls of its
+// own: consecutive messages on one thread report their own usage, not a
+// running total (livetest T frames.log:78 and :115: cr 0 / cw 60,954, then
+// cr 60,954 / cw 435, each with its own cost), so the messages are added.
+//
+// The reply to one message makes several model calls when Quick runs one of
+// its own tools between two of them, and no capture shows how it reports
+// them: every turn_usage frame carries the same ten fields, and the message id
+// on the envelope names the message, not the call (livetest T: two calls of
+// one message, both id=msg-48a71af7, on two requests). Added, a running total
+// would be billed twice; so a frame at least the message's usage so far in
+// every count and in cost is taken for that total and replaces it, and any
+// other frame is added. Replacing can only under-report: a small first call
+// that a later one covers. A frame equal to the one before it in every count
+// and in cost is a repeat, counted but not taken. The model and context fields
+// come from the last frame naming them.
+type usageTotal struct {
+	// done is the usage of the messages answered before the current one,
+	// message the current one's, from taken frames.
+	done    TurnUsage
+	message TurnUsage
+	taken   int
+	// models holds the model and context fields.
+	models   TurnUsage
+	previous *TurnUsage
+	// frames counts the frames that carried usage, repeats among them;
+	// summed and cumulative record how frames after a message's first were
+	// taken.
+	frames     int
+	repeats    int
+	summed     bool
+	cumulative bool
+}
+
+// add counts one frame's usage and says how it was taken: "repeat",
+// "summed", "cumulative", or "first" for the first of its message.
+func (t *usageTotal) add(u TurnUsage) string {
+	t.frames++
+	if t.previous != nil && t.previous.sameCounts(u) {
+		t.repeats++
+		return "repeat"
+	}
+	t.previous = &u
+	how := "first"
+	switch {
+	case t.taken == 0:
+		t.message.add(u)
+	case u.covers(t.message):
+		t.message = TurnUsage{}
+		t.message.add(u)
+		t.cumulative = true
+		how = "cumulative"
+	default:
+		t.message.add(u)
+		t.summed = true
+		how = "summed"
+	}
+	t.taken++
+	if u.Model != "" {
+		t.models.Model = u.Model
+	}
+	if u.ResolvedModelID != "" {
+		t.models.ResolvedModelID = u.ResolvedModelID
+	}
+	if u.ServedModelID != "" {
+		t.models.ServedModelID = u.ServedModelID
+	}
+	if u.ContextWindow > 0 {
+		t.models.ContextWindow = u.ContextWindow
+	}
+	return how
+}
+
+// endMessage closes the current message: the next frame is another
+// message's first.
+func (t *usageTotal) endMessage() {
+	t.done.add(t.message)
+	t.message = TurnUsage{}
+	t.taken = 0
+}
+
+// mode says how frames after a message's first were taken: "single" when no
+// message had more than one, "summed", "cumulative", or "mixed" for both.
+func (t *usageTotal) mode() string {
+	switch {
+	case t.summed && t.cumulative:
+		return "mixed"
+	case t.summed:
+		return "summed"
+	case t.cumulative:
+		return "cumulative"
+	}
+	return "single"
+}
+
+// event is the turn_usage event reporting the usage so far.
+func (t *usageTotal) event() StreamEvent {
+	sum := t.models
+	sum.add(t.done)
+	sum.add(t.message)
+	return StreamEvent{Kind: "turn_usage", Usage: &sum, UsageFrames: t.frames, UsageRepeats: t.repeats, UsageMode: t.mode()}
+}
+
 // StreamEvent represents a single normalized event delivered to a turn consumer.
 type StreamEvent struct {
-	Kind        string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start", "diagnostic"
-	Text        string
-	Tool        *ToolUse
-	Usage       *TurnUsage
-	ErrorCode   string
-	ErrorMsg    string
-	Retryable   bool
-	FailedFrame string
-	ToolName    string
+	Kind string // "text_delta", "thinking_delta", "tool_use", "turn_usage", "sent", "complete", "error", "guardrail_blocked", "usage_blocked", "rate_limited", "tool_start", "diagnostic"
+	Text string
+	Tool *ToolUse
+	// Usage is the attempt's usage so far ("turn_usage"): the model calls
+	// Quick reported in it, staged parts included, combined as usageTotal
+	// says.
+	// UsageFrames counts the turn_usage frames that carried usage,
+	// UsageRepeats those of them taken for a repeat and not added, and
+	// UsageMode says how the others were combined (usageTotal.mode).
+	Usage        *TurnUsage
+	UsageFrames  int
+	UsageRepeats int
+	UsageMode    string
+	ErrorCode    string
+	ErrorMsg     string
+	Retryable    bool
+	FailedFrame  string
+	ToolName     string
 	// Frames is the number of frames that carried the turn upstream ("sent").
 	Frames int
 	// Reply is the assistant message the turn produced ("complete"); nil for a
@@ -101,6 +243,11 @@ type StreamEvent struct {
 	Pooled bool
 	// Diag is log-only evidence about the attempt ("diagnostic").
 	Diag *Diagnostic
+	// OverflowTokens and OverflowLimit carry a context overflow's estimated
+	// request tokens and the staging ceiling, so the HTTP layer can word each
+	// protocol's error from numbers instead of parsing the message.
+	OverflowTokens int
+	OverflowLimit  int
 }
 
 // Manager manages Quick cloud conversations and account-level REST calls.
@@ -144,20 +291,54 @@ type Manager struct {
 	// one, so a request gives up after preloadRetries (tools.go).
 	preloadReqMu sync.Mutex
 	preloadByReq map[string]*requestMisses
-	// cleanup tracks background device removal after a conversation closes.
-	cleanup sync.WaitGroup
+	// turns runs every turn's goroutine and cleanup the background work of
+	// each closed conversation (socket close, device release and removal).
+	// Close waits for the turns first, so the sessions they publish and the
+	// conversations they close are part of the shutdown, then for the
+	// cleanups (closing.go).
+	turns, cleanup closingGroup
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*sessionEntry
+	// pendingTools names the account holding the session that waits for each
+	// tool call (sessionsMu). A request carrying its results takes that
+	// session by its calls (takePending), so it has to reach that account:
+	// another one imports the history instead and the session waits out
+	// pending_tool_retire_sec.
+	pendingTools map[string]string
 
 	stickMu sync.Mutex
 	stick   map[string]stickyAccount
 
-	// slotMu guards per-account connection accounting (slots.go).
+	// slotMu guards per-account connection accounting (slots.go) and the
+	// queue of requests waiting for a connection, oldest first.
 	slotMu    sync.Mutex
 	slots     map[string]*accountSlots
 	maxConns  int
 	slotFreed chan struct{} // closed and replaced on every slot release
+	waiting   []*waiter
+
+	// actorMu guards actors, each account's user ARN (accountActor).
+	actorMu sync.Mutex
+	actors  map[string]accountActor
+
+	// affinityMu guards prompt affinity (affinity.go): how long an account
+	// stays preferred for a prompt it served, and that account per prompt.
+	affinityMu     sync.Mutex
+	affinityWindow time.Duration
+	affinity       map[string]affinityEntry
+
+	// devices is the per-account device pool (devices.go).
+	devices devicePool
+	// pendingRetire is how long a session waits for tool results before its
+	// connection may be needed elsewhere (slots.go); 0 never.
+	pendingRetire atomic.Int64 // time.Duration
+	// stagingImport imports the earlier parts of a fresh session's staged
+	// message with its history instead of sending them (staging.go).
+	stagingImport atomic.Bool
+	// experimentPercent is the share of accounts, 0 to 100, that the
+	// experiments apply to (cohort.go).
+	experimentPercent atomic.Int64
 
 	// dormantMu guards cloud sessions kept without a socket (dormant.go) and
 	// sessions waiting for a session_delete.
@@ -217,10 +398,14 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 		maxSessions:    4,
 		heartbeat:      defaultHeartbeat,
 		sessions:       make(map[string]*sessionEntry),
+		pendingTools:   make(map[string]string),
 		stick:          make(map[string]stickyAccount),
 		slots:          make(map[string]*accountSlots),
 		maxConns:       defaultMaxConnections,
 		slotFreed:      make(chan struct{}),
+		actors:         make(map[string]accountActor),
+		affinity:       make(map[string]affinityEntry),
+		devices:        devicePool{accounts: make(map[string][]*poolDevice)},
 		dormant:        make(map[string]*dormantSession),
 		dormantTTL:     defaultDormantTTL,
 		pendingDeletes: make(map[string][]pendingDelete),
@@ -235,6 +420,8 @@ func NewManager(store *auth.Store, surfaceType string, deleteSession bool, proxy
 	m.deleteSession.Store(deleteSession)
 	m.proxyURL.Store(strings.TrimSpace(proxyURL))
 	m.debug.Store(debug)
+	m.pendingRetire.Store(int64(defaultPendingRetire))
+	m.experimentPercent.Store(100)
 	go m.janitor()
 	return m, nil
 }
@@ -288,12 +475,22 @@ func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
 		m.stopSpares()
 		close(m.janitorStop)
+		// A server drains its requests before it closes the manager, which
+		// ends their turns soon after; a turn still running would publish
+		// its session after the pool was swept, or close a conversation
+		// whose cleanup nobody waits for.
+		if !m.turns.Close(turnDrainWait) {
+			log.Printf("[quick-ws] shutdown: turns still running after %s", turnDrainWait)
+		}
 		if m.stateEnabled() {
 			<-m.stateDone
 		}
 		m.closeSessions()
 	})
 }
+
+// turnDrainWait bounds how long Close waits for the turns still running.
+const turnDrainWait = 5 * time.Second
 
 // ActiveConnections returns the number of live conversation WebSockets,
 // pooled and in flight.
@@ -305,6 +502,7 @@ func (m *Manager) ActiveConnections() int {
 // 401, token refresh or proxy change), forgets its dormant sessions and stops
 // routing its prefixes there.
 func (m *Manager) InvalidateConn(accountID string) {
+	m.forgetActor(accountID)
 	m.dropSpare(accountID, "invalidated")
 	var stale []*conversation
 	m.sessionsMu.Lock()

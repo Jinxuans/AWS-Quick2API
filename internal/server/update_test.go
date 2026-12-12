@@ -113,6 +113,7 @@ func updAdmin(srv *Server, cookie *http.Cookie, method, path, body string) *http
 	}
 	if method != http.MethodGet {
 		req.Header.Set(adminCSRFHeader, adminCSRFValue)
+		withConsoleOrigin(req)
 	}
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)
@@ -422,7 +423,22 @@ func TestUpdateWaitsForRequestsInFlightAndTurnsNewOnesAway(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+srv.conf().APIKeys[0])
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
-		if w.Code != http.StatusServiceUnavailable || errorCode(w.Body.String()) != "server_restarting" || w.Header().Get("Retry-After") == "" {
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Errorf("%s while draining: %d %s", path, w.Code, w.Body.String())
+		}
+		if strings.HasPrefix(path, "/v1/messages") {
+			var body struct {
+				Type  string `json:"type"`
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Type != "error" || body.Error.Type != "api_error" {
+				t.Errorf("%s while draining must use the Anthropic shape: %s", path, w.Body.String())
+			}
+			continue
+		}
+		if errorCode(w.Body.String()) != "server_restarting" {
 			t.Errorf("%s while draining: %d %s", path, w.Code, w.Body.String())
 		}
 	}

@@ -1,13 +1,18 @@
 package server
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
-	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +35,10 @@ type adminSession struct {
 	username  string
 	expiresAt time.Time
 	createdAt time.Time
+	// seenAt is when the session last extended its expiry; ttl is how far a
+	// use pushes it out.
+	seenAt time.Time
+	ttl    time.Duration
 }
 
 type loginBucket struct {
@@ -45,6 +54,44 @@ type adminAuthManager struct {
 	mu       sync.Mutex
 	sessions map[string]adminSession // key = sha256 hex of raw cookie token
 	attempts map[string]*loginBucket
+	// path keeps the sessions across a restart; "" keeps them in memory.
+	path string
+	// credentialSalt keys the fingerprint stored next to the sessions: a
+	// restart compares it with the admin credentials of that run, so a file
+	// issued under another password cannot sign anyone in.
+	credentialSalt []byte
+}
+
+// adminSessionsVersion is the on-disk layout of the session file.
+const adminSessionsVersion = 1
+
+type persistedSession struct {
+	Username  string `json:"username"`
+	CreatedAt int64  `json:"created_at"`
+	ExpiresAt int64  `json:"expires_at"`
+	TTL       int64  `json:"ttl_seconds"`
+	SeenAt    int64  `json:"seen_at"`
+}
+
+type adminSessionsFile struct {
+	Version int `json:"version"`
+	// CredentialSalt and CredentialHash bind the sessions to the admin
+	// credentials they were issued under: an HMAC over the username and the
+	// password hash, keyed by a random per-file salt. Neither the password
+	// nor the bare password hash is stored.
+	CredentialSalt string                      `json:"credential_salt,omitempty"`
+	CredentialHash string                      `json:"credential_hash,omitempty"`
+	Sessions       map[string]persistedSession `json:"sessions"`
+}
+
+// credentialFingerprint is the HMAC that ties a session file to one admin
+// username and password hash.
+func credentialFingerprint(salt []byte, username string, passHash [32]byte) string {
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(username))
+	mac.Write([]byte{0})
+	mac.Write(passHash[:])
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func newAdminAuthManager(username, password string) *adminAuthManager {
@@ -80,6 +127,107 @@ func (a *adminAuthManager) setPassword(password, keepToken string) {
 		if key != keep {
 			delete(a.sessions, key)
 		}
+	}
+	// A new salt makes the rewritten file carry a fingerprint for the new
+	// password, so a later restart neither keeps nor accepts the old one.
+	a.credentialSalt = nil
+	a.saveLocked()
+}
+
+// enablePersistence keeps the hashed session tokens and their expiry in path,
+// so a signed-in console survives a restart. The file is 0600 and written
+// through the atomic writer.
+func (a *adminAuthManager) enablePersistence(path string) error {
+	a.mu.Lock()
+	a.path = path
+	a.mu.Unlock()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var doc adminSessionsFile
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	if doc.Version != adminSessionsVersion {
+		return fmt.Errorf("admin session file %s has version %d, want %d", path, doc.Version, adminSessionsVersion)
+	}
+	salt, saltErr := hex.DecodeString(doc.CredentialSalt)
+	if saltErr != nil || len(salt) == 0 ||
+		subtle.ConstantTimeCompare([]byte(credentialFingerprint(salt, a.username, a.passHash)), []byte(doc.CredentialHash)) != 1 {
+		// The admin credentials changed since this file was written (or it
+		// predates the fingerprint): none of its sessions may survive. The
+		// file is left as it is; the next saved session rewrites it under
+		// the current fingerprint.
+		a.mu.Lock()
+		a.sessions = make(map[string]adminSession)
+		a.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.credentialSalt = salt
+	for key, s := range doc.Sessions {
+		if s.ExpiresAt <= now.Unix() || s.TTL <= 0 || s.Username == "" {
+			continue
+		}
+		a.sessions[key] = adminSession{
+			username:  s.Username,
+			createdAt: time.Unix(s.CreatedAt, 0),
+			expiresAt: time.Unix(s.ExpiresAt, 0),
+			seenAt:    time.Unix(s.SeenAt, 0),
+			ttl:       time.Duration(s.TTL) * time.Second,
+		}
+	}
+	return nil
+}
+
+// flush rewrites the session file now; shutdown calls it after the drain so
+// the last sign-in or sign-out is on disk.
+func (a *adminAuthManager) flush() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.saveLocked()
+}
+
+// saveLocked writes the session file; a failure is logged and leaves the
+// in-memory sessions working.
+func (a *adminAuthManager) saveLocked() {
+	if a.path == "" {
+		return
+	}
+	if len(a.credentialSalt) == 0 {
+		salt := make([]byte, 32)
+		if _, err := rand.Read(salt); err != nil {
+			log.Printf("[admin] WARNING: could not generate a credential salt: %v", err)
+		} else {
+			a.credentialSalt = salt
+		}
+	}
+	doc := adminSessionsFile{Version: adminSessionsVersion, Sessions: make(map[string]persistedSession, len(a.sessions))}
+	if len(a.credentialSalt) > 0 {
+		doc.CredentialSalt = hex.EncodeToString(a.credentialSalt)
+		doc.CredentialHash = credentialFingerprint(a.credentialSalt, a.username, a.passHash)
+	}
+	for key, s := range a.sessions {
+		doc.Sessions[key] = persistedSession{
+			Username:  s.username,
+			CreatedAt: s.createdAt.Unix(),
+			ExpiresAt: s.expiresAt.Unix(),
+			TTL:       int64(s.ttl / time.Second),
+			SeenAt:    s.seenAt.Unix(),
+		}
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err == nil {
+		err = config.WriteFileAtomic(filepath.Join(filepath.Dir(a.path), filepath.Base(a.path)), append(data, '\n'))
+	}
+	if err != nil {
+		log.Printf("[admin] WARNING: could not save admin sessions to %s: %v", a.path, err)
 	}
 }
 
@@ -167,7 +315,10 @@ func (a *adminAuthManager) createSession(ttl time.Duration, now time.Time) (rawT
 		username:  a.username,
 		createdAt: now,
 		expiresAt: expiresAt,
+		seenAt:    now,
+		ttl:       ttl,
 	}
+	a.saveLocked()
 	return rawToken, expiresAt, nil
 }
 
@@ -184,7 +335,16 @@ func (a *adminAuthManager) validateToken(rawToken string, now time.Time) (string
 	}
 	if !now.Before(s.expiresAt) {
 		delete(a.sessions, key)
+		a.saveLocked()
 		return "", false
+	}
+	// Sliding expiry: a use pushes the session out by its TTL again, at most
+	// once a minute so a busy console does not write the file per request.
+	if s.ttl > 0 && now.Sub(s.seenAt) >= time.Minute {
+		s.seenAt = now
+		s.expiresAt = now.Add(s.ttl)
+		a.sessions[key] = s
+		a.saveLocked()
 	}
 	return s.username, true
 }
@@ -196,41 +356,13 @@ func (a *adminAuthManager) revokeToken(rawToken string) {
 	key := hashSessionToken(rawToken)
 	a.mu.Lock()
 	delete(a.sessions, key)
+	a.saveLocked()
 	a.mu.Unlock()
 }
 
 func hashSessionToken(tok string) string {
 	sum := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(sum[:])
-}
-
-func isLoopbackRemote(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	return ip != nil && ip.IsLoopback()
-}
-
-func clientIPForRateLimit(r *http.Request) string {
-	if isLoopbackRemote(r.RemoteAddr) {
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
-			return xri
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func isHTTPSRequest(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	return isLoopbackRemote(r.RemoteAddr) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 // requestAPIKey is the key a client presented: OpenAI-style Bearer or
@@ -280,8 +412,7 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if _, _, ok := s.sessionFromRequest(r); ok {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(adminCSRFHeader) != adminCSRFValue {
-				writeOpenAIError(w, http.StatusForbidden, "csrf_check_failed", "authentication_error", "Missing required admin request header.")
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.requireAdminCSRF(w, r) {
 				return
 			}
 			next(w, r)
@@ -307,12 +438,18 @@ func (s *Server) withAdminSession(next http.HandlerFunc) http.HandlerFunc {
 				"Only a signed-in administrator can do this; API keys are refused.")
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(adminCSRFHeader) != adminCSRFValue {
-			writeOpenAIError(w, http.StatusForbidden, "csrf_check_failed", "authentication_error", "Missing required admin request header.")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.requireAdminCSRF(w, r) {
 			return
 		}
 		next(w, r)
 	}
+}
+
+// EnableAdminSessionState keeps console sign-ins across a restart: only the
+// hashed session tokens and their expiry are stored, in the data directory,
+// mode 0600. Call it before the server takes requests.
+func (s *Server) EnableAdminSessionState(path string) error {
+	return s.adminAuth.enablePersistence(path)
 }
 
 func (s *Server) handleAdminAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +459,7 @@ func (s *Server) handleAdminAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	ip := clientIPForRateLimit(r)
+	ip := s.clientIP(r)
 	if blocked, retrySec := s.adminAuth.checkRateLimit(ip, now); blocked {
 		w.Header().Set("Retry-After", itoa(retrySec))
 		writeOpenAIError(w, http.StatusTooManyRequests, "too_many_attempts", "rate_limit_error", "Too many failed sign-in attempts. Try again later.")
@@ -360,7 +497,7 @@ func (s *Server) handleAdminAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Expires:  exp,
 		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
+		Secure:   s.isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 	log.Printf("[admin] administrator signed in username=%s ip=%s", s.adminAuth.username, ip)
@@ -378,8 +515,7 @@ func (s *Server) handleAdminAuthLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, raw, ok := s.sessionFromRequest(r); ok {
-		if r.Header.Get(adminCSRFHeader) != adminCSRFValue {
-			writeOpenAIError(w, http.StatusForbidden, "csrf_check_failed", "authentication_error", "Missing required admin request header.")
+		if !s.requireAdminCSRF(w, r) {
 			return
 		}
 		s.adminAuth.revokeToken(raw)
@@ -391,7 +527,7 @@ func (s *Server) handleAdminAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0),
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
+		Secure:   s.isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})

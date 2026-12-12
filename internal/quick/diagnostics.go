@@ -16,7 +16,7 @@ import (
 // error frames it sent. It never reaches the API client. Detail holds sizes,
 // ids and Quick's own fields, never tool arguments.
 type Diagnostic struct {
-	// Event is "permission" or "upstream_error".
+	// Event is "permission", "upstream_error" or "soft_refusal".
 	Event  string
 	Detail map[string]any
 }
@@ -45,10 +45,12 @@ type trailEntry struct {
 	atMs  int64
 }
 
-// beginTrail starts recording the current turn's inbound frames.
+// beginTrail starts the current turn's record: its inbound frames and the
+// permission requests it denied.
 func (c *conversation) beginTrail() {
 	c.turnStarted = time.Now()
 	c.trail = c.trail[:0]
+	c.denied = 0
 }
 
 // noteInbound appends one inbound frame to the turn's trail, folding repeats
@@ -88,24 +90,23 @@ func (c *conversation) notePermission(action string) {
 	c.lastPermissionAction = action
 }
 
-// permissionDiag describes a permission_request and the answer sent to it.
-// The request's params are tool arguments, so only their size is kept.
-func (c *conversation) permissionDiag(payload map[string]any, approved bool, writeErr error) *Diagnostic {
+// permissionDiag describes a permission_request and what was done with it:
+// decision is the reply sent ("tool_approval" or "permission_denied"), or
+// "ignored" for another conversation's request. The request's params are
+// tool arguments, so only their size is kept.
+func (c *conversation) permissionDiag(payload map[string]any, decision string, writeErr error) *Diagnostic {
 	connector := stringField(payload, "connectorId", "connector_id")
 	action := stringField(payload, "actionId", "action_id")
-	decision := "permission_denied"
-	if approved {
-		decision = "tool_approval"
-	}
 	detail := map[string]any{
-		"thread":        c.thread,
-		"connector":     connector,
-		"action":        action,
-		"decision":      decision,
-		"since_turn_ms": time.Since(c.turnStarted).Milliseconds(),
-		"nth_on_socket": c.permissions,
-		"pending_calls": len(c.pending),
-		"payload_keys":  sortedKeys(payload),
+		"thread":          c.thread,
+		"connector":       connector,
+		"action":          action,
+		"decision":        decision,
+		"since_turn_ms":   time.Since(c.turnStarted).Milliseconds(),
+		"nth_on_socket":   c.permissions,
+		"denials_in_turn": c.denied,
+		"pending_calls":   len(c.pending),
+		"payload_keys":    sortedKeys(payload),
 	}
 	if c.registry != nil {
 		if tool, ok := c.registry.aliases[action]; ok {
@@ -160,6 +161,22 @@ func (c *conversation) errorDiag(event inbound) *Diagnostic {
 		detail["last_permission_action"] = c.lastPermissionAction
 	}
 	return &Diagnostic{Event: "upstream_error", Detail: detail}
+}
+
+// refusalDiag describes a reply taken for a soft refusal (refusal.go): the
+// pattern it matched, its length, and whether the turn failed for a retry
+// or passed it on because reasoning had reached the client already.
+func (c *conversation) refusalDiag(r *refusalCheck) *Diagnostic {
+	return &Diagnostic{Event: "soft_refusal", Detail: map[string]any{
+		"thread":          c.thread,
+		"origin":          c.origin,
+		"turns_on_socket": c.turns,
+		"since_turn_ms":   time.Since(c.turnStarted).Milliseconds(),
+		"trail":           c.trailText(),
+		"chars":           r.chars,
+		"pattern":         truncateBytes(r.pattern, maxDiagString),
+		"retried":         r.failed,
+	}}
 }
 
 func sortedKeys[V any](values map[string]V) []string {

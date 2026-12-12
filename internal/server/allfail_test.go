@@ -25,8 +25,8 @@ func TestRotationFailureIsNotReportedAsCooldown(t *testing.T) {
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"code":"upstream_error"`) {
 			t.Errorf("user-info %d: got %d %s, want 502 upstream_error", status, w.Code, w.Body.String())
 		}
-		if !strings.Contains(w.Body.String(), "user-info failed") {
-			t.Errorf("user-info %d: the message must name the failure that happened: %s", status, w.Body.String())
+		if !strings.Contains(w.Body.String(), "(request id: ") || strings.Contains(w.Body.String(), "user-info failed") {
+			t.Errorf("user-info %d: the client must get a neutral message with the request id: %s", status, w.Body.String())
 		}
 		if got := w.Header().Get("Retry-After"); got != "" {
 			t.Errorf("user-info %d: Retry-After %q belongs to the cooling account, not to this failure", status, got)

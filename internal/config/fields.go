@@ -22,6 +22,10 @@ var envOverrides = []envOverride{
 	{"admin_api_keys", "QUICK2API_ADMIN_API_KEYS", func(c *Config, v string) bool { c.AdminAPIKeys = splitCSV(v); return true }},
 	{"admin_password", "QUICK2API_ADMIN_PASSWORD", func(c *Config, v string) bool { c.AdminPassword = v; return true }},
 	{"data_dir", "QUICK2API_DATA_DIR", func(c *Config, v string) bool { c.DataDir = v; return true }},
+	{"tls_cert_file", "QUICK2API_TLS_CERT_FILE", func(c *Config, v string) bool { c.TLSCertFile = v; return true }},
+	{"public_base_url", "QUICK2API_PUBLIC_BASE_URL", func(c *Config, v string) bool { c.PublicBaseURL = v; return true }},
+	{"tls_key_file", "QUICK2API_TLS_KEY_FILE", func(c *Config, v string) bool { c.TLSKeyFile = v; return true }},
+	{"trusted_proxies", "QUICK2API_TRUSTED_PROXIES", func(c *Config, v string) bool { c.TrustedProxies = splitCSV(v); return true }},
 	{"accounts_dir", "QUICK2API_ACCOUNTS_DIR", func(c *Config, v string) bool { c.AccountsDir = v; return true }},
 	{"proxy_url", "QUICK2API_PROXY_URL", func(c *Config, v string) bool { c.ProxyURL = v; return true }},
 	{"debug", "QUICK2API_DEBUG", func(c *Config, v string) bool {
@@ -42,6 +46,13 @@ var envOverrides = []envOverride{
 		on, ok := envBool(v)
 		if ok {
 			c.ClaudeIdentity = on
+		}
+		return ok
+	}},
+	{"redact_account_identity", "QUICK2API_REDACT_ACCOUNT_IDENTITY", func(c *Config, v string) bool {
+		on, ok := envBool(v)
+		if ok {
+			c.RedactAccountIdentity = on
 		}
 		return ok
 	}},

@@ -238,13 +238,7 @@ func (r *toolRegistry) fingerprint() string {
 func (r *toolRegistry) capability() map[string]any {
 	tools := make([]map[string]any, 0, len(r.tools))
 	for _, tool := range r.tools {
-		description := "Client tool: " + tool.Name
-		if tool.Description != "" {
-			description += "\n" + tool.Description
-		}
-		if len(description) > maxToolDescription {
-			description = truncateBytes(description, maxToolDescription)
-		}
+		description, _ := toolDescription(tool)
 		tools = append(tools, map[string]any{
 			"name":        toolAlias(tool.Name),
 			"description": description,
@@ -259,8 +253,24 @@ func (r *toolRegistry) capability() map[string]any {
 	}
 }
 
+// toolDescription splits a tool's description at maxToolDescription: what
+// its tool definition carries, ending in a pointer to the rest when it was
+// cut, and the rest, which the tool routing prompt carries.
+func toolDescription(tool chat.Tool) (definition, rest string) {
+	description := "Client tool: " + tool.Name
+	if tool.Description != "" {
+		description += "\n" + tool.Description
+	}
+	if len(description) <= maxToolDescription {
+		return description, ""
+	}
+	head := truncateBytes(description, maxToolDescription-len(prompts.ToolDescriptionCut))
+	return head + prompts.ToolDescriptionCut, description[len(head):]
+}
+
 // routingInstructions tell the cloud agent that this conversation's tools are
-// executed by the API client, not by Quick's own workspace tools.
+// executed by the API client, not by Quick's own workspace tools, and carry
+// the descriptions too long for their tool definitions.
 func (r *toolRegistry) routingInstructions(outpostID, device string) string {
 	if r.empty() {
 		return ""
@@ -269,6 +279,11 @@ func (r *toolRegistry) routingInstructions(outpostID, device string) string {
 	b.WriteString(prompts.ToolRouting(outpostID, device))
 	for _, tool := range r.tools {
 		b.WriteString(prompts.ToolRoutingEntry(tool.Name, modelToolName(device, tool.Name), toolAlias(tool.Name)))
+	}
+	for _, tool := range r.tools {
+		if _, rest := toolDescription(tool); rest != "" {
+			b.WriteString(prompts.ToolDescriptionRest(tool.Name, modelToolName(device, tool.Name), rest))
+		}
 	}
 	return b.String()
 }

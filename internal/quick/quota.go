@@ -13,9 +13,9 @@ const (
 	quotaTurns = 20
 	// quotaTick is how often the refresher looks for accounts that are due.
 	quotaTick = 20 * time.Second
-	// quotaPerTick bounds the accounts measured per tick, so a large pool's
-	// usage requests spread out instead of going out at once.
-	quotaPerTick = 2
+	// quotaMaxPerMinute caps the refresher's reads, so a large pool's usage
+	// requests spread out instead of going out at once.
+	quotaMaxPerMinute = 30
 	// quotaRetry spaces out attempts for an account whose last one failed.
 	quotaRetry   = 5 * time.Minute
 	quotaTimeout = 20 * time.Second
@@ -46,12 +46,29 @@ func (m *Manager) StartQuotaRefresher(ctx context.Context, interval time.Duratio
 	}()
 }
 
-// refreshDueQuotas measures up to quotaPerTick due accounts, skipping those
+// quotaBatch is how many due accounts one tick measures so that a pass over
+// the pool fits in interval, between one and what quotaMaxPerMinute allows.
+func quotaBatch(due int, interval time.Duration) int {
+	if due <= 0 {
+		return 1
+	}
+	ticks := int(interval / quotaTick)
+	if ticks < 1 {
+		ticks = 1
+	}
+	per := (due + ticks - 1) / ticks
+	capPerTick := max(int(quotaMaxPerMinute*quotaTick/time.Minute), 1)
+	return min(max(per, 1), capPerTick)
+}
+
+// refreshDueQuotas measures one tick's batch of due accounts, skipping those
 // whose last attempt failed within quotaRetry.
 func (m *Manager) refreshDueQuotas(ctx context.Context, interval time.Duration, failed map[string]time.Time, now time.Time) {
 	measured := 0
-	for _, id := range m.store.QuotaDue(now, interval, quotaTurns) {
-		if measured == quotaPerTick || ctx.Err() != nil {
+	due := m.store.QuotaDue(now, interval, quotaTurns)
+	batch := quotaBatch(len(due), interval)
+	for _, id := range due {
+		if measured == batch || ctx.Err() != nil {
 			return
 		}
 		if at, ok := failed[id]; ok && now.Sub(at) < quotaRetry {

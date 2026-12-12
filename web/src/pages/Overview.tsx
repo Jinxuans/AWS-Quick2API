@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api";
 import { usePoll, useApp } from "../store";
-import type { AccountState, Metrics } from "../types";
+import type { AccountState, Metrics, StatusInfo } from "../types";
 import { fmtCompact, fmtDateTime, fmtDuration, fmtFullDateTime, fmtLatency, fmtNum, pct } from "../format";
 import { Alerts } from "../components/Alerts";
 import { PoolBar } from "../components/PoolBar";
@@ -10,6 +10,7 @@ import { HourlyChart } from "../components/HourlyChart";
 import { RequestsTable } from "../components/RequestsTable";
 import { Button, Empty, ErrorLine, Meter } from "../components/ui";
 import { AddAccountDialog } from "./AddAccountDialog";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 
 export function Overview() {
   const { summary, summaryError, reloadSummary, refresh } = useApp();
@@ -17,6 +18,11 @@ export function Overview() {
   const [adding, setAdding] = useState(false);
   const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
   const m = metrics.data;
+  const status = usePoll((signal) => api<StatusInfo>("/admin/status", { signal }), []);
+  const served = status.data?.served_models;
+  const servedModes = served?.modes ?? [];
+  const servedAccounts = served?.accounts ?? [];
+  const capacity = status.data?.capacity;
 
   const filterAccounts = (s: AccountState) => nav(`/accounts?state=${s}`);
 
@@ -33,8 +39,9 @@ export function Overview() {
       </div>
 
       {summaryError && !summary && <ErrorLine onRetry={reloadSummary}>无法读取账号池：{summaryError}</ErrorLine>}
-      {summary && <Alerts alerts={summary.alerts} onShow={filterAccounts} />}
+      {summary && <ErrorBoundary title="账号池提醒"><Alerts alerts={summary.alerts} onShow={filterAccounts} /></ErrorBoundary>}
 
+      <ErrorBoundary title="账号池">
       <section className="card" aria-labelledby="pool-title">
         <div className="card-head">
           <div>
@@ -80,7 +87,9 @@ export function Overview() {
           )}
         </div>
       </section>
+      </ErrorBoundary>
 
+      <ErrorBoundary title="关键指标">
       <section className="card statstrip" aria-label="关键指标">
         {m ? (
           <>
@@ -93,9 +102,61 @@ export function Overview() {
           [0, 1, 2, 3].map((i) => <div key={i} className="stat"><div className="skeleton" style={{ height: 44 }} /></div>)
         )}
       </section>
+      </ErrorBoundary>
+
+      <ErrorBoundary title="额度跑道">
+      <section className="card" aria-labelledby="capacity-title">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title" id="capacity-title">额度跑道</h2>
+            <p className="card-desc">
+              按最近 {capacity ? capacity.burn_window_hours.toFixed(1) : "--"} 小时的月度用量估算，剩余额度还能用多久
+            </p>
+          </div>
+        </div>
+        <div className="card-body">
+          {!capacity ? (
+            <div className="skeleton" style={{ height: 76 }} />
+          ) : capacity.burn_window_hours < 1 ? (
+            <Empty title="数据不足">至少需要 1 小时的配额读数才能估算消耗速度；网关重启后这段历史从头开始。</Empty>
+          ) : (
+            <dl className="facts">
+              <div>
+                <dt>剩余月度额度</dt>
+                <dd className="mono">{fmtNum(capacity.monthly_units_left)}</dd>
+              </div>
+              <div>
+                <dt>每小时消耗</dt>
+                <dd className="mono">{fmtNum(Math.round(capacity.burn_per_hour))}</dd>
+              </div>
+              <div>
+                <dt>预计耗尽</dt>
+                <dd className="mono">
+                  {capacity.runway_hours == null
+                    ? "暂无消耗"
+                    : fmtFullDateTime(Date.now() / 1000 + capacity.runway_hours * 3600)}
+                </dd>
+              </div>
+              <div>
+                <dt>下次额度恢复</dt>
+                <dd className="mono">
+                  {capacity.next_reset_at
+                    ? `${fmtFullDateTime(capacity.next_reset_at)} · +${fmtNum(capacity.next_reset_units)}`
+                    : "--"}
+                </dd>
+              </div>
+            </dl>
+          )}
+          {capacity && capacity.accounts_without_reading > 0 && (
+            <p className="card-desc">{fmtNum(capacity.accounts_without_reading)} 个账号还没有配额读数，未计入剩余额度。</p>
+          )}
+        </div>
+      </section>
+      </ErrorBoundary>
 
       <div className="split">
-        {m ? <HourlyChart data={m.hourly} /> : <div className="card"><div className="skeleton" style={{ height: 260, margin: 16 }} /></div>}
+        <ErrorBoundary title="请求曲线">{m ? <HourlyChart data={m.hourly} /> : <div className="card"><div className="skeleton" style={{ height: 260, margin: 16 }} /></div>}</ErrorBoundary>
+        <ErrorBoundary title="模型分布">
         <section className="card" aria-labelledby="models-title">
           <div className="card-head">
             <div>
@@ -108,8 +169,10 @@ export function Overview() {
             {!m ? <div className="skeleton" style={{ height: 150 }} /> : m.by_model.length === 0 ? <Empty title="还没有模型调用" /> : <ModelBars models={m.by_model} />}
           </div>
         </section>
+        </ErrorBoundary>
       </div>
 
+      <ErrorBoundary title="最近请求">
       <section className="card" aria-labelledby="recent-title">
         <div className="card-head">
           <div>
@@ -121,6 +184,47 @@ export function Overview() {
         {metrics.error && !m && <div className="card-body"><ErrorLine onRetry={metrics.reload}>{metrics.error}</ErrorLine></div>}
         {m && <RequestsTable rows={m.recent} limit={10} />}
       </section>
+      </ErrorBoundary>
+
+      <ErrorBoundary title="实际服务模型">
+      <section className="card" aria-labelledby="served-title">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title" id="served-title">实际服务模型</h2>
+            <p className="card-desc">近 24 小时各档位实际由哪个模型服务 · 与多数不一致的账号排在最前</p>
+          </div>
+        </div>
+        <div className="card-body">
+          {!served ? (
+            <div className="skeleton" style={{ height: 90 }} />
+          ) : servedModes.length === 0 ? (
+            <Empty title="还没有模型报告">请求完成后 Quick 会报告实际服务的模型。</Empty>
+          ) : (
+            <div className="table-wrap">
+              <table className="data" aria-label="各档位实际服务的模型">
+                <thead>
+                  <tr><th>档位</th><th>24 小时多数</th><th>模型分布</th><th>与多数不一致的账号</th></tr>
+                </thead>
+                <tbody>
+                  {servedModes.map((mode) => {
+                    const drift = servedAccounts.filter((a) => a.mode === mode.mode && a.model !== mode.majority);
+                    const models = Object.entries(mode.models).sort((a, b) => b[1] - a[1]);
+                    return (
+                      <tr key={mode.mode}>
+                        <td className="mono">{mode.mode}</td>
+                        <td className="mono">{mode.majority || "--"}</td>
+                        <td className="mono">{models.map(([name, n]) => `${name} ×${fmtNum(n)}`).join(" · ")}</td>
+                        <td className="mono">{drift.length ? drift.map((a) => `${a.account_id} (${a.model})`).join(", ") : "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+      </ErrorBoundary>
 
       <AddAccountDialog open={adding} onClose={() => setAdding(false)} onDone={() => { reloadSummary(); refresh(); }} />
     </>
