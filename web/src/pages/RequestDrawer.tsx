@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { api, errMessage, ApiError } from "../api";
 import { useApp } from "../store";
 import {
-  CLOSE_LABEL, PATH_LABEL, REASON_LABEL, RETRY_LABEL, STOP_LABEL, fmtBytes, fmtClock, fmtCompact, fmtLatency, fmtNum, shortAccountId, shortRef,
+  CLOSE_LABEL, PATH_LABEL, REASON_LABEL, RETRY_LABEL, STOP_LABEL, fmtBytes, fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtMs, fmtNum, shortAccountId, shortRef,
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Pill, copyText } from "../components/ui";
@@ -33,11 +33,14 @@ interface Ev {
   error?: { code?: string; msg?: string };
 }
 interface Turn { req: string; t: number; model?: string; latency_ms?: number; attempts?: number; status?: string }
+/** The inference key the request came with; revoked keeps only its id. */
+interface RequestKey { id: string; name?: string; masked?: string; revoked?: boolean }
 interface Detail {
   sid: string;
   file?: string;
   req?: string;
   session?: { protocol?: string; client?: string };
+  key?: RequestKey;
   earlier_turns?: number;
   turns?: Turn[];
   events?: (Ev | string)[];
@@ -122,7 +125,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
         ["请求模型", str(start?.model)],
         ["实际模型", str(end?.served_model)],
         ["模式 / 思考", [start?.mode, start?.effort].filter(Boolean).join(" / ") || "-"],
-        ["总耗时", end ? fmtLatency(Number(end.latency_ms)) : "--"],
+        ["总耗时", end ? fmtElapsed(Number(end.latency_ms)) : "--"],
         ["首字", end?.ttft_ms ? fmtLatency(Number(end.ttft_ms)) : "--"],
         ["尝试次数", str(end?.attempts)],
         ["结束 / 会话", [STOP_LABEL[String(end?.stop)], CLOSE_LABEL[String(end?.close)]].filter(Boolean).join(" · ") || "-"],
@@ -130,6 +133,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
         ["输出", u ? fmtCompact(u.output) : "-"],
         ["协议", [detail.session?.protocol, start?.stream ? "SSE" : ""].filter(Boolean).join(" · ") || "-"],
         ["客户端", str(detail.session?.client)],
+        ["API Key", keyLabel(detail.key)],
       ]
     : [];
 
@@ -214,7 +218,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
                           <td className="mono">{fmtClock(Math.floor(t.t / 1000))}</td>
                           <td className="mono" title={t.req}>{shortRef(t.req)}</td>
                           <td className="mono">{t.model ?? "-"}</td>
-                          <td className="num mono">{fmtLatency(t.latency_ms)}</td>
+                          <td className="num mono">{t.status ? fmtElapsed(t.latency_ms) : "--"}</td>
                           <td className="num mono">{t.attempts ?? "-"}</td>
                           <td>{!t.status ? <Pill tone="warn">进行中</Pill> : t.status === "ok" ? <Pill tone="ok">ok</Pill> : <Pill tone="err">{t.status}</Pill>}</td>
                         </tr>
@@ -229,6 +233,12 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
       </div>
     </>
   );
+}
+
+function keyLabel(k?: RequestKey): ReactNode {
+  if (!k) return "-";
+  if (k.revoked) return <span className="mono" title="这个 Key 已吊销，只剩编号">#{k.id} <span className="t-muted">已吊销</span></span>;
+  return <>{k.name ? `${k.name} · ` : ""}<span className="mono">{k.masked} <span className="t-muted">#{k.id}</span></span></>;
 }
 
 /* ───────── timeline text ───────── */
@@ -270,7 +280,7 @@ function describeEvent(e: Ev): { label: string; cls: string; body: ReactNode } {
             {e.sticky ? <> <span className="tag">粘性</span></> : null}
             {e.path ? ` · ${PATH_LABEL[s("path")] ?? s("path")}` : ""}
             {e.reason ? ` · ${REASON_LABEL[s("reason")] ?? s("reason")}${detail ? `（${detail}）` : ""}` : ""}
-            {e.warm || legacyWarm ? <> <span className="tag" title="使用了提前拨好的备用连接，省掉拨号">热连接{spare > 0 ? ` · 等待 ${fmtLatency(spare)}` : ""}</span></> : null}
+            {e.warm || legacyWarm ? <> <span className="tag" title={`使用了提前拨好的备用连接，省掉拨号${spare > 0 ? `；取用时它已就绪 ${fmtMs(spare)}` : ""}`}>热连接{spare > 0 ? ` · 已就绪 ${fmtMs(spare)}` : ""}</span></> : null}
             {e.imported ? ` · 导入 ${fmtNum(Number(e.imported))} 条` : ""}
             {e.thread ? <> <span className="tag" title={`云端会话 thread=${s("thread")}`}>thread {shortRef(s("thread"))}</span></> : null}
           </>
@@ -308,6 +318,7 @@ function MediaItem({ m }: { m: Media }) {
   );
   if (m.stored && m.digest) {
     const src = "/admin/requests/media?digest=" + encodeURIComponent(m.digest);
+    const download = <a href={src + (m.name ? "&name=" + encodeURIComponent(m.name) : "")} download>下载</a>;
     if (!isFile && INLINE_IMAGE.test(m.mime ?? "") && !gone) {
       return (
         <figure className="cb-media">
@@ -316,8 +327,10 @@ function MediaItem({ m }: { m: Media }) {
         </figure>
       );
     }
-    if (gone) return <div className="cb-media"><span className="cb-meta">（图片已过期或无法显示）</span></div>;
-    return <div className="cb-media">{label} <a href={src + (m.name ? "&name=" + encodeURIComponent(m.name) : "")} download>下载</a></div>;
+    // A declared picture whose bytes are something else is stored as what
+    // they are and only downloads, so its preview fails.
+    if (gone) return <div className="cb-media">{label} {download} <span className="cb-meta">（无法预览：已过期，或内容不是图片）</span></div>;
+    return <div className="cb-media">{label} {download}</div>;
   }
   if (m.url && /^https?:\/\//i.test(m.url)) {
     return <div className="cb-media">{label} <a href={m.url} target="_blank" rel="noopener noreferrer" title={m.url}>来源链接</a></div>;

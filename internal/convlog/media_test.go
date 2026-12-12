@@ -107,30 +107,53 @@ func TestNilLoggerMediaIsInert(t *testing.T) {
 	}
 }
 
-// How a stored file is named decides how the console serves it: types it can
-// show or download by name keep their own, any other extension is cleaned up,
-// and a name that could carry a path or odd characters falls back to "bin".
+// How a stored file is named decides how the console serves it. Only the
+// bytes make a file a picture it shows in place; any other file takes its
+// name's extension, cleaned up, then the type of its bytes, then its declared
+// type, and a name that could carry a path or odd characters gives "bin".
 func TestMediaExt(t *testing.T) {
-	cases := []struct{ mime, name, want string }{
-		{"image/png", "a.jpg", "png"},
-		{"image/jpeg", "", "jpg"},
-		{"image/jpg", "", "jpg"},
-		{"image/gif", "", "gif"},
-		{"image/webp", "", "webp"},
-		{"application/pdf", "report", "pdf"},
-		{"IMAGE/PNG; charset=binary", "", "png"},
-		{"text/plain", "notes.TXT", "txt"},
-		{"", "archive.tar.gz", "gz"},
-		{"image/svg+xml", "logo.svg", "svg"},
-		{"", "noext", "bin"},
-		{"", "weird.ex t", "bin"},
-		{"", "evil.../x", "bin"},
-		{"", "long.abcdefghij", "bin"},
-		{"", "", "bin"},
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	jpg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	gif := []byte("GIF89a\x01\x00\x01\x00")
+	webp := []byte("RIFF\x1a\x00\x00\x00WEBPVP8L")
+	wav := []byte("RIFF\x24\x3e\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00")
+	pdf := []byte("%PDF-1.4\n")
+	zip := []byte("PK\x03\x04\x14\x00")
+	text := []byte("plain words")
+	cases := []struct {
+		data             []byte
+		mime, name, want string
+	}{
+		{png, "image/png", "a.jpg", "png"},
+		{jpg, "image/jpeg", "", "jpg"},
+		{jpg, "image/jpg", "", "jpg"},
+		{gif, "image/gif", "", "gif"},
+		{webp, "image/webp", "", "webp"},
+		{png, "IMAGE/PNG; charset=binary", "", "png"},
+		{png, "", "", "png"},
+		// A picture's type or name is no picture without its bytes.
+		{wav, "audio/wav", "image-1.png", "wav"},
+		{wav, "image/png", "image-1.png", "wav"},
+		{text, "image/png", "image-1.png", "bin"},
+		{text, "image/jpeg", "photo.JPEG", "bin"},
+		// Other files go by their name, then their bytes, then their type.
+		{zip, "", "report.docx", "docx"},
+		{zip, "", "", "zip"},
+		{pdf, "application/pdf", "report", "pdf"},
+		{text, "application/pdf", "report", "pdf"},
+		{text, "image/tiff", "image-2.png", "tiff"},
+		{text, "text/plain", "notes.TXT", "txt"},
+		{text, "", "archive.tar.gz", "gz"},
+		{text, "image/svg+xml", "logo.svg", "svg"},
+		{text, "", "noext", "bin"},
+		{text, "", "weird.ex t", "bin"},
+		{text, "", "evil.../x", "bin"},
+		{text, "", "long.abcdefghij", "bin"},
+		{nil, "", "", "bin"},
 	}
 	for _, c := range cases {
-		if got := mediaExt(c.mime, c.name); got != c.want {
-			t.Errorf("mediaExt(%q, %q) = %q, want %q", c.mime, c.name, got, c.want)
+		if got := mediaExt(c.data, c.mime, c.name); got != c.want {
+			t.Errorf("mediaExt(%.12q, %q, %q) = %q, want %q", c.data, c.mime, c.name, got, c.want)
 		}
 	}
 }

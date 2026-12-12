@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"unicode"
 
@@ -79,7 +80,9 @@ func (s *Server) handleAdminRequestMedia(w http.ResponseWriter, r *http.Request)
 }
 
 // downloadDisposition names a download: the file's own name when the console
-// passes it, reduced to a bare file name, else the digest.
+// passes it, reduced to a bare file name, else the digest. A name whose
+// extension says another type than the one the file is stored as (ext) gets
+// the stored one: a WAV sent as image-1.png downloads as image-1.wav.
 func downloadDisposition(name, digest, ext string) string {
 	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
 		name = name[i+1:]
@@ -96,6 +99,8 @@ func downloadDisposition(name, digest, ext string) string {
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." || name == ".." {
 		name = digest[:12] + "." + ext
+	} else if own := strings.ToLower(strings.TrimPrefix(path.Ext(name), ".")); ext != "bin" && own != ext && !(own == "jpeg" && ext == "jpg") {
+		name = strings.TrimSuffix(name, path.Ext(name)) + "." + ext
 	}
 	if value := mime.FormatMediaType("attachment", map[string]string{"filename": name}); value != "" {
 		return value

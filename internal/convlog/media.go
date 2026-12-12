@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,37 +59,85 @@ func ValidMediaDigest(s string) bool {
 	return true
 }
 
-// mediaExt is how a stored file is named and later served: the type, when it
-// is one the console shows or downloads by name, else the original file's
-// extension, else "bin".
-func mediaExt(mime, name string) string {
-	base := strings.ToLower(strings.TrimSpace(mime))
-	if i := strings.IndexByte(base, ';'); i >= 0 {
-		base = strings.TrimSpace(base[:i])
+// pictureExt names the pictures the console shows in place, by what
+// http.DetectContentType finds in their bytes.
+var pictureExt = map[string]string{
+	"image/png":  "png",
+	"image/jpeg": "jpg",
+	"image/gif":  "gif",
+	"image/webp": "webp",
+}
+
+// sniffedExt names the other types http.DetectContentType finds, for a file
+// whose name has no usable extension.
+var sniffedExt = map[string]string{
+	"image/bmp":          "bmp",
+	"application/pdf":    "pdf",
+	"audio/wave":         "wav",
+	"audio/mpeg":         "mp3",
+	"application/ogg":    "ogg",
+	"video/mp4":          "mp4",
+	"video/webm":         "webm",
+	"application/zip":    "zip",
+	"application/x-gzip": "gz",
+}
+
+// declaredExt names the declared types a file is named by when neither its
+// name nor its bytes say what it is.
+var declaredExt = map[string]string{
+	"application/pdf": "pdf",
+	"image/tiff":      "tiff",
+}
+
+// mediaExt is how a stored file is named and later served. Only the bytes
+// make it a picture the console shows in place: a WAV a client sent as an
+// image named image-1.png is stored as the WAV it is and offered as a
+// download, not shown as a broken picture. Any other file takes the original
+// file's extension (so a .docx is not called a zip), else the type its bytes
+// are, else its declared type, else "bin".
+func mediaExt(data []byte, mime, name string) string {
+	sniffed := baseMediaType(http.DetectContentType(data))
+	if ext, ok := pictureExt[sniffed]; ok {
+		return ext
 	}
-	switch base {
-	case "image/png":
-		return "png"
-	case "image/jpeg", "image/jpg":
-		return "jpg"
-	case "image/gif":
-		return "gif"
-	case "image/webp":
-		return "webp"
-	case "application/pdf":
-		return "pdf"
+	if ext := nameExt(name); ext != "" {
+		return ext
 	}
+	if ext, ok := sniffedExt[sniffed]; ok {
+		return ext
+	}
+	if ext, ok := declaredExt[baseMediaType(mime)]; ok {
+		return ext
+	}
+	return "bin"
+}
+
+// nameExt is a file name's extension when it can name a stored file: short,
+// plain, and not a picture's, which only the bytes decide.
+func nameExt(name string) string {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
 	if len(ext) == 0 || len(ext) > 8 {
-		return "bin"
+		return ""
 	}
 	for i := 0; i < len(ext); i++ {
 		c := ext[i]
 		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
-			return "bin"
+			return ""
 		}
 	}
+	switch ext {
+	case "png", "jpg", "jpeg", "gif", "webp":
+		return ""
+	}
 	return ext
+}
+
+func baseMediaType(mime string) string {
+	base := strings.ToLower(strings.TrimSpace(mime))
+	if i := strings.IndexByte(base, ';'); i >= 0 {
+		base = strings.TrimSpace(base[:i])
+	}
+	return base
 }
 
 func (l *Logger) mediaDirFor(digest string) string {
@@ -122,8 +171,8 @@ func (l *Logger) MediaPath(digest string) (path, ext string, err error) {
 }
 
 // StoreMedia keeps data under digest. Bytes already stored are left alone and
-// only kept from expiring. mime and name decide how the file is named; the
-// bytes are written whole or not at all.
+// only kept from expiring. The bytes, mime and name decide how the file is
+// named (mediaExt); the bytes are written whole or not at all.
 func (l *Logger) StoreMedia(digest, mime, name string, data []byte) error {
 	if l == nil {
 		return nil
@@ -154,7 +203,7 @@ func (l *Logger) StoreMedia(digest, mime, name string, data []byte) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	final := filepath.Join(dir, digest+"."+mediaExt(mime, name))
+	final := filepath.Join(dir, digest+"."+mediaExt(data, mime, name))
 	if err := os.Rename(tmp.Name(), final); err != nil {
 		_ = os.Remove(tmp.Name())
 		// A concurrent request storing the same bytes won the race.

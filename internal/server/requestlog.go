@@ -126,6 +126,9 @@ func (s *Server) beginRequestLog(r *http.Request, id string, opts completionOpti
 		Msgs:   len(messages),
 		Images: len(request.Images),
 	}
+	if key := requestKey(r.Context()); key != "" {
+		start.Key = keyID(key)
+	}
 	if request.System != "" {
 		start.SystemSHA = shortHash([]byte(request.System))
 	}

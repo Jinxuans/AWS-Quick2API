@@ -15,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"quick2api/internal/apikeys"
 	"quick2api/internal/convlog"
 )
 
@@ -151,6 +152,47 @@ func TestRequestDetailJoinsRequestsAndRuntimeLogs(t *testing.T) {
 	srv.ServeHTTP(status, statusReq)
 	if !strings.Contains(status.Body.String(), `"request_log":true`) {
 		t.Fatalf("status must tell the console that details exist: %s", status.Body.String())
+	}
+}
+
+// The detail names the inference key a request came with as the console's key
+// list does: its policy's name, the masked key and its id. A key revoked since
+// is known by its id alone.
+func TestRequestDetailNamesTheKey(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	requestLog, err := convlog.Open(t.TempDir(), 14*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requestLog.Close()
+	srv.SetConversationLog(requestLog)
+	answerOK(stub)
+	const key = "sk-customer-0123456789abcdef"
+	srv.conf().APIKeys = append(srv.conf().APIKeys, key)
+	if err := srv.keys.SetPolicy(key, &apikeys.Policy{Name: "客户 A"}); err != nil {
+		t.Fatal(err)
+	}
+	response := serve(t, srv, http.MethodPost, "/v1/chat/completions", key, `{"model":"quick-opus-5.5","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", response.Code, response.Body.String())
+	}
+	id := response.Header().Get("X-Request-Id")
+	keyOf := func() map[string]any {
+		t.Helper()
+		code, _, raw := getDetail(t, srv, id)
+		if code != http.StatusOK {
+			t.Fatalf("detail: %d %v", code, raw)
+		}
+		named, _ := raw["key"].(map[string]any)
+		return named
+	}
+	if named := keyOf(); named["id"] != keyID(key) || named["name"] != "客户 A" || named["masked"] != maskKey(key) || named["revoked"] != nil {
+		t.Fatalf("the detail must name the key: %v", named)
+	}
+	srv.conf().APIKeys = srv.conf().APIKeys[:1]
+	if named := keyOf(); named["id"] != keyID(key) || named["revoked"] != true || named["masked"] != nil || named["name"] != nil {
+		t.Fatalf("a revoked key must be known by its id alone: %v", named)
 	}
 }
 

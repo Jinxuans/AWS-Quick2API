@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -184,6 +185,46 @@ func (s *Server) keyAllowsTarget(r *http.Request, requested string, target model
 
 func modelNotAllowed(model string) string {
 	return fmt.Sprintf("This API key may not use model %q.", model)
+}
+
+// requestKeyView names the inference key a logged request came with, as the
+// console's key list does. Revoked marks a key no longer configured, known by
+// its id alone.
+type requestKeyView struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	Masked  string `json:"masked,omitempty"`
+	Revoked bool   `json:"revoked,omitempty"`
+}
+
+// loggedRequestKey finds the key a request's turn_start line names among the
+// configured ones; nil when the request came with none (the console's
+// playground) or was logged before keys were recorded.
+func (s *Server) loggedRequestKey(events []json.RawMessage) *requestKeyView {
+	for _, raw := range events {
+		var line struct {
+			Type string `json:"type"`
+			Key  string `json:"key"`
+		}
+		if json.Unmarshal(raw, &line) != nil || line.Type != "turn_start" {
+			continue
+		}
+		if line.Key == "" {
+			return nil
+		}
+		for _, key := range s.conf().APIKeys {
+			if keyID(key) != line.Key {
+				continue
+			}
+			view := &requestKeyView{ID: line.Key, Masked: maskKey(key)}
+			if policy, _ := s.keys.Lookup(key); policy != nil {
+				view.Name = policy.Name
+			}
+			return view
+		}
+		return &requestKeyView{ID: line.Key, Revoked: true}
+	}
+	return nil
 }
 
 // chargeKey adds the tokens a request consumed to its key's usage.

@@ -1,5 +1,5 @@
 import type { RequestRecord } from "../types";
-import { fmtClock, fmtCompact, fmtLatency, sessionHue, shortAccountId } from "../format";
+import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, sessionHue, shortAccountId } from "../format";
 import { useRequestLink } from "../requestLink";
 import { Empty, Pill } from "./ui";
 
@@ -78,7 +78,7 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                   {fmtCompact(r.total_tokens)}
                   {r.cache_read_tokens > 0 && <span className="cache-tok"> / {fmtCompact(r.cache_read_tokens)}</span>}
                 </td>
-                <td className="num mono col-hide-sm">{r.ttft_ms ? fmtLatency(r.ttft_ms) : "--"} / {fmtLatency(r.latency_ms)}</td>
+                <td className="num mono col-hide-sm">{r.ttft_ms ? fmtLatency(r.ttft_ms) : "--"} / {fmtElapsed(r.latency_ms)}</td>
                 {detailed && <td className="num mono col-hide-md">{tps(r)}{tps(r) !== "--" && <span className="t-muted"> tok/s</span>}</td>}
                 {detailed && (
                   <td className="col-hide-md">

@@ -12,6 +12,9 @@ type TurnStart struct {
 	Tools     int    `json:"tools"`
 	Msgs      int    `json:"msgs"`
 	Images    int    `json:"images,omitempty"`
+	// Key is the id of the inference key the request came with, as the
+	// console's key list shows it; empty for the console's playground.
+	Key string `json:"key,omitempty"`
 }
 
 // Message is one message's shape without its content. Partial marks a reply

@@ -41,6 +41,12 @@ export function fmtLatency(ms: number | undefined | null): string {
   return Math.round(v) + "ms";
 }
 
+/** How long a finished request took: under a millisecond is "<1ms", not "--". */
+export function fmtElapsed(ms: number | undefined | null): string {
+  const v = Number(ms) || 0;
+  return v < 1 ? "<1ms" : fmtLatency(v);
+}
+
 /** Milliseconds as a short duration: 840ms, 12.40s, 3m, 2h05m. */
 export function fmtMs(ms: number | undefined | null): string {
   const v = Number(ms) || 0;

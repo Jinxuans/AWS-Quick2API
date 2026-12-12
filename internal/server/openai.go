@@ -498,7 +498,10 @@ func (s *Server) handleAdminRequestDetail(w http.ResponseWriter, r *http.Request
 		writeOpenAIError(w, http.StatusInternalServerError, "request_log_unreadable", "api_error", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, detail)
+	writeJSON(w, http.StatusOK, struct {
+		*convlog.Detail
+		Key *requestKeyView `json:"key,omitempty"`
+	}{detail, s.loggedRequestKey(detail.Events)})
 }
 
 func decodeStrictJSON(r *http.Request, maxBytes int64, dst any) error {
