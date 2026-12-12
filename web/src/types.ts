@@ -51,7 +51,6 @@ export interface OutpostInfo {
   other: number;
   removable: number;
   removed: number;
-  dry_run?: boolean;
 }
 
 export interface Account {
@@ -308,7 +307,6 @@ export interface StatusInfo {
   request_log_content: "off" | "errors" | "all";
   request_log_content_days?: number;
   admin_session: boolean;
-  cloud_skills_auto_disable: boolean;
   upstream?: UpstreamHealth;
   served_models?: ServedModels;
   capacity?: Capacity;

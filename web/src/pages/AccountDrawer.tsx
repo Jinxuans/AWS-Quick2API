@@ -94,7 +94,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const cleanNow = async () => {
     const ok = await confirm({
       title: "清理设备记录",
-      body: `${op ? `上次读取时有 ${fmtNum(op.removable)} 条可清理。` : "还没读取过，会先读取再清理。"}会删除这个账号里离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。每条约 2 秒，在后台进行，关掉本页也会继续。${op?.dry_run ? "自动清理现在是 dry-run，只统计不删除，但这里的手动清理会真的删除。" : ""}`,
+      body: `${op ? `上次读取时有 ${fmtNum(op.removable)} 条可清理。` : "还没读取过，会先读取再清理。"}会删除这个账号里离线超过 1 小时的网关设备和空记录；官方客户端、在线设备、其他名字的记录和本网关仍在用的会话不会动。每条约 2 秒，在后台进行，关掉本页也会继续。`,
       confirmLabel: "开始清理",
       danger: true,
     });
@@ -234,7 +234,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
               : "还没检查"}
           </p>
           <p className="field-hint">
-            模型的 Agent Files 跨对话保留，同账号的客户会互相读到：网关按 isolation_sweep_sec 定期删除，用过 Quick 自带工具的那一轮结束后也会检查。定期检查时若出现 Quick 从对话里提取的记忆，会重置该账号的全部记忆（只有账号自带的种子条目时不动）。
+            模型的 Agent Files 跨对话保留，同账号的客户会互相读到：网关每 30 分钟删除一次，用过 Quick 自带工具的那一轮结束后也会检查。定期检查时若出现 Quick 从对话里提取的记忆，会重置该账号的全部记忆（只有账号自带的种子条目时不动）。
             {a.isolation ? ` 上次检查 ${fmtClock(a.isolation.checked_at)}。` : ""}
           </p>
         </section>
@@ -266,7 +266,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
             {busy === "outposts" ? "读取中，记录多时约需 1 分钟…" : op ? `共 ${fmtNum(op.total)} 条 · 可清理 ${fmtNum(op.removable)}${op.removed ? ` · 已清理 ${fmtNum(op.removed)}` : ""}` : "未读取"}
           </p>
           {working && busy !== "outposts" && <p className="field-hint">后台正在读取或清理设备记录，数字随进度更新；可以先关掉本页。</p>}
-          {op && !busy && !working && <p className="field-hint">网关设备 {fmtNum(op.gateway)} · 空记录 {fmtNum(op.empty)} · 官方客户端 {fmtNum(op.official)} · 其他 {fmtNum(op.other)} · 在线 {fmtNum(op.online)}{op.dry_run ? " · 自动清理为 dry-run，只统计不删除" : ""}</p>}
+          {op && !busy && !working && <p className="field-hint">网关设备 {fmtNum(op.gateway)} · 空记录 {fmtNum(op.empty)} · 官方客户端 {fmtNum(op.official)} · 其他 {fmtNum(op.other)} · 在线 {fmtNum(op.online)}</p>}
           <div className="btn-row">
             <Button size="sm" disabled={!!busy || working} loading={busy === "outposts"} onClick={() => void run("outposts", async () => { await api("/admin/accounts/outposts", { body: { id: a.id } }); }, "已读取设备记录")}>{op ? "刷新" : "读取"}</Button>
             <Button size="sm" variant="danger-ghost" disabled={!!busy || working || op?.removable === 0} loading={busy === "outposts-clean"} onClick={() => void cleanNow()}>

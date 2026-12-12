@@ -39,13 +39,14 @@ interface ConfigView {
   hash: string;
   error?: string;
   fields: ConfigField[];
+  retired?: { key: string; note: string }[];
   api_keys: KeyList;
   admin_api_keys: KeyList;
   admin_password?: { locked_by?: string };
 }
 interface ConfigResult { applied?: string[]; restart?: string[] }
 interface UpdateInfo {
-  current?: string; current_known?: boolean; platform?: string; latest?: string; available?: boolean; enabled?: boolean;
+  current?: string; current_known?: boolean; platform?: string; latest?: string; available?: boolean;
   has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; error?: string; error_code?: string;
   notes?: string; url?: string; published_at?: string; checked_at?: number;
 }
@@ -164,6 +165,14 @@ export function Settings() {
           <Button size="sm" onClick={() => void reloadFromFile()} title="手工改过文件后用它让改动生效（Windows 没有 SIGHUP）">从文件重新加载</Button>
         </div>
         {view.error && <div className="card-body"><ErrorLine>config.yaml 现在无法通过校验，保存前请先修正文件：{view.error}</ErrorLine></div>}
+        {!!view.retired?.length && (
+          <div className="card-body">
+            <p className="field-hint">下面这些是旧版本的配置项，已经停用、不再生效，可以从 config.yaml 里删掉：</p>
+            <ul className="retired-list">
+              {view.retired.map((r) => <li key={r.key}><span className="mono">{r.key}</span>：{r.note}</li>)}
+            </ul>
+          </div>
+        )}
         <div className="toolbar"><SearchInput value={filter} onChange={setFilter} placeholder="搜索配置项或说明" label="搜索配置项" /><span className="toolbar-meta">{fields.length} / {view.fields.length} 项</span></div>
         <div className="cfg-rows">
           {fields.length === 0 && <p className="empty-title" style={{ padding: 24, textAlign: "center" }}>没有匹配的配置项</p>}
@@ -312,7 +321,7 @@ function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLim
           </div>
         ))}
         {list.locked_by && <p className="field-hint">由环境变量 {list.locked_by} 设置，不能在这里修改。</p>}
-        {list.from_file && <p className="field-hint">来自 api_key_file；生成新 Key 后，这个 Key 会一起写进 config.yaml。</p>}
+        {list.from_file && <p className="field-hint">来自数据目录里的 api_key.txt；生成新 Key 后，这个 Key 会一起写进 config.yaml。</p>}
       </div>
     </section>
   );
@@ -474,13 +483,12 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
 
   const blocker = (() => {
     if (!u || u.error || !u.available) return "";
-    if (!u.enabled) return "一键更新还没开启：在下面的配置项里把 self_update 设为 true 并保存（保存即生效）。";
     if (!u.has_package) return `这个版本没有适合 ${u.platform} 的安装包，需要手动更新。`;
-    if (!u.can_install) return `没法替换程序文件：${u.install_error || "未知原因"}`;
+    if (!u.can_install) return `没法替换程序文件：${u.install_error || "未知原因"}。用 Docker 部署时请拉取新镜像升级。`;
     if (u.applying) return "正在更新。";
     return "";
   })();
-  const canApply = !!u && !!u.available && !!u.enabled && !!u.has_package && !!u.can_install && !u.applying && !u.error && !progress;
+  const canApply = !!u && !!u.available && !!u.has_package && !!u.can_install && !u.applying && !u.error && !progress;
 
   const apply = async () => {
     if (!u?.latest) return;

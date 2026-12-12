@@ -54,7 +54,7 @@ const CONTENT_HINTS: Record<string, string> = {
   request_content_not_found: "该请求未记录正文（errors 模式只记录失败请求，或已过保留期）",
 };
 const DETAIL_ERRORS: Record<string, string> = {
-  request_log_disabled: "请求日志未开启（config.yaml 中 request_log: false）。",
+  request_log_disabled: "请求日志不可用。",
   request_not_found: "日志里没有这个请求：可能来自上次重启之前，或日志已过保留期。",
 };
 const INLINE_IMAGE = /^image\/(png|jpe?g|gif|webp)$/i;

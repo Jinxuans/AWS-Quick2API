@@ -51,7 +51,7 @@ export function Requests() {
             ? "\u00a0"
             : logOn
               ? `最新 ${m.recent.length} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。`
-              : `最新 ${m.recent.length} 条请求（重启后保留，重置统计后清空）。请求日志未开启（config.yaml 中 request_log: false），所以无法查看处理过程和会话记录。`}
+              : `最新 ${m.recent.length} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。`}
       </p>
       <Segmented
         label="请求记录视图"

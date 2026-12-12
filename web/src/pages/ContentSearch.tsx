@@ -86,13 +86,6 @@ export function ContentSearch() {
     else patch({ sq: q });
   };
 
-  if (info && !info.request_log) {
-    return (
-      <section className="card">
-        <Empty title="请求日志未开启">在 config.yaml 里把 <span className="mono">request_log</span> 设为 true，并把 <span className="mono">request_log_content</span> 设为 errors 或 all，才会记录能搜索的对话正文。<br /><Link to="/settings">去设置</Link></Empty>
-      </section>
-    );
-  }
   if (contentOff) {
     return (
       <section className="card">

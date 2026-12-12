@@ -337,7 +337,6 @@ const configFields = [
   { key: "proxy_url", type: "string", value: "", apply: "hot", in_file: false, comment: "全局出口代理。" },
   { key: "user_locale", type: "string", value: "zh-CN", apply: "new_sessions", in_file: true, comment: "新会话使用的语言。" },
   { key: "request_log_content", type: "string", value: "errors", apply: "hot", in_file: true, comment: "请求正文记录模式：off、errors、all。" },
-  { key: "self_update", type: "bool", value: true, apply: "hot", in_file: true, locked_by: "", comment: "允许在控制台一键更新。" },
 ];
 
 // A cleanup the console started: it removes 40 records a second here, so the
@@ -401,7 +400,7 @@ const server = http.createServer(async (req, res) => {
   if (!p.startsWith("/admin/")) return fail(res, 404, "not_found", "no");
   if (!authed) return fail(res, 401, "admin_auth_required", "Administrator sign-in required.");
 
-  if (p === "/admin/info") return json(res, 200, { version: "v0.9.0-mock", commit: "abc1234", request_log: true, request_log_content: "all", request_log_content_days: 3, admin_session: true, cloud_skills_auto_disable: true });
+  if (p === "/admin/info") return json(res, 200, { version: "v0.9.0-mock", commit: "abc1234", request_log: true, request_log_content: "all", request_log_content_days: 3, admin_session: true });
 
   if (p === "/admin/accounts/summary") {
     return json(res, 200, { ...summary(), active_connections: 3, active_sessions: 7, upstream: { window_sec: 300, requests: 120, server_errors: 2, throttled: 4, error_rate: 0.017, ttft_p50_ms: 1480, ttft_p95_ms: 4200, status: "ok" } });
@@ -500,9 +499,9 @@ const server = http.createServer(async (req, res) => {
   if (p === "/admin/logs/clear") return json(res, 200, { status: "ok" });
   if (p === "/admin/config") {
     if (req.method === "PUT") return json(res, 200, { status: "ok", applied: ["debug"], restart: [] });
-    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, api_keys: { keys: [{ id: "k1", masked: "sk-q2a…9f3a", limits: { usage: { day_requests: 41, requests: 1200, tokens: 9100000 } } }, { id: "k2", masked: "sk-q2a…02bc", limits: { policy: { name: "ci", models: ["quick-fast"], daily_requests: 500, total_tokens: 0, expires_at: 0 }, usage: { day_requests: 500, requests: 800, tokens: 1000 }, blocked: "daily_requests" } }] }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
+    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: [{ id: "k1", masked: "sk-q2a…9f3a", limits: { usage: { day_requests: 41, requests: 1200, tokens: 9100000 } } }, { id: "k2", masked: "sk-q2a…02bc", limits: { policy: { name: "ci", models: ["quick-fast"], daily_requests: 500, total_tokens: 0, expires_at: 0 }, usage: { day_requests: 500, requests: 800, tokens: 1000 }, blocked: "daily_requests" } }] }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
   }
-  if (p === "/admin/update/check") return json(res, 200, { current: "v0.9.0-mock", current_known: true, latest: "v0.9.1", available: true, enabled: true, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
+  if (p === "/admin/update/check") return json(res, 200, { current: "v0.9.0-mock", current_known: true, latest: "v0.9.1", available: true, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
   if (p === "/admin/playground/models") return json(res, 200, { data: [{ id: "quick-smart(high)" }, { id: "quick-fast" }] });
   if (p === "/admin/requests/detail") {
     const id = url.searchParams.get("id") || "";
