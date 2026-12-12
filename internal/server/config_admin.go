@@ -220,10 +220,11 @@ type configFieldView struct {
 }
 
 // retiredView is a retired key config.yaml still sets, or a retired
-// environment variable still set, with what the gateway does instead.
+// environment variable still set (Env), with what the gateway does instead.
 type retiredView struct {
 	Key  string `json:"key"`
 	Note string `json:"note"`
+	Env  bool   `json:"env,omitempty"`
 }
 
 type keyView struct {
@@ -294,19 +295,15 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		file = running
 	}
 	locked := config.EnvLocked()
-	comments := config.KeyComments(data)
+	inFile := config.FileKeys(data)
 	fields := make([]configFieldView, 0, len(config.Fields()))
 	for _, f := range config.Fields() {
 		if keyFields[f.Key] || f.Key == "admin_password" {
 			continue
 		}
-		comment, inFile := comments[f.Key]
-		if comment == "" {
-			comment = config.DefaultComment(f.Key)
-		}
 		view := configFieldView{
 			Key: f.Key, Type: f.Kind, Value: file.Get(f.Key), Apply: applyClass(f.Key),
-			InFile: inFile, LockedBy: locked[f.Key], Comment: comment,
+			InFile: inFile[f.Key], LockedBy: locked[f.Key], Comment: config.DefaultComment(f.Key),
 		}
 		if view.Apply == applyRestart && !reflect.DeepEqual(running.Get(f.Key), view.Value) {
 			view.PendingRestart = true
@@ -327,7 +324,7 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 	if len(file.Retired) > 0 {
 		retired := make([]retiredView, 0, len(file.Retired))
 		for _, name := range file.Retired {
-			retired = append(retired, retiredView{Key: name, Note: config.RetiredNote(name)})
+			retired = append(retired, retiredView{Key: name, Note: config.RetiredNote(name), Env: config.IsRetiredEnv(name)})
 		}
 		resp["retired"] = retired
 	}
@@ -398,6 +395,60 @@ func (s *Server) editConfig(hash string, edit func(data []byte) (map[string]any,
 		return configChange{}, badConfig("%v", err)
 	}
 	return s.commitConfig(next, true)
+}
+
+// handleAdminConfigRetired takes the retired keys out of config.yaml, with
+// the comments above them. They have no effect, so nothing that runs
+// changes; retired environment variables are not the file's to remove.
+func (s *Server) handleAdminConfigRetired(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only POST is allowed.")
+		return
+	}
+	var req struct {
+		Hash string `json:"hash"`
+	}
+	if err := decodeStrictJSON(r, 1<<16, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
+		return
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	data, current, err := s.readConfigFile()
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
+	if err := checkHash(req.Hash, current); err != nil {
+		writeConfigError(w, err)
+		return
+	}
+	file, err := config.Parse(data, s.configPath)
+	if err != nil {
+		writeConfigError(w, badConfig("%v", err))
+		return
+	}
+	keys := make([]string, 0, len(file.Retired))
+	for _, name := range file.Retired {
+		if !config.IsRetiredEnv(name) {
+			keys = append(keys, name)
+		}
+	}
+	if len(keys) == 0 {
+		writeJSON(w, http.StatusOK, configChange{Hash: current, Applied: []string{}, Restart: []string{}})
+		return
+	}
+	next, err := config.RemoveKeys(data, keys)
+	if err != nil {
+		writeConfigError(w, badConfig("%v", err))
+		return
+	}
+	change, err := s.commitConfig(next, true)
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, change)
 }
 
 // handleAdminConfigReload applies config.yaml as it is on disk, after a hand

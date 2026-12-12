@@ -75,7 +75,7 @@
 | `quick-balanced` | `balanced` | `high` | 1,000,000 | 64,000 |
 | `quick-smart` | `smart` | `max` | 1,000,000 | 64,000 |
 
-三个档位都支持图像、工具调用和思考。
+三个档位都支持图像、工具调用和思考。`/v1/models` 的每一项用 `max_reasoning_effort` 标出这个上限，超过的 `reasoning_effort` 按上限运行。
 
 ### 思考强度
 
@@ -163,6 +163,7 @@ git push origin v1.0.0
 控制台「设置」页顶部的「版本与更新」卡片显示当前版本和 GitHub 上最新的稳定版（`v1.2.3` 形式的 Release；草稿和预发布版本不会被当作更新），并提供「检查更新」和「一键更新」两个按钮。
 
 - **检查更新**不需要任何开关，同一次查询结果缓存 2 分钟，按钮最多每 10 秒强制重查一次。GitHub 匿名访问每个 IP 每小时只有 60 次，够用。服务器访问 GitHub 要走代理时，用 `proxy_url`。
+- 发布仓库是私有的（或改了名、删除了）时 GitHub 匿名查不到，卡片显示「看不到仓库」，没法在线检查和一键更新，只能手动替换程序。
 - **一键更新**在程序文件所在目录对运行用户可写时可用（见下文宝塔一节）；官方 Docker 镜像里程序文件不可写，升级用拉取新镜像。
 - **只用管理员登录**：两个接口都只接受控制台的登录会话，API Key 一律返回 `403`。
 
@@ -295,7 +296,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 ### 从旧版本升级
 
-旧版本的 `config.yaml` 照样能用。已停用的配置项不再生效：启动日志会列出它们（`retired setting(s) have no effect any more`），控制台「设置」页也会列出并说明现在的行为，删掉即可。已停用的环境变量（`QUICK2API_ACCOUNTS_DIR`、`QUICK2API_PUBLIC_BASE_URL`、`QUICK2API_CLOUD_SKILLS_AUTO_DISABLE`、`QUICK2API_CLAUDE_IDENTITY`、`QUICK2API_REDACT_ACCOUNT_IDENTITY`、`QUICK2API_SELF_UPDATE`、`QUICK2API_REQUEST_LOG`）同样只提示。
+旧版本的 `config.yaml` 照样能用。已停用的配置项不再生效：启动日志会列出它们（`retired setting(s) have no effect any more`），控制台「设置」页也会列出并说明现在的行为，点「从 config.yaml 删除」就连同写在它们上面的注释一起删掉，其余内容原样保留。已停用的环境变量（`QUICK2API_ACCOUNTS_DIR`、`QUICK2API_PUBLIC_BASE_URL`、`QUICK2API_CLOUD_SKILLS_AUTO_DISABLE`、`QUICK2API_CLAUDE_IDENTITY`、`QUICK2API_REDACT_ACCOUNT_IDENTITY`、`QUICK2API_SELF_UPDATE`、`QUICK2API_REQUEST_LOG`）同样只提示。
 
 以下几种情况会拒绝启动，避免悄悄改变行为：
 
@@ -587,8 +588,8 @@ groups:
   - **搜索对话内容**：在已记录的对话正文里搜索（不区分大小写、按字面匹配，不搜系统提示词），可限定只搜输入或只搜回复，以及最近 1 小时 / 24 小时 / 3 天 / 7 天。结果给出命中处前后的文字，点击后打开对应请求并定位到那条消息，正文里的匹配处会标出。需要 `request_log_content` 为 `errors`（只能搜到失败请求）或 `all`，只能搜到仍在保留期内的正文（3 天，`log_retention_days` 更短时随它）。一次搜索最多返回 200 处（默认 50）、最多扫 2000 个会话文件和 512 MB、8 秒超时；碰到任何一个上限，结果会明确说明搜到了哪里。
 - **用量统计**：按模型汇总、按账号分摊及最新 50 条请求明细（支持按模型与状态筛选、支持重置统计；统计保存在数据目录里，重启后接着计）。请求详情在右侧抽屉打开，链接形如 `#/?req=<请求 ID>`，可以分享给同一台控制台的其他管理员。页面顶部可以切到三个视图：**总览**——累计、按模型、按账号（和以前一样）；**账号 × 模型**——展开一个账号看它用过的每个模型的请求数、输入/输出 Token、缓存读和命中率、成本、首字延迟、平均输出耗时和输出总时长（账号抽屉里也有同样的一块），可按输出总时长、成本、Token 等排序；**配额对照**——Quick 的配额按模型工作的时间计量时，已用量的增长应该和输出耗时成正比，这里把每个账号两次配额读数之间的增长和期间的耗时放在一起，看哪一项（输出耗时、总耗时、Token）在账号之间最一致，并标出配额涨了但没有请求经过本网关的用量。按模型的记录从这个功能上线后的第一个请求开始，更早的请求只有账号合计，展开账号能看到「升级前的累计」一行，Token 和请求数都在，只是没有模型、成本和耗时拆分；配额对照要每个账号至少 3 个窗口才参与比较，数据积累得越久越有参考价值。
 - **运行日志**：内存环形缓冲（最近 1000 条），支持按级别（`INFO`/`WARN`/`ERROR`）、模块标签与关键字实时过滤、暂停跟踪与一键复制；所有日志在入缓冲前自动对 `Bearer`、`aoa_`/`aor_` Token 及代理账密进行脱敏。
-- **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项标出生效方式：
-  - **保存即生效**：大多数配置项，包括超时、会话与连接上限、休眠时长、配额、全局代理（使用全局代理的账号断开旧连接后改走新代理）、`debug`、`max_concurrent_turns`、日志保留天数、`request_log_content`（开启时二次确认并写一条 WARN 日志）。
+- **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项的说明是当前版本内置的，不显示文件里的注释（旧版本写的注释可能还在讲已停用的配置项）。每项标出生效方式：
+  - **保存即生效**：`proxy_url`（使用全局代理的账号断开旧连接后改走新代理）、`trusted_proxies`、`client_ip_header`、`max_concurrent_turns`、`log_retention_days`、`request_log_content`（开启时二次确认并写一条 WARN 日志）、`debug`。
   - **新会话生效**：`user_locale`、`user_timezone`，已在池中的云端会话不受影响。
   - **重启后生效**：`listen_addrs`、`data_dir`、`tls_cert_file`、`tls_key_file`、`alert_webhook_url`；保存后标记「待重启」，进程继续用原值。
   - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
@@ -929,6 +930,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `GET /admin/config` | 读取 `config.yaml` 各项的当前值、生效方式、环境变量锁定与文件哈希；API Key 只返回打码形式，不返回管理员密码 |
 | `PUT /admin/config` | 修改配置项（`{"hash","values":{"key":value}}`）：校验、只改写对应行、生效；返回 `applied`（已生效）与 `restart`（重启后生效）；文件在读取后被改过返回 `409` |
 | `POST /admin/config/reload` | 按磁盘上的 `config.yaml` 重新应用配置（手工编辑后使用），返回同上 |
+| `POST /admin/config/retired` | 从 `config.yaml` 删掉已停用的配置项和写在它们上面的注释（`{"hash"}`），其余内容原样保留，返回同上；已停用的环境变量不在文件里，不受影响 |
 | `POST /admin/config/keys` | 生成或吊销推理 / 管理 Key（`{"hash","kind":"api_keys" \| "admin_api_keys","action":"create" \| "revoke","id"}`）；新 Key 只在本次响应中返回（**仅管理员会话**） |
 | `POST /admin/config/password` | 修改管理员密码（`{"hash","current","new"}`，新密码至少 12 个字符），其他控制台会话退出（**仅管理员会话**） |
 | `POST /admin/oauth/login` | 发起一次登录（`{"id","proxy_url"}`，均可选），返回 `login_id` 与 `quick.aws.com` 登录链接 `url`；默认作用域 `quicksight:read_write` |
@@ -949,7 +951,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/metrics/reset` | 清零请求计数与延迟统计（`/admin/metrics` 的累计值），账号与 Key 的用量不受影响 |
 | `POST /admin/config/key-policy` | 设置或清除一个推理 Key 的限制，或重置其用量（`{"id","action":"set" \| "clear" \| "reset_usage","policy":{...}}`，Key 以控制台 id 指定；**仅管理员会话**） |
 | `GET /admin/playground/models` | 控制台 Playground 的模型列表，不消耗推理 Key（**仅管理员会话**） |
-| `POST /admin/playground/chat` | 控制台 Playground 发起一轮对话（请求体同 `/v1/chat/completions`，可用 `stream`），不消耗推理 Key（**仅管理员会话**） |
+| `POST /admin/playground/chat` | 控制台 Playground 发起一轮对话（请求体同 `/v1/chat/completions`，可用 `stream` 和 `reasoning_effort`），不消耗推理 Key；响应头 `X-Request-Id` 可在请求详情里查到这一轮由哪个账号处理（**仅管理员会话**） |
 | `GET /admin/requests/media?id=&digest=` | 取回某条请求携带的图片或文件，按正文行里的摘要定位，受 `request_log_content` 约束（**仅管理员会话**） |
 | `GET /admin/update/check` | 查询当前版本与最新 Release，以及能否一键更新（**仅管理员会话**） |
 | `POST /admin/update/apply` | 安装控制台展示过的 Release（`{"tag"}`，必须仍是最新），随后重启（**仅管理员会话**） |

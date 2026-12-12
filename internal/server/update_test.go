@@ -27,7 +27,9 @@ type fakeGitHub struct {
 	tag      string
 	files    map[string][]byte
 	apiCalls atomic.Int64
-	notFound bool
+	// notFound is a repository without a release; hidden one GitHub does
+	// not show at all (private, renamed or deleted).
+	notFound, hidden bool
 }
 
 const newProgram = "the new program bytes"
@@ -51,7 +53,14 @@ func newFakeGitHub(t *testing.T, tag string) *fakeGitHub {
 	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/repos/") {
 			g.apiCalls.Add(1)
-			if g.notFound {
+			switch {
+			case g.hidden:
+				http.NotFound(w, r)
+				return
+			case !strings.HasSuffix(r.URL.Path, "/releases/latest"):
+				_, _ = w.Write([]byte(`{"full_name":"o/r"}`))
+				return
+			case g.notFound:
 				http.NotFound(w, r)
 				return
 			}
@@ -184,6 +193,13 @@ func TestUpdateCheckSaysWhyItFailed(t *testing.T) {
 	srv, cookie, _ := updateServer(t, g, "v1.0.0")
 	info := checkUpdate(t, srv, cookie, "")
 	if info.ErrorCode != "no_release" || info.Available || info.Latest != "" {
+		t.Fatalf("info = %+v", info)
+	}
+
+	// A private repository is told apart from one without a release.
+	g.hidden = true
+	srv.update.lookupAt = time.Time{}
+	if info := checkUpdate(t, srv, cookie, ""); info.ErrorCode != "repo_unreachable" || info.Available || info.Latest != "" {
 		t.Fatalf("info = %+v", info)
 	}
 

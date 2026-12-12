@@ -55,6 +55,77 @@ func TestSetFieldsRewritesOnlyTheEditedLines(t *testing.T) {
 	}
 }
 
+// Retired keys leave with their comments and one blank line each, wherever
+// they sit (between keys, in a run, at the end, inside a list), and the
+// rest of the file, the header included, stays byte for byte.
+func TestRemoveKeysTakesTheCommentAndOneBlankLine(t *testing.T) {
+	src := strings.Join([]string{
+		"# header",
+		"# more header",
+		"listen_addrs:",
+		"  - 127.0.0.1:18082",
+		"",
+		"# retired one",
+		"# second line",
+		"session_ttl_sec: 600",
+		"",
+		"# kept",
+		"debug: true",
+		"",
+		"cors_allowed_origins:",
+		"  # nested comment",
+		"  - https://a.example",
+		"",
+		"# retired two",
+		"reply_cache_sec: 3600",
+		"",
+		"log_retention_days: 7 # a week",
+		"",
+		"# retired last",
+		"request_log: true",
+		"",
+	}, "\r\n")
+	out, err := RemoveKeys([]byte(src), []string{"session_ttl_sec", "cors_allowed_origins", "reply_cache_sec", "request_log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		"# header",
+		"# more header",
+		"listen_addrs:",
+		"  - 127.0.0.1:18082",
+		"",
+		"# kept",
+		"debug: true",
+		"",
+		"log_retention_days: 7 # a week",
+		"",
+	}, "\r\n")
+	if string(out) != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", out, want)
+	}
+	cfg, err := Parse(out, "cleaned")
+	if err != nil || len(cfg.Retired) != 0 || !cfg.Debug || cfg.LogRetentionDays != 7 {
+		t.Fatalf("cleaned file reads back as %+v, %v", cfg, err)
+	}
+}
+
+// The first key keeps the comment above it, which may be the file's header;
+// a key the file lacks changes nothing.
+func TestRemoveKeysKeepsTheHeader(t *testing.T) {
+	src := "# quick2api config\nsession_ttl_sec: 600\n\ndebug: true\n"
+	out, err := RemoveKeys([]byte(src), []string{"session_ttl_sec", "warm_spare_sec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "# quick2api config\n\ndebug: true\n"; string(out) != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+	if out, _ := RemoveKeys([]byte(src), []string{"warm_spare_sec"}); string(out) != src {
+		t.Fatalf("an absent key changed the file: %q", out)
+	}
+}
+
 func TestSetFieldsOnTheExampleConfigTouchesNothingElse(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
 	if err != nil {

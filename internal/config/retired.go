@@ -98,6 +98,13 @@ var retiredEnv = map[string]string{
 	"QUICK2API_REQUEST_LOG":               "request_log",
 }
 
+// IsRetiredEnv reports whether name is a retired environment variable rather
+// than a key in config.yaml.
+func IsRetiredEnv(name string) bool {
+	_, ok := retiredEnv[name]
+	return ok
+}
+
 // RetiredNote is what the gateway does instead of a retired key or
 // environment variable; "" for any other name.
 func RetiredNote(name string) string {

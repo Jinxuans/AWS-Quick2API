@@ -222,7 +222,23 @@ func TestLatestRefusesWhatItShouldNotInstall(t *testing.T) {
 		handler func(w http.ResponseWriter, r *http.Request)
 		want    error
 	}{
-		"no release yet": {func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }, ErrNoRelease},
+		"no release yet": {func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/o/r" {
+				_, _ = w.Write([]byte(`{"full_name":"o/r"}`))
+				return
+			}
+			http.NotFound(w, r)
+		}, ErrNoRelease},
+		// GitHub answers 404 for the repository too when it hides it.
+		"a private or missing repository": {func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }, ErrRepoUnreachable},
+		"rate limited while asking for the repository": {func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/o/r" {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			http.NotFound(w, r)
+		}, ErrRateLimited},
 		"a draft": {func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"tag_name":"v1.0.0","draft":true}`))
 		}, ErrNoRelease},

@@ -19,58 +19,14 @@ import (
 // introduce a key an admin never changed. Values are int, bool, string or
 // []string.
 func SetFields(src []byte, values map[string]any) ([]byte, error) {
-	eol := "\n"
-	if bytes.Contains(src, []byte("\r\n")) {
-		eol = "\r\n"
-	}
-	text := strings.ReplaceAll(string(src), "\r\n", "\n")
-	trailingEOL := strings.HasSuffix(text, "\n")
-	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
-	if text == "" {
-		lines = nil
-	}
-
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+	file, err := splitConfig(src)
+	if err != nil {
 		return nil, err
 	}
-	var mapping *yaml.Node
-	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
-		mapping = doc.Content[0]
-		if mapping.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("config must be a mapping of keys, got YAML kind %d", mapping.Kind)
-		}
-	}
-
-	type span struct {
-		start, end int // 0-based, inclusive
-		comment    string
-	}
-	spans := map[string]span{}
-	if mapping != nil {
-		for i := 0; i+1 < len(mapping.Content); i += 2 {
-			key, value := mapping.Content[i], mapping.Content[i+1]
-			start := key.Line - 1
-			end := len(lines) - 1
-			if i+2 < len(mapping.Content) {
-				end = mapping.Content[i+2].Line - 2
-			}
-			// Blank lines and column-1 comments before the next key belong
-			// to it, not to this value.
-			for end > start {
-				trimmed := strings.TrimSpace(lines[end])
-				if trimmed == "" || strings.HasPrefix(lines[end], "#") {
-					end--
-					continue
-				}
-				break
-			}
-			comment := value.LineComment
-			if comment == "" {
-				comment = key.LineComment
-			}
-			spans[key.Value] = span{start: start, end: end, comment: comment}
-		}
+	lines := file.lines
+	spans := map[string]keySpan{}
+	for _, sp := range file.spans() {
+		spans[sp.key] = sp
 	}
 
 	keys := make([]string, 0, len(values))
@@ -79,7 +35,7 @@ func SetFields(src []byte, values map[string]any) ([]byte, error) {
 	}
 	sort.Strings(keys)
 	type replacement struct {
-		span
+		keySpan
 		lines []string
 	}
 	var replacements []replacement
@@ -103,7 +59,7 @@ func SetFields(src []byte, values map[string]any) ([]byte, error) {
 		if sp.comment != "" && len(rendered) == 1 {
 			rendered[0] += " " + sp.comment
 		}
-		replacements = append(replacements, replacement{span: sp, lines: rendered})
+		replacements = append(replacements, replacement{keySpan: sp, lines: rendered})
 	}
 	// Apply from the bottom so earlier line numbers stay valid.
 	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start > replacements[j].start })
@@ -112,39 +68,147 @@ func SetFields(src []byte, values map[string]any) ([]byte, error) {
 		lines = append(append(lines[:r.start], r.lines...), tail...)
 	}
 	lines = append(lines, appended...)
-
-	out := strings.Join(lines, "\n")
-	if trailingEOL || len(appended) > 0 || text == "" {
-		out += "\n"
-	}
-	return []byte(strings.ReplaceAll(out, "\n", eol)), nil
+	return file.join(lines, file.trailingEOL || len(appended) > 0 || file.empty), nil
 }
 
-// KeyComments maps each top-level key in src to its head comment, "#"
-// markers stripped; a key without one maps to "".
-func KeyComments(src []byte) map[string]string {
-	out := map[string]string{}
-	var doc yaml.Node
-	if yaml.Unmarshal(src, &doc) != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return out
+// RemoveKeys returns src without the given top-level keys. Each goes with
+// the comment lines right above it and one blank line beside it, so no gap
+// of two is left; the rest of the file stays as written. The first key keeps
+// its comment: that block may be the file's own header.
+func RemoveKeys(src []byte, keys []string) ([]byte, error) {
+	file, err := splitConfig(src)
+	if err != nil {
+		return nil, err
 	}
-	mapping := doc.Content[0]
-	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		key := mapping.Content[i]
-		comment := key.HeadComment
-		if i == 0 && comment == "" {
-			// The first key's comment block may be attached to the document.
-			comment = doc.HeadComment
-		}
-		var lines []string
-		for _, line := range strings.Split(comment, "\n") {
-			if line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "#")); line != "" {
-				lines = append(lines, line)
+	drop := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		drop[key] = true
+	}
+	lines := file.lines
+	blank := func(i int) bool { return strings.TrimSpace(lines[i]) == "" }
+	gone := make([]bool, len(lines))
+	prevEnd := -1
+	for n, sp := range file.spans() {
+		if drop[sp.key] {
+			first := sp.start
+			for n > 0 && first-1 > prevEnd && strings.HasPrefix(strings.TrimSpace(lines[first-1]), "#") {
+				first--
+			}
+			for i := first; i <= sp.end; i++ {
+				gone[i] = true
+			}
+			switch {
+			case sp.end+1 < len(lines) && blank(sp.end+1) && (first == 0 || blank(first-1)):
+				gone[sp.end+1] = true
+			case sp.end+1 == len(lines) && first > 0 && blank(first-1):
+				gone[first-1] = true
 			}
 		}
-		out[key.Value] = strings.Join(lines, "\n")
+		prevEnd = sp.end
+	}
+	kept := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if !gone[i] {
+			kept = append(kept, line)
+		}
+	}
+	return file.join(kept, file.trailingEOL), nil
+}
+
+// FileKeys reports the top-level keys src sets.
+func FileKeys(src []byte) map[string]bool {
+	out := map[string]bool{}
+	file, err := splitConfig(src)
+	if err != nil {
+		return out
+	}
+	for _, sp := range file.spans() {
+		out[sp.key] = true
 	}
 	return out
+}
+
+// configLines is config.yaml split into lines for editing in place, with
+// what writing it back needs.
+type configLines struct {
+	lines       []string
+	eol         string // "\r\n" when the file uses it
+	trailingEOL bool
+	empty       bool
+	mapping     *yaml.Node // nil for a file with no keys
+}
+
+func splitConfig(src []byte) (*configLines, error) {
+	file := &configLines{eol: "\n"}
+	if bytes.Contains(src, []byte("\r\n")) {
+		file.eol = "\r\n"
+	}
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	file.trailingEOL = strings.HasSuffix(text, "\n")
+	file.empty = text == ""
+	if !file.empty {
+		file.lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		file.mapping = doc.Content[0]
+		if file.mapping.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("config must be a mapping of keys, got YAML kind %d", file.mapping.Kind)
+		}
+	}
+	return file, nil
+}
+
+// keySpan is the lines a top-level key takes, 0-based and inclusive: its
+// own line through the end of its value.
+type keySpan struct {
+	key        string
+	start, end int
+	comment    string // the value's line comment, or else the key's
+}
+
+// spans lists the top-level keys in file order.
+func (f *configLines) spans() []keySpan {
+	if f.mapping == nil {
+		return nil
+	}
+	content := f.mapping.Content
+	spans := make([]keySpan, 0, len(content)/2)
+	for i := 0; i+1 < len(content); i += 2 {
+		key, value := content[i], content[i+1]
+		start := key.Line - 1
+		end := len(f.lines) - 1
+		if i+2 < len(content) {
+			end = content[i+2].Line - 2
+		}
+		// Blank lines and column-1 comments before the next key belong to
+		// it, not to this value.
+		for end > start {
+			if strings.TrimSpace(f.lines[end]) == "" || strings.HasPrefix(f.lines[end], "#") {
+				end--
+				continue
+			}
+			break
+		}
+		comment := value.LineComment
+		if comment == "" {
+			comment = key.LineComment
+		}
+		spans = append(spans, keySpan{key: key.Value, start: start, end: end, comment: comment})
+	}
+	return spans
+}
+
+// join writes lines back with the file's line ending.
+func (f *configLines) join(lines []string, trailingEOL bool) []byte {
+	out := strings.Join(lines, "\n")
+	if trailingEOL {
+		out += "\n"
+	}
+	return []byte(strings.ReplaceAll(out, "\n", f.eol))
 }
 
 // renderField renders one top-level key as YAML lines.

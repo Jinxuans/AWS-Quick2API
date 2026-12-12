@@ -53,6 +53,9 @@ const (
 var (
 	// ErrNoRelease is a repository with no published stable release.
 	ErrNoRelease = errors.New("the repository has no published release yet")
+	// ErrRepoUnreachable is a repository GitHub does not show without
+	// signing in: it is private, renamed or deleted.
+	ErrRepoUnreachable = errors.New("GitHub does not show the release repository: it is private, renamed or deleted")
 	// ErrRateLimited is GitHub refusing anonymous requests for a while.
 	ErrRateLimited = errors.New("GitHub's request limit is reached; try again later")
 	// ErrNoPackage is a release that lacks the files this platform needs.
@@ -196,8 +199,8 @@ func (u *Updater) Latest(ctx context.Context) (*Release, error) {
 	}
 	switch {
 	case status == http.StatusNotFound:
-		return nil, ErrNoRelease
-	case status == http.StatusTooManyRequests || (status == http.StatusForbidden && header.Get("X-RateLimit-Remaining") == "0"):
+		return nil, u.noLatest(ctx)
+	case rateLimited(status, header):
 		return nil, ErrRateLimited
 	case status != http.StatusOK:
 		return nil, fmt.Errorf("GitHub answered %d: %s", status, truncate(string(body), 200))
@@ -230,6 +233,27 @@ func (u *Updater) Latest(ctx context.Context) (*Release, error) {
 		rel.Assets = append(rel.Assets, Asset{Name: a.Name, URL: a.URL, Size: a.Size})
 	}
 	return rel, nil
+}
+
+// noLatest says why GitHub has no latest release to show. It answers 404 for
+// a repository it hides as well as for one without a release, so the
+// repository itself is asked.
+func (u *Updater) noLatest(ctx context.Context) error {
+	_, status, header, err := u.get(ctx, u.APIBase+"/repos/"+u.Repo, "application/vnd.github+json", maxAPIBody)
+	switch {
+	case err != nil:
+		return err
+	case status == http.StatusNotFound:
+		return ErrRepoUnreachable
+	case rateLimited(status, header):
+		return ErrRateLimited
+	}
+	return ErrNoRelease
+}
+
+// rateLimited reports GitHub refusing anonymous requests for a while.
+func rateLimited(status int, header http.Header) bool {
+	return status == http.StatusTooManyRequests || (status == http.StatusForbidden && header.Get("X-RateLimit-Remaining") == "0")
 }
 
 // Has reports whether the release carries the files this platform needs.

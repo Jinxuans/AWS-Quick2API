@@ -272,6 +272,16 @@ func TestConfigPageListsRetiredKeys(t *testing.T) {
 	if field := configField(view, "trusted_proxies"); field == nil || field["in_file"] != false || field["comment"] == "" {
 		t.Fatalf("trusted_proxies view = %v, want its default with a description", field)
 	}
+	// Every row carries this version's description, never the file's own
+	// comment, which an older file may have written about retired keys.
+	fields, _ := view["fields"].([]any)
+	for _, raw := range fields {
+		field, _ := raw.(map[string]any)
+		key, _ := field["key"].(string)
+		if want := config.DefaultComment(key); want == "" || field["comment"] != want {
+			t.Errorf("%s comment = %q, want the built-in description", key, field["comment"])
+		}
+	}
 
 	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
 		"hash": configHash(t, srv, cookie), "values": map[string]any{"warm_spare_sec": 300},
@@ -286,6 +296,22 @@ func TestConfigPageListsRetiredKeys(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "warm_spare_sec: 60\n") || !strings.Contains(string(data), "debug: true\n") {
 		t.Fatalf("the save rewrote the retired lines or lost the new one:\n%s", data)
+	}
+
+	// The console takes the retired keys out of the file and nothing else.
+	if code, body := adminCall(t, srv, cookie, http.MethodPost, "/admin/config/retired", map[string]any{"hash": "stale"}); code != http.StatusConflict {
+		t.Fatalf("a stale hash was accepted: %d %v", code, body)
+	}
+	if code, body := adminCall(t, srv, cookie, http.MethodPost, "/admin/config/retired", map[string]any{"hash": configHash(t, srv, cookie)}); code != http.StatusOK {
+		t.Fatalf("remove retired: %d %v", code, body)
+	}
+	data, _ := os.ReadFile(path)
+	if strings.Contains(string(data), "warm_spare_sec") || strings.Contains(string(data), "reply_cache_sec") ||
+		!strings.Contains(string(data), "debug: true\n") || !strings.Contains(string(data), "# turns at once\nmax_concurrent_turns: 300\n") {
+		t.Fatalf("the cleanup left a retired key or touched another line:\n%s", data)
+	}
+	if code, view := adminCall(t, srv, cookie, http.MethodGet, "/admin/config", nil); code != http.StatusOK || view["retired"] != nil {
+		t.Fatalf("after the cleanup: %d retired=%v", code, view["retired"])
 	}
 }
 

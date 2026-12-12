@@ -207,6 +207,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/accounts/export", s.withAdminAuth(s.handleAdminAccountsExport))
 	s.mux.HandleFunc("/admin/config", s.withAdminAuth(s.handleAdminConfig))
 	s.mux.HandleFunc("/admin/config/reload", s.withAdminAuth(s.handleAdminConfigReload))
+	s.mux.HandleFunc("/admin/config/retired", s.withAdminAuth(s.handleAdminConfigRetired))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
 	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
 	s.mux.HandleFunc("/admin/keys/", s.withAdminAuth(s.handleAdminKeyUsageCSV))
@@ -673,6 +674,8 @@ func modelCatalogEntry(m models.ModelSpec, created int64) map[string]any {
 		"supports_images":    m.SupportsImages,
 		"supports_tool_call": m.SupportsToolCall,
 		"supports_reasoning": m.SupportsReasoning,
+		// The strongest reasoning_effort the tier runs; a higher one is lowered to it.
+		"max_reasoning_effort": m.MaxEffort,
 	}
 }
 

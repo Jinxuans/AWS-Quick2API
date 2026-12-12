@@ -191,6 +191,8 @@ func (s *Server) updateInfo(ctx context.Context, force bool) updateInfo {
 	switch {
 	case errors.Is(err, update.ErrNoRelease):
 		info.Error, info.ErrorCode = err.Error(), "no_release"
+	case errors.Is(err, update.ErrRepoUnreachable):
+		info.Error, info.ErrorCode = err.Error(), "repo_unreachable"
 	case errors.Is(err, update.ErrRateLimited):
 		info.Error, info.ErrorCode = err.Error(), "rate_limited"
 	case err != nil:
@@ -232,6 +234,8 @@ func writeUpdateError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, update.ErrNoRelease):
 		status, code = http.StatusNotFound, "no_release"
+	case errors.Is(err, update.ErrRepoUnreachable):
+		status, code = http.StatusNotFound, "repo_unreachable"
 	case errors.Is(err, update.ErrRateLimited):
 		status, code = http.StatusTooManyRequests, "rate_limited"
 	case errors.Is(err, update.ErrNoPackage):
