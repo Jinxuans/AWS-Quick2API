@@ -69,7 +69,7 @@ func TestBudgetToEffortAndCatalogLookup(t *testing.T) {
 		t.Fatalf("BudgetToEffort(64000)=%q, want max", got)
 	}
 	spec, ok := LookupCatalog("quick-smart")
-	if !ok || spec.AgentMode != "smart" || spec.ContextWindow != 1000000 || !spec.SupportsReasoning {
+	if !ok || spec.AgentMode != "smart" || !spec.SupportsReasoning {
 		t.Fatalf("unexpected catalog spec: %+v ok=%v", spec, ok)
 	}
 }

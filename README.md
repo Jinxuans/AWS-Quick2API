@@ -72,11 +72,13 @@
 
 | 模型 ID | 上游 `agent_mode` | `thinking_effort` 上限（默认 `off`） | 上下文窗口 | 最大输出 |
 | :--- | :--- | :--- | :---: | :---: |
-| `quick-fast` | `fast` | `high` | 1,000,000 | 64,000 |
-| `quick-balanced` | `balanced` | `high` | 1,000,000 | 64,000 |
-| `quick-smart` | `smart` | `max` | 1,000,000 | 64,000 |
+| `quick-fast` | `fast` | `high` | 900,000 | 64,000 |
+| `quick-balanced` | `balanced` | `high` | 900,000 | 64,000 |
+| `quick-smart` | `smart` | `max` | 900,000 | 64,000 |
 
 三个档位都支持图像、工具调用和思考。`/v1/models` 的每一项用 `max_reasoning_effort` 标出这个上限，超过的 `reasoning_effort` 按上限运行。
+
+上下文窗口报得比 Quick 的实际上限低。实测 `quick-fast` 的上限约 100 万 token，含 Quick 自己约 5.8 万的提示词；导入超过上限的对话时，Quick 不报错，而是把整段对话换成一份摘要照常回答，细节会丢失。按这个窗口压缩的客户端会赶在 Quick 摘要之前压缩；在客户端里自己配置窗口的（如 pi 的 `models.json`），也不要超过 900,000。
 
 ### 思考强度
 

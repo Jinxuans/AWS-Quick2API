@@ -18,6 +18,13 @@ type ModelSpec struct {
 // effortRank orders Quick's thinking_effort values.
 var effortRank = map[string]int{"off": 0, "low": 1, "medium": 2, "high": 3, "max": 4}
 
+// contextWindow is the context window every tier reports, below Quick's real
+// limit: about 1,000,000 tokens with Quick's own ~58,000-token prompt
+// included, past which Quick answers from a summary of the conversation
+// instead of failing. A client that compacts at its context window then
+// compacts before Quick summarizes.
+const contextWindow = 900000
+
 // Catalog lists the Quick tiers. IDs name the tier, not the Claude model
 // behind it, so they stay correct when Quick swaps the underlying model.
 var Catalog = []ModelSpec{
@@ -32,7 +39,7 @@ func tier(id, mode, maxEffort string) ModelSpec {
 		AgentMode:         mode,
 		MaxEffort:         maxEffort,
 		OwnedBy:           "amazon-quick",
-		ContextWindow:     1000000,
+		ContextWindow:     contextWindow,
 		MaxOutputTokens:   64000,
 		SupportsImages:    true,
 		SupportsToolCall:  true,

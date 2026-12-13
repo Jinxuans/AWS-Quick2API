@@ -16,6 +16,7 @@ import (
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
 	"quick2api/internal/config"
+	"quick2api/internal/models"
 	"quick2api/internal/quick"
 	"quick2api/internal/telemetry"
 )
@@ -105,7 +106,7 @@ func TestServerAuthModelsAndHealth(t *testing.T) {
 	if len(list.Data) != 3 || list.Data[0].ID != "quick-fast" || list.Data[1].ID != "quick-balanced" || list.Data[2].ID != "quick-smart" {
 		t.Fatalf("expected the 3 tier IDs, got %+v", list.Data)
 	}
-	if list.Data[0].ContextLength != 1000000 || list.Data[0].MaxOutputTokens != 64000 || !list.Data[0].SupportsToolCall {
+	if list.Data[0].ContextLength != models.Catalog[0].ContextWindow || list.Data[0].MaxOutputTokens != 64000 || !list.Data[0].SupportsToolCall {
 		t.Fatalf("expected rich model metadata, got %+v", list.Data[0])
 	}
 	// /v1/chat/completions with unsupported model -> 400.
