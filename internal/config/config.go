@@ -31,9 +31,11 @@ const AdminUsername = "root"
 var localeRe = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
 
 // Config holds runtime settings for quick2api, read from a YAML file. It
-// carries only what depends on the deployment (addresses, keys, the pool's
-// size, what to log); how the gateway behaves is fixed, and the keys that
-// used to tune it are retired (retired.go).
+// carries what depends on the deployment (addresses, keys, the pool's size,
+// what to log) and the few limits that trade prompt-cache writes against
+// waiting, whose right value depends on how the clients use the pool (the
+// session keys below); how the gateway otherwise behaves is fixed, and the
+// keys that used to tune it are retired (retired.go).
 type Config struct {
 	ListenAddrs []string `yaml:"listen_addrs"`
 	// TLSCertFile and TLSKeyFile serve every listen address over HTTPS when
@@ -70,6 +72,13 @@ type Config struct {
 	UserTimezone string `yaml:"user_timezone"`
 	// MaxConcurrentTurn caps the turns running against Quick at once.
 	MaxConcurrentTurn int `yaml:"max_concurrent_turns"`
+	// OrphanGraceSec is how long a session waiting for tool results is kept
+	// after another request of the same customer shows its conversation went
+	// on without them, in seconds. Parallel sub-agents sharing a history look
+	// like that to each other, and retiring a session re-imports its history
+	// into a new cloud session (a prompt-cache write of the whole history).
+	// 0 retires such a session at once.
+	OrphanGraceSec int `yaml:"orphan_grace_sec"`
 	// BillingMode is how a request is billed to its API key and reported to
 	// the client: BillingUpstream with the usage Quick reports, BillingLocal
 	// with the gateway's own count of what the client sent. A key's policy
@@ -98,6 +107,9 @@ type Config struct {
 // ContentRetentionDays is how long recorded conversation text is kept, or
 // less when log_retention_days is shorter.
 const ContentRetentionDays = 3
+
+// DefaultOrphanGraceSec is the default of orphan_grace_sec.
+const DefaultOrphanGraceSec = 90
 
 // The billing modes of billing_mode and of a key's policy.
 const (
@@ -130,6 +142,7 @@ func Default() Config {
 		UserLocale:        "en-US",
 		UserTimezone:      "UTC",
 		MaxConcurrentTurn: 200,
+		OrphanGraceSec:    DefaultOrphanGraceSec,
 		BillingMode:       BillingUpstream,
 		LogRetentionDays:  14,
 		RequestLogContent: ContentOff,
@@ -201,6 +214,9 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.MaxConcurrentTurn <= 0 {
 		cfg.MaxConcurrentTurn = 200
+	}
+	if cfg.OrphanGraceSec < 0 {
+		return cfg, fmt.Errorf("orphan_grace_sec must be 0 or more, got %d", cfg.OrphanGraceSec)
 	}
 	if cfg.BillingMode, err = NormalizeBillingMode(cfg.BillingMode); err != nil {
 		return cfg, err

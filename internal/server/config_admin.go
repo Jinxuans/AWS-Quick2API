@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"quick2api/internal/config"
 )
@@ -68,6 +69,13 @@ func (s *Server) setConcurrency(n int) {
 	}
 	sem := make(chan struct{}, n)
 	s.sem.Store(&sem)
+}
+
+// setOrphanGrace gives the session manager the orphan_grace_sec setting.
+func (s *Server) setOrphanGrace(sec int) {
+	if s.manager != nil {
+		s.manager.SetOrphanGrace(time.Duration(sec) * time.Second)
+	}
 }
 
 // readConfigFile returns the file and its hash; a missing file reads empty.
@@ -168,6 +176,8 @@ func (s *Server) applyConfig(next config.Config) []string {
 		case "max_concurrent_turns":
 			// Turns holding the old semaphore finish on it.
 			s.setConcurrency(next.MaxConcurrentTurn)
+		case "orphan_grace_sec":
+			s.setOrphanGrace(next.OrphanGraceSec)
 		case "log_retention_days":
 			s.convlog.SetRetention(next.LogRetention(), next.ContentRetention())
 		case "proxy_url":

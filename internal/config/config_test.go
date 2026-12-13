@@ -26,6 +26,24 @@ func clearRetiredEnv(t *testing.T) {
 	}
 }
 
+// orphan_grace_sec defaults to 90, 0 is a real setting (retire at once), and
+// a negative one is refused at the start instead of read as something else.
+func TestOrphanGraceSec(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	for body, want := range map[string]int{"": 90, "orphan_grace_sec: 0\n": 0, "orphan_grace_sec: 300\n": 300} {
+		cfg, err := Parse([]byte(body), "test")
+		if err != nil || cfg.OrphanGraceSec != want {
+			t.Errorf("%q: orphan_grace_sec = %d, err %v, want %d", body, cfg.OrphanGraceSec, err, want)
+		}
+	}
+	if _, err := Parse([]byte("orphan_grace_sec: -1\n"), "test"); err == nil || !strings.Contains(err.Error(), "orphan_grace_sec") {
+		t.Errorf("a negative orphan_grace_sec must be refused, got %v", err)
+	}
+	if DefaultComment("orphan_grace_sec") == "" {
+		t.Error("orphan_grace_sec has no console description")
+	}
+}
+
 func TestLoadYAMLWithComments(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	path := writeConfig(t, `# gateway settings

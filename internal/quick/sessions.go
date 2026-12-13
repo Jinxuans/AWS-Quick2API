@@ -36,12 +36,16 @@ type sessionEntry struct {
 // made them; asked is the length of the history they were made for, and base
 // and replied are that history's account-free chat.Chain keys without its
 // last message and with the reply that made the calls (retireOrphans).
+// deferred is set once retireOrphans kept the session within its grace, so
+// the log says so once, not on every request that shows the same thing; it
+// is guarded by Manager.sessionsMu.
 type toolWait struct {
 	calls         string
 	ids           []string
 	customer      string
 	asked         int
 	base, replied string
+	deferred      bool
 }
 
 // waiting reports a session waiting for tool results.
@@ -63,16 +67,23 @@ func (w *toolWait) compactedBy(messages []chat.Message, chain []string) bool {
 	return len(messages) < w.asked+2 || chain[w.asked-1] != w.base
 }
 
-// orphanedBy reports that a request of the customer, named by the
-// account-free chat.Chain of its history, shows the calls will never be
-// answered (retireOrphans). Another customer's history says nothing about
-// this conversation, however alike they are.
-func (w *toolWait) orphanedBy(customer string, chain []string) bool {
-	if customer != w.customer {
-		return false
-	}
-	n := len(chain) - 1
-	return n > w.asked && chain[w.asked+1] == w.replied || w.asked > 1 && n >= w.asked && chain[w.asked-1] == w.base
+// answeredBy reports that a request of the customer, named by the
+// account-free chat.Chain of its history, carries the reply that made the
+// calls and goes on past it: the results went to another session or account,
+// and this session will never get them (retireOrphans). Another customer's
+// history says nothing about this conversation, however alike they are.
+func (w *toolWait) answeredBy(customer string, chain []string) bool {
+	return customer == w.customer && len(chain)-1 > w.asked && chain[w.asked+1] == w.replied
+}
+
+// divergedBy reports that a request of the customer repeats or replaces the
+// message the calls were made for, after the same earlier history. That is a
+// resent or edited message, whose old branch never gets its results, but also
+// a parallel sibling of this conversation, whose results are still on their
+// way: the request cannot tell them apart, so retireOrphans gives the session
+// its grace before it retires it.
+func (w *toolWait) divergedBy(customer string, chain []string) bool {
+	return customer == w.customer && w.asked > 1 && len(chain)-1 >= w.asked && chain[w.asked-1] == w.base
 }
 
 // canonicalToolIDs names tool ids as chat.ToolID does, sorted: the same calls
@@ -107,6 +118,28 @@ func pendingSignature(identity string, req TurnRequest, tools string, calls []st
 // leave its root behind.
 func (e *sessionEntry) resumable() bool {
 	return !e.waiting() && !e.oneShot && e.conv.thread != "" && !e.conv.branched()
+}
+
+// defaultOrphanGrace is how long a session waiting for tool results is kept
+// after a request shows its conversation went on without them. Parallel
+// sub-agents of one client send requests with one history, and each one's
+// next request, carrying its own tool results, looks like that to the
+// sessions of the others (production 2026-12-14: one conversation re-imported
+// 534k tokens of history nine times in nine minutes, four of them after
+// siblings retired each other's sessions). A session whose results never
+// come is retired once the grace passes, at the next such request.
+const defaultOrphanGrace = 90 * time.Second
+
+// SetOrphanGrace sets how long a session waiting for tool results survives a
+// request showing its conversation went on without them; <= 0 retires it at
+// once.
+func (m *Manager) SetOrphanGrace(grace time.Duration) {
+	m.orphanGrace.Store(int64(max(grace, 0)))
+}
+
+// OrphanGrace reports how long a waiting session survives such a request.
+func (m *Manager) OrphanGrace() time.Duration {
+	return time.Duration(m.orphanGrace.Load())
 }
 
 // SetSessionTTL configures how long an idle cloud conversation is kept for
@@ -379,6 +412,14 @@ func importableHistory(messages []chat.Message, last chat.Message) []chat.Messag
 // day). A repeated first message alone says nothing: other conversations
 // start the same way, and so may another customer's whole short history.
 // Recaps are side requests and never call it.
+//
+// A session whose calls the request answers elsewhere (answeredBy) is retired
+// at once: its results are gone. One the request only diverges from
+// (divergedBy) is retired once it has waited longer than the orphan grace
+// (SetOrphanGrace). Sub-agents of one client run in parallel on one history,
+// and the request carrying one's results looks, to the sessions of the
+// others, like their conversation going on without them; within the grace
+// they stay, and their own results find them (takePending, takeSession).
 func (m *Manager) retireOrphans(req TurnRequest, messages []chat.Message) {
 	if req.Recap {
 		return
@@ -398,23 +439,44 @@ func (m *Manager) retireOrphans(req TurnRequest, messages []chat.Message) {
 	// Hashed outside the lock: a long history takes a while.
 	chain := chat.Chain("", req.AgentMode, req.System, messages)
 	type orphan struct {
-		key   string
-		entry *sessionEntry
+		key    string
+		entry  *sessionEntry
+		waited time.Duration
 	}
-	var orphans []orphan
+	var orphans, kept []orphan
+	grace := m.OrphanGrace()
 	m.sessionsMu.Lock()
+	now := time.Now()
 	for key, entry := range m.sessions {
-		if entry.waiting() && entry.wait.orphanedBy(req.Customer, chain) {
-			delete(m.sessions, key)
-			orphans = append(orphans, orphan{key, entry})
+		if !entry.waiting() {
+			continue
 		}
+		answered := entry.wait.answeredBy(req.Customer, chain)
+		if !answered && !entry.wait.divergedBy(req.Customer, chain) {
+			continue
+		}
+		waited := now.Sub(entry.lastUsed)
+		if !answered && waited < grace {
+			if !entry.wait.deferred {
+				entry.wait.deferred = true
+				kept = append(kept, orphan{key, entry, waited})
+			}
+			continue
+		}
+		delete(m.sessions, key)
+		orphans = append(orphans, orphan{key, entry, waited})
 	}
 	if len(orphans) > 0 {
 		m.kickState()
 	}
 	m.sessionsMu.Unlock()
+	for _, o := range kept {
+		log.Printf("[quick-ws] keeping %s: its conversation went on without its tool results, but it has waited %s of the %s grace",
+			o.entry.conv.logTag(), o.waited.Round(time.Millisecond), grace)
+	}
 	for _, o := range orphans {
-		log.Printf("[quick-ws] retiring %s: its conversation went on without its tool results", o.entry.conv.logTag())
+		log.Printf("[quick-ws] retiring %s: its conversation went on without its tool results (waited %s)",
+			o.entry.conv.logTag(), o.waited.Round(time.Millisecond))
 		m.retire(o.entry, o.key, "moved_on")
 	}
 }

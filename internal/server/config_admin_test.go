@@ -96,6 +96,26 @@ func configField(view map[string]any, key string) map[string]any {
 	return nil
 }
 
+// orphan_grace_sec reaches the session manager at start and on a console
+// save, without a restart.
+func TestConfigEditAppliesOrphanGrace(t *testing.T) {
+	srv, _ := newConfigServer(t)
+	if got := srv.manager.OrphanGrace(); got != 90*time.Second {
+		t.Fatalf("grace at start %s, want the 90s default", got)
+	}
+	cookie := adminCookie(t, srv)
+	hash := configHash(t, srv, cookie)
+	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"orphan_grace_sec": 12},
+	})
+	if got, _ := change["applied"].([]any); code != http.StatusOK || len(got) != 1 || got[0] != "orphan_grace_sec" {
+		t.Fatalf("PUT: %d %v", code, change)
+	}
+	if got := srv.manager.OrphanGrace(); got != 12*time.Second {
+		t.Fatalf("grace after the save %s, want 12s", got)
+	}
+}
+
 // A saved setting runs at once when it can; one only a restart applies is
 // written and reported, while the process keeps the value it runs with.
 func TestConfigEditAppliesAtOnceOrWaitsForRestart(t *testing.T) {

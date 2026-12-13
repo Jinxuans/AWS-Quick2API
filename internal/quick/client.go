@@ -336,6 +336,10 @@ type Manager struct {
 	// pendingRetire is how long a session waits for tool results before its
 	// connection may be needed elsewhere (slots.go); 0 never.
 	pendingRetire atomic.Int64 // time.Duration
+	// orphanGrace is how long a session waiting for tool results is kept
+	// after another request shows its conversation went on without them
+	// (retireOrphans); 0 retires it at once.
+	orphanGrace atomic.Int64 // time.Duration
 
 	// dormantMu guards cloud sessions kept without a socket (dormant.go) and
 	// sessions waiting for a session_delete.
@@ -415,6 +419,7 @@ func NewManager(store *auth.Store, proxyURL string, debug bool) (*Manager, error
 	m.proxyURL.Store(strings.TrimSpace(proxyURL))
 	m.debug.Store(debug)
 	m.pendingRetire.Store(int64(defaultPendingRetire))
+	m.orphanGrace.Store(int64(defaultOrphanGrace))
 	go m.janitor()
 	return m, nil
 }

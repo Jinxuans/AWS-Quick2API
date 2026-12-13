@@ -120,11 +120,13 @@ func TestYoungWaitingSessionKeepsItsConnection(t *testing.T) {
 	}
 }
 
-// A session waiting for tool results is retired at once, whatever its age,
-// when a request shows its conversation went on without them: the client sent
-// the request that made the calls again, replaced its message, or went on
-// past the calls elsewhere. A request that only repeats a first message may
-// be another conversation's and leaves the session alone.
+// A session waiting for tool results is retired when a request shows its
+// conversation went on without them: at once when the request carries the
+// calls' own reply and goes on past it (their results went elsewhere), and
+// once it has waited past the orphan grace when the client sent the request
+// that made the calls again or replaced its message, which a parallel sibling
+// looks like too. A request that only repeats a first message may be another
+// conversation's and leaves the session alone.
 func TestWaitingSessionRetiredWhenItsConversationMovesOn(t *testing.T) {
 	asked := []chat.Message{userText("hello"), assistantText("ok"), userText("please read a.go")}
 	for name, next := range map[string][]chat.Message{
@@ -136,6 +138,11 @@ func TestWaitingSessionRetiredWhenItsConversationMovesOn(t *testing.T) {
 			gateway, manager := orphanGateway(t, oneAccount(t))
 			pendingTurn(t, manager, gateway, toolTurn(asked[:1], nil))
 			waiting, _ := pendingTurn(t, manager, gateway, toolTurn(asked, readTools))
+			if name != "went on" {
+				// Resent and replaced messages are what a sibling looks like:
+				// the session must have waited past the grace.
+				ageWaiting(t, manager, waiting.Thread, 2*manager.OrphanGrace())
+			}
 			if route, _ := pendingTurn(t, manager, gateway, toolTurn(next, readTools)); route.Thread == waiting.Thread {
 				t.Fatalf("route %+v: the request must not run on the waiting session", route)
 			}
@@ -146,6 +153,7 @@ func TestWaitingSessionRetiredWhenItsConversationMovesOn(t *testing.T) {
 	gateway, manager := orphanGateway(t, oneAccount(t))
 	first := []chat.Message{userText("please read a.go")}
 	waiting, _ := pendingTurn(t, manager, gateway, toolTurn(first, readTools))
+	ageWaiting(t, manager, waiting.Thread, 2*manager.OrphanGrace())
 	pendingTurn(t, manager, gateway, toolTurn(first, readTools))
 	if !pooledThread(manager, waiting.Thread) {
 		t.Fatal("a repeated first message must not retire the waiting session")
@@ -169,6 +177,7 @@ func TestWaitingSessionRetiredOnlyForItsCustomer(t *testing.T) {
 	}
 	turn("k1", asked[:1], nil)
 	waiting := turn("k1", asked, readTools)
+	ageWaiting(t, manager, waiting.Thread, 2*manager.OrphanGrace())
 	if route := turn("k2", replaced, readTools); route.Thread == waiting.Thread || !pooledThread(manager, waiting.Thread) {
 		t.Fatalf("route %+v: another customer's request must leave the waiting session alone", route)
 	}

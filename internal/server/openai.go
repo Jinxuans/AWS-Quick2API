@@ -140,6 +140,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.update.restart = make(chan struct{})
 	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
 	s.setConcurrency(cfg.MaxConcurrentTurn)
+	s.setOrphanGrace(cfg.OrphanGraceSec)
 	store.SetQuotaObserver(s.observeQuota)
 	s.served.onMismatch = func(key, message string, details map[string]any) {
 		s.alerts.NotifyKeyed(key, "served_model_changed", "warning", message, details)
