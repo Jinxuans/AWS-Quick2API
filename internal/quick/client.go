@@ -340,6 +340,12 @@ type Manager struct {
 	// after another request shows its conversation went on without them
 	// (retireOrphans); 0 retires it at once.
 	orphanGrace atomic.Int64 // time.Duration
+	// affinityWait is how long a request whose dormant session sits on a
+	// full account waits for a connection of it before moving to another
+	// account, when its history has at least affinityMinTokens estimated
+	// tokens (affinity.go); 0 never waits.
+	affinityWait      atomic.Int64 // time.Duration
+	affinityMinTokens atomic.Int64
 
 	// dormantMu guards cloud sessions kept without a socket (dormant.go) and
 	// sessions waiting for a session_delete.
@@ -420,6 +426,7 @@ func NewManager(store *auth.Store, proxyURL string, debug bool) (*Manager, error
 	m.debug.Store(debug)
 	m.pendingRetire.Store(int64(defaultPendingRetire))
 	m.orphanGrace.Store(int64(defaultOrphanGrace))
+	m.SetAffinityWait(defaultAffinityWait, defaultAffinityMinTokens)
 	go m.janitor()
 	return m, nil
 }

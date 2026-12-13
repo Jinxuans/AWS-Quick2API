@@ -44,6 +44,31 @@ func TestOrphanGraceSec(t *testing.T) {
 	}
 }
 
+// affinity_wait_sec and affinity_wait_min_tokens default to 5 and 50000, 0 is
+// a real setting (never wait; wait for any history), and a negative one is
+// refused.
+func TestAffinityWaitKeys(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	cfg, err := Parse(nil, "test")
+	if err != nil || cfg.AffinityWaitSec != 5 || cfg.AffinityWaitMinTokens != 50000 {
+		t.Fatalf("defaults: wait %d, min tokens %d, err %v", cfg.AffinityWaitSec, cfg.AffinityWaitMinTokens, err)
+	}
+	cfg, err = Parse([]byte("affinity_wait_sec: 0\naffinity_wait_min_tokens: 0\n"), "test")
+	if err != nil || cfg.AffinityWaitSec != 0 || cfg.AffinityWaitMinTokens != 0 {
+		t.Fatalf("zeros: wait %d, min tokens %d, err %v", cfg.AffinityWaitSec, cfg.AffinityWaitMinTokens, err)
+	}
+	for _, body := range []string{"affinity_wait_sec: -1\n", "affinity_wait_min_tokens: -1\n"} {
+		if _, err := Parse([]byte(body), "test"); err == nil || !strings.Contains(err.Error(), "affinity_wait") {
+			t.Errorf("%q must be refused, got %v", body, err)
+		}
+	}
+	for _, key := range []string{"affinity_wait_sec", "affinity_wait_min_tokens"} {
+		if DefaultComment(key) == "" {
+			t.Errorf("%s has no console description", key)
+		}
+	}
+}
+
 func TestLoadYAMLWithComments(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	path := writeConfig(t, `# gateway settings

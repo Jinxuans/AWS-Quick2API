@@ -33,9 +33,10 @@ var localeRe = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
 // Config holds runtime settings for quick2api, read from a YAML file. It
 // carries what depends on the deployment (addresses, keys, the pool's size,
 // what to log) and the few limits that trade prompt-cache writes against
-// waiting, whose right value depends on how the clients use the pool (the
-// session keys below); how the gateway otherwise behaves is fixed, and the
-// keys that used to tune it are retired (retired.go).
+// waiting, whose right value depends on how the clients use the pool
+// (orphan_grace_sec, affinity_wait_sec, affinity_wait_min_tokens); how the
+// gateway otherwise behaves is fixed, and the keys that used to tune it are
+// retired (retired.go).
 type Config struct {
 	ListenAddrs []string `yaml:"listen_addrs"`
 	// TLSCertFile and TLSKeyFile serve every listen address over HTTPS when
@@ -79,6 +80,13 @@ type Config struct {
 	// into a new cloud session (a prompt-cache write of the whole history).
 	// 0 retires such a session at once.
 	OrphanGraceSec int `yaml:"orphan_grace_sec"`
+	// AffinityWaitSec is how long, in seconds, a request whose conversation
+	// has a dormant session on an account with no free connection waits for
+	// one before moving to another account, which imports the whole history
+	// (a prompt-cache write of all of it). It waits only when the history has
+	// at least AffinityWaitMinTokens estimated tokens. 0 never waits.
+	AffinityWaitSec       int `yaml:"affinity_wait_sec"`
+	AffinityWaitMinTokens int `yaml:"affinity_wait_min_tokens"`
 	// BillingMode is how a request is billed to its API key and reported to
 	// the client: BillingUpstream with the usage Quick reports, BillingLocal
 	// with the gateway's own count of what the client sent. A key's policy
@@ -108,8 +116,13 @@ type Config struct {
 // less when log_retention_days is shorter.
 const ContentRetentionDays = 3
 
-// DefaultOrphanGraceSec is the default of orphan_grace_sec.
-const DefaultOrphanGraceSec = 90
+// The defaults of orphan_grace_sec, affinity_wait_sec and
+// affinity_wait_min_tokens.
+const (
+	DefaultOrphanGraceSec        = 90
+	DefaultAffinityWaitSec       = 5
+	DefaultAffinityWaitMinTokens = 50000
+)
 
 // The billing modes of billing_mode and of a key's policy.
 const (
@@ -137,17 +150,19 @@ func NormalizeBillingMode(mode string) (string, error) {
 // Default returns safe loopback-only defaults.
 func Default() Config {
 	return Config{
-		ListenAddrs:       []string{"127.0.0.1:18082"},
-		DataDir:           "data",
-		UserLocale:        "en-US",
-		UserTimezone:      "UTC",
-		MaxConcurrentTurn: 200,
-		OrphanGraceSec:    DefaultOrphanGraceSec,
-		BillingMode:       BillingUpstream,
-		LogRetentionDays:  14,
-		RequestLogContent: ContentOff,
-		TrustedProxies:    []string{"127.0.0.1/32", "::1/128"},
-		ClientIPHeader:    DefaultClientIPHeader,
+		ListenAddrs:           []string{"127.0.0.1:18082"},
+		DataDir:               "data",
+		UserLocale:            "en-US",
+		UserTimezone:          "UTC",
+		MaxConcurrentTurn:     200,
+		OrphanGraceSec:        DefaultOrphanGraceSec,
+		AffinityWaitSec:       DefaultAffinityWaitSec,
+		AffinityWaitMinTokens: DefaultAffinityWaitMinTokens,
+		BillingMode:           BillingUpstream,
+		LogRetentionDays:      14,
+		RequestLogContent:     ContentOff,
+		TrustedProxies:        []string{"127.0.0.1/32", "::1/128"},
+		ClientIPHeader:        DefaultClientIPHeader,
 	}
 }
 
@@ -215,8 +230,14 @@ func Parse(data []byte, name string) (Config, error) {
 	if cfg.MaxConcurrentTurn <= 0 {
 		cfg.MaxConcurrentTurn = 200
 	}
-	if cfg.OrphanGraceSec < 0 {
-		return cfg, fmt.Errorf("orphan_grace_sec must be 0 or more, got %d", cfg.OrphanGraceSec)
+	for key, value := range map[string]int{
+		"orphan_grace_sec":         cfg.OrphanGraceSec,
+		"affinity_wait_sec":        cfg.AffinityWaitSec,
+		"affinity_wait_min_tokens": cfg.AffinityWaitMinTokens,
+	} {
+		if value < 0 {
+			return cfg, fmt.Errorf("%s must be 0 or more, got %d", key, value)
+		}
 	}
 	if cfg.BillingMode, err = NormalizeBillingMode(cfg.BillingMode); err != nil {
 		return cfg, err

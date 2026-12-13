@@ -116,6 +116,26 @@ func TestConfigEditAppliesOrphanGrace(t *testing.T) {
 	}
 }
 
+// affinity_wait_sec and affinity_wait_min_tokens reach the session manager at
+// start and on a console save, without a restart.
+func TestConfigEditAppliesAffinityWait(t *testing.T) {
+	srv, _ := newConfigServer(t)
+	if wait, tokens := srv.manager.AffinityWait(); wait != 5*time.Second || tokens != 50000 {
+		t.Fatalf("affinity wait at start %s / %d tokens, want the 5s / 50000 defaults", wait, tokens)
+	}
+	cookie := adminCookie(t, srv)
+	hash := configHash(t, srv, cookie)
+	code, change := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"affinity_wait_sec": 9, "affinity_wait_min_tokens": 1234},
+	})
+	if got, _ := change["applied"].([]any); code != http.StatusOK || len(got) != 2 {
+		t.Fatalf("PUT: %d %v", code, change)
+	}
+	if wait, tokens := srv.manager.AffinityWait(); wait != 9*time.Second || tokens != 1234 {
+		t.Fatalf("affinity wait after the save %s / %d tokens, want 9s / 1234", wait, tokens)
+	}
+}
+
 // A saved setting runs at once when it can; one only a restart applies is
 // written and reported, while the process keeps the value it runs with.
 func TestConfigEditAppliesAtOnceOrWaitsForRestart(t *testing.T) {

@@ -71,6 +71,14 @@ func (s *Server) setConcurrency(n int) {
 	s.sem.Store(&sem)
 }
 
+// setAffinityWait gives the session manager the affinity_wait_sec and
+// affinity_wait_min_tokens settings.
+func (s *Server) setAffinityWait(cfg config.Config) {
+	if s.manager != nil {
+		s.manager.SetAffinityWait(time.Duration(cfg.AffinityWaitSec)*time.Second, cfg.AffinityWaitMinTokens)
+	}
+}
+
 // setOrphanGrace gives the session manager the orphan_grace_sec setting.
 func (s *Server) setOrphanGrace(sec int) {
 	if s.manager != nil {
@@ -178,6 +186,8 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.setConcurrency(next.MaxConcurrentTurn)
 		case "orphan_grace_sec":
 			s.setOrphanGrace(next.OrphanGraceSec)
+		case "affinity_wait_sec", "affinity_wait_min_tokens":
+			s.setAffinityWait(next)
 		case "log_retention_days":
 			s.convlog.SetRetention(next.LogRetention(), next.ContentRetention())
 		case "proxy_url":

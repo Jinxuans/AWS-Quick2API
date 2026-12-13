@@ -299,6 +299,13 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		return m.reuseSession(ctx, found, req, stickKey, route)
 	}
 
+	// A dormant session needs a connection of its account to resume. For a
+	// long history the request waits a few seconds for one rather than move
+	// to another account and import everything again.
+	if waitRoute, err := m.awaitAffinitySlot(ctx, acct, req, key, messages); err != nil {
+		return nil, waitRoute, err
+	}
+
 	if rec := m.takeDormant(key, acct.ID); rec != nil {
 		conv, route, err := m.reattach(ctx, acct, req, rec, stickKey)
 		if err == nil {
