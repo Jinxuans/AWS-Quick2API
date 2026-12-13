@@ -312,6 +312,8 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 - 实验（`device_pool`、`staging_mode`、`quick_system_prompt`、`prompt_affinity_sec`、`experiment_percent`）、`quota_weighting: stagger`、`quota_stop_percent` 和 `outpost_cleanup_dry_run` 已移除；请求日志不再记录 `cohort` 与 `staging_mode`。
 - 回复缓存与 `max_tokens` 截断总是开启，以前默认关闭。
 - 空闲会话保持连接 10 分钟，以前默认 5 分钟（`session_ttl_sec: 300`）。
+- `/v1/models` 报的上下文窗口从 1,000,000 改为 900,000，见「支持的模型与推理控制」。
+- 回复被停止词或输出上限截断、而 Quick 一次用量都没报时，输入也按 `count_tokens` 的估算计费，以前只计估算的输出。
 - `/metrics` 只接受管理 Key 或控制台登录，原来的 `metrics_token` 不再有效。
 - `max_concurrent_turns` 的默认值从 8 改为 200。
 - 告警的消息格式按 Webhook 地址识别，`alert_webhook_format` 不再有效。
