@@ -52,7 +52,7 @@ func estimateOutputTokens(bytes int) int {
 
 // withUnreportedOutput bills output that reached the client but that Quick's
 // last usage report does not cover: what it reported plus an estimate of the
-// bytes since, which is how a reply cut by its request is billed.
+// bytes since.
 func withUnreportedOutput(lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
 	if unreported <= 0 {
 		return lastUsage
@@ -67,11 +67,13 @@ func withUnreportedOutput(lastUsage *quick.TurnUsage, unreported int) *quick.Tur
 	return &usage
 }
 
-// clientGoneUsage is what a request the client cancelled is billed. What Quick
-// reported stays, plus an estimate of the reply text it did not cover. When it
-// reported nothing at all the prompt is estimated too: the input was sent and
-// part of the reply reached the client, so neither is free.
-func clientGoneUsage(request chat.Request, lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
+// stoppedUsage is what a reply stopped before Quick reported all of its usage
+// is billed: one cut at a stop sequence or at the request's output limit, or
+// one the client left. What Quick reported stays, plus an estimate of the
+// reply text it did not cover. When it reported nothing at all the prompt is
+// estimated too: the input was sent and part of the reply reached the client,
+// so neither is free.
+func stoppedUsage(request chat.Request, lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
 	if lastUsage != nil {
 		return withUnreportedOutput(lastUsage, unreported)
 	}
@@ -286,7 +288,7 @@ func (s *Server) pumpTurn(
 					// on the account. 499 is the de facto "client closed" status.
 					// The reply it read and the prompt it sent are still billed.
 					return retryDirective{status: code, httpStatus: 499, errMsg: event.ErrorMsg,
-						usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
+						usage: stoppedUsage(request, lastUsage, unreported), toolCalls: tools}
 				}
 				if code == "context_overflow" {
 					code = "context_length_exceeded"
@@ -365,12 +367,12 @@ finalize:
 			reason = "length"
 		}
 		// The turn was cancelled before Quick reported the usage of the
-		// model call the stop cut short: without an estimate its output would
-		// count as zero tokens in the response, the request log and the key's
-		// charge. What Quick did report, a staged prompt's parts included,
-		// stays; only the output is estimated here.
+		// model call the stop cut short: without an estimate its output, and
+		// its prompt when Quick reported nothing at all, would count as zero
+		// tokens in the response, the request log and the key's charge. What
+		// Quick did report, a staged prompt's parts included, stays.
 		if unreported > 0 {
-			lastUsage = withUnreportedOutput(lastUsage, unreported)
+			lastUsage = stoppedUsage(request, lastUsage, unreported)
 			sink.Usage(bill.usage(lastUsage))
 		}
 		if named, ok := sink.(stopSequenceSink); ok && hitStop {
@@ -390,7 +392,7 @@ finalize:
 			return retryDirective{status: "server_restarting", httpStatus: http.StatusServiceUnavailable, errMsg: raw, usage: lastUsage, toolCalls: tools}
 		case errors.Is(ctx.Err(), context.Canceled):
 			return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(),
-				usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
+				usage: stoppedUsage(request, lastUsage, unreported), toolCalls: tools}
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			const raw = "Quick cloud reply did not finish within the request timeout"
 			sink.Fail(http.StatusGatewayTimeout, "request_timeout", clientErrorText("request_timeout", req))
@@ -426,7 +428,7 @@ finalize:
 		// stream, so the status is decided here: a departed client is always
 		// client_gone 499, never an ok 200 for a reply nobody read whole.
 		return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(),
-			usage: clientGoneUsage(request, lastUsage, unreported), toolCalls: tools}
+			usage: stoppedUsage(request, lastUsage, unreported), toolCalls: tools}
 	}
 	sink.Finish(reason)
 	s.store.NoteSuccess(acct.ID)

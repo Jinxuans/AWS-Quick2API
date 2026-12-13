@@ -57,6 +57,51 @@ func TestMessagesJSONStopSequenceReportsSequenceAndUsage(t *testing.T) {
 	}
 }
 
+// A reply cut before Quick reported any usage, at a stop sequence or at the
+// request's output limit, bills its prompt too, estimated the way
+// count_tokens estimates it, next to the output estimated from the text
+// received: neither half of a cut reply is free.
+func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
+	request := chat.Request{System: "You count.", Messages: []chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "Count to six, please."}}}}}
+	input := estimateRequestTokens(request)
+	for _, c := range []struct {
+		name      string
+		stops     []string
+		maxTokens int
+		finish    string
+		received  string // the reply text read before the cut
+	}{
+		{"stop sequence", []string{"5"}, 0, "stop_sequence", "1, 2, 3, 4, 5, 6"},
+		{"max_tokens", nil, 2, "length", "1, 2, 3, 4, "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			_, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w := httptest.NewRecorder()
+			dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_4", auth.Account{ID: "t1"}, request, c.stops, c.maxTokens, stopSequenceEvents(), false, false, false, false,
+				newMessagesJSONSink(w, "msg_4", "quick-fast", false), nil, nil)
+			output := estimateOutputTokens(len(c.received))
+			want := quick.TurnUsage{InputTokens: input, OutputTokens: output, TotalTokens: input + output}
+			if dir.finish != c.finish || dir.usage == nil || *dir.usage != want {
+				t.Fatalf("usage = %+v (finish %q), want %+v (finish %q)", dir.usage, dir.finish, want, c.finish)
+			}
+			var body struct {
+				Usage struct {
+					InputTokens  int `json:"input_tokens"`
+					OutputTokens int `json:"output_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Usage.InputTokens != input || body.Usage.OutputTokens != output {
+				t.Fatalf("the client was told %+v, want input %d and output %d: %s", body.Usage, input, output, w.Body.String())
+			}
+		})
+	}
+}
+
 // Quick reported a model call before the one the stop sequence cut short (it
 // ran one of its own tools in between): that usage stays, and only the cut
 // call's output is estimated, from the text since the last report.
