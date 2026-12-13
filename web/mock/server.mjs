@@ -334,6 +334,7 @@ const configFields = [
   { key: "listen_addrs", type: "list", value: [":18082"], apply: "restart", in_file: true, comment: "监听地址，修改后需要重启。" },
   { key: "debug", type: "bool", value: false, apply: "hot", in_file: true, comment: "输出调试日志。" },
   { key: "max_concurrent_turns", type: "int", value: 64, apply: "hot", in_file: true, comment: "同时处理的对话轮数上限。" },
+  { key: "billing_mode", type: "string", value: "upstream", apply: "hot", in_file: true, comment: "计费方式：upstream 用上游用量，local 用网关自己数的客户端请求。" },
   { key: "proxy_url", type: "string", value: "", apply: "hot", in_file: false, comment: "全局出口代理。" },
   { key: "user_locale", type: "string", value: "zh-CN", apply: "new_sessions", in_file: true, comment: "新会话使用的语言。" },
   { key: "request_log_content", type: "string", value: "errors", apply: "hot", in_file: true, comment: "请求正文记录模式：off、errors、all。" },

@@ -323,7 +323,7 @@ func TestPumpTurnReportsDepartedClientNotEmptyStream(t *testing.T) {
 	close(events)
 	w := httptest.NewRecorder()
 	dir := srv.pumpTurn(ctx, cancel, "openai_chat", "chatcmpl-gone", auth.Account{ID: "t1"}, chat.Request{}, nil, 0, events, true, true, true, false,
-		newChatJSONSink(w, "chatcmpl-gone", 1700000000, "quick-opus-5.5"), nil)
+		newChatJSONSink(w, "chatcmpl-gone", 1700000000, "quick-opus-5.5"), nil, nil)
 	if dir.status != "client_gone" || dir.httpStatus != 499 || w.Body.Len() != 0 {
 		t.Fatalf("directive = %+v body=%q, want client_gone 499 and no response", dir, w.Body.String())
 	}
@@ -890,7 +890,7 @@ func (s *Server) serveSSE(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil)
+	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatStreamSink(newSSEWriter(w), id, created, model, includeUsage), nil, nil)
 }
 
 func (s *Server) serveNonStreaming(
@@ -906,5 +906,5 @@ func (s *Server) serveNonStreaming(
 	canRetryAuth bool,
 	canRotate bool,
 ) retryDirective {
-	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatJSONSink(w, id, created, model), nil)
+	return s.pumpTurn(context.Background(), cancel, "openai_chat", id, acct, chat.Request{}, stops, 0, events, canRetryStale, canRetryAuth, canRotate, false, newChatJSONSink(w, id, created, model), nil, nil)
 }

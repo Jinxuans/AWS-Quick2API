@@ -112,8 +112,14 @@ func TestUsageTotalAddsEachMessage(t *testing.T) {
 		total.endMessage()
 	}
 	total.add(secondCall)
-	if event := total.event(); !sameUsage(counts(*event.Usage), sumOf(parts[0], parts[1], secondCall)) || event.UsageMode != "single" {
+	event := total.event()
+	staged := event.Usage.StagedOutputTokens
+	event.Usage.StagedOutputTokens = 0
+	if !sameUsage(counts(*event.Usage), sumOf(parts[0], parts[1], secondCall)) || event.UsageMode != "single" {
 		t.Fatalf("usage %+v (%s), want each message added", *event.Usage, event.UsageMode)
+	}
+	if staged != parts[0].OutputTokens+parts[1].OutputTokens {
+		t.Fatalf("staged output = %d, want the parts' %d", staged, parts[0].OutputTokens+parts[1].OutputTokens)
 	}
 }
 

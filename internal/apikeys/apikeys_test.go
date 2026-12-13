@@ -163,6 +163,21 @@ func TestPolicyRejectsNegativeConcurrencyAndRPM(t *testing.T) {
 	}
 }
 
+// A key's billing mode is upstream, local or empty (the gateway's), stored
+// lowercase; anything else is refused.
+func TestPolicyBillingMode(t *testing.T) {
+	if err := (Policy{BillingMode: "free"}).Validate(); err == nil {
+		t.Fatal("billing_mode free was accepted")
+	}
+	s := NewMemory()
+	if err := s.SetPolicy("k", &Policy{BillingMode: " Local "}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.Lookup("k"); p == nil || p.BillingMode != "local" {
+		t.Fatalf("policy = %+v", p)
+	}
+}
+
 // Per-key daily usage survives a restart in the same file, and the window
 // keeps only the last 31 days.
 func TestUsageDaysPersistAndExpire(t *testing.T) {

@@ -232,6 +232,20 @@ func TestRetiredKeysAreNotLiveKeys(t *testing.T) {
 	}
 }
 
+// billing_mode takes upstream or local in any case and defaults to
+// upstream; any other value is refused rather than billed some other way.
+func TestBillingMode(t *testing.T) {
+	for raw, want := range map[string]string{"": BillingUpstream, "billing_mode: upstream\n": BillingUpstream, "billing_mode: Local\n": BillingLocal} {
+		cfg, err := Parse([]byte(raw), "test")
+		if err != nil || cfg.BillingMode != want {
+			t.Fatalf("%q: billing_mode = %q, %v; want %q", raw, cfg.BillingMode, err, want)
+		}
+	}
+	if _, err := Parse([]byte("billing_mode: free\n"), "test"); err == nil {
+		t.Fatal("billing_mode: free was accepted")
+	}
+}
+
 func TestLoadRejectsUnknownKey(t *testing.T) {
 	path := writeConfig(t, "debug: true\nmax_bodymb: 32\n")
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "max_bodymb") || !strings.Contains(err.Error(), "line 2") {

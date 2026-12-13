@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"quick2api/internal/config"
 	"quick2api/internal/tempfiles"
 )
 
@@ -46,6 +47,10 @@ type Policy struct {
 	// checked against the trusted-proxy-aware client address. Empty allows
 	// any address.
 	AllowedIPs []string `json:"allowed_ips,omitempty"`
+	// BillingMode bills the key's requests one way whatever the gateway's
+	// billing_mode says: config.BillingUpstream or config.BillingLocal.
+	// Empty follows the gateway's.
+	BillingMode string `json:"billing_mode,omitempty"`
 }
 
 // Usage is what a key has consumed.
@@ -450,6 +455,9 @@ func (p Policy) Validate() error {
 	if p.DailyRequests < 0 || p.TotalTokens < 0 || p.ExpiresAt < 0 || p.MaxConcurrent < 0 || p.RPM < 0 {
 		return errors.New("limits must not be negative")
 	}
+	if _, err := config.NormalizeBillingMode(p.BillingMode); err != nil {
+		return err
+	}
 	for _, m := range p.Models {
 		if strings.TrimSpace(m) == "" {
 			return errors.New("model patterns must not be empty")
@@ -493,6 +501,7 @@ func (s *Store) SetPolicy(key string, p *Policy) error {
 		for _, entry := range p.AllowedIPs {
 			clean.AllowedIPs = append(clean.AllowedIPs, strings.TrimSpace(entry))
 		}
+		clean.BillingMode, _ = config.NormalizeBillingMode(p.BillingMode)
 		p = &clean
 	}
 	id := ID(key)

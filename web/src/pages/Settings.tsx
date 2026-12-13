@@ -24,7 +24,7 @@ interface KeyUsageTotals {
   total_tokens?: number;
 }
 interface KeyLimits {
-  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[] } | null;
+  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string } | null;
   usage?: { day_requests?: number; requests?: number; tokens?: number };
   today?: KeyUsageTotals;
   month?: KeyUsageTotals;
@@ -70,6 +70,12 @@ const UPDATE_ERROR: Record<string, { label: string; hint: (u: UpdateInfo) => str
   rate_limited: { label: "请求太频繁", hint: () => "GitHub 暂时限制了请求次数，过几分钟再检查。" },
   check_failed: { label: "连不上 GitHub", hint: () => "检查服务器的网络，或在下面的配置项里设置 proxy_url。", raw: true },
 };
+/** The billing modes of billing_mode and of a key's limits. */
+const BILLING_MODES: [string, string][] = [
+  ["upstream", "上游用量"],
+  ["local", "本地计数"],
+];
+
 /** Shown in an empty text setting: what leaving it empty means. */
 const EMPTY_MEANS: Record<string, string> = {
   tls_cert_file: "留空不启用 HTTPS",
@@ -327,6 +333,13 @@ function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown;
           </select>
         );
       }
+      if (f.key === "billing_mode") {
+        return (
+          <select className="select sm" name={label} aria-label={label} disabled={disabled} value={String(value)} onChange={(e) => onChange(e.target.value)}>
+            {BILLING_MODES.map(([m, text]) => <option key={m} value={m}>{m}（{text}）</option>)}
+          </select>
+        );
+      }
       return <input className="input sm mono-input" name={label} aria-label={label} disabled={disabled} value={String(value ?? "")} placeholder={EMPTY_MEANS[f.key]} onChange={(e) => onChange(e.target.value)} />;
   }
 }
@@ -347,6 +360,7 @@ function keyUsage(l?: KeyLimits) {
   if (p?.max_concurrent) rules.push(`并发 ${p.max_concurrent}`);
   if (p?.rpm) rules.push(`每分钟 ${p.rpm} 次`);
   if (p?.allowed_ips?.length) rules.push(`限 ${p.allowed_ips.length} 个 IP / 网段`);
+  if (p?.billing_mode) rules.push("计费：" + (BILLING_MODES.find(([m]) => m === p.billing_mode)?.[1] ?? p.billing_mode));
   const used = [
     `今日 ${fmtNum(l.today?.requests ?? 0)} 次，${fmtCompact(l.today?.total_tokens ?? 0)} Token`,
     `本月 ${fmtNum(l.month?.requests ?? 0)} 次，${fmtCompact(l.month?.total_tokens ?? 0)} Token`,
@@ -412,6 +426,7 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
   const [concurrent, setConcurrent] = useState("0");
   const [rpm, setRpm] = useState("0");
   const [allowedIps, setAllowedIps] = useState("");
+  const [billing, setBilling] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -424,6 +439,7 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
     setConcurrent(String(p?.max_concurrent ?? 0));
     setRpm(String(p?.rpm ?? 0));
     setAllowedIps((p?.allowed_ips ?? []).join("\n"));
+    setBilling(p?.billing_mode ?? "");
     setError("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keyId]);
@@ -440,6 +456,7 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
         max_concurrent: Math.max(0, parseInt(concurrent, 10) || 0),
         rpm: Math.max(0, parseInt(rpm, 10) || 0),
         allowed_ips: allowedIps.split("\n").map((line) => line.trim()).filter(Boolean),
+        billing_mode: billing,
       };
     }
     if (action === "reset_usage" && !(await confirm({ title: "重置用量", body: "把这个 Key 的今日请求数、累计请求数和 Token 用量清零？", confirmLabel: "重置", danger: true }))) return;
@@ -472,6 +489,12 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
           </div>
           <Field label="允许的 IP" htmlFor="kl-ips" hint="每行一个 IP 或 CIDR，留空表示不限；按可信代理后的客户端地址判断。">
             <textarea id="kl-ips" className="mono-input" rows={3} value={allowedIps} onChange={(e) => setAllowedIps(e.target.value)} placeholder={"203.0.113.4\n10.0.0.0/8\n2001:db8::/32"} />
+          </Field>
+          <Field label="计费方式" htmlFor="kl-billing" hint="上游用量：按 Quick 报的用量，含 Quick 自己的提示词和工具。本地计数：按网关数的客户端请求，输入按客户端所用 API 的提示缓存规则拆分，输出用上游数字。决定返回给客户端的 usage 和这个 Key 的用量。">
+            <select id="kl-billing" value={billing} onChange={(e) => setBilling(e.target.value)}>
+              <option value="">跟随全局 billing_mode</option>
+              {BILLING_MODES.map(([m, text]) => <option key={m} value={m}>{text}（{m}）</option>)}
+            </select>
           </Field>
           {error && <div className="error-line" role="alert">{error}</div>}
         </div>

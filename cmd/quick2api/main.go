@@ -28,6 +28,7 @@ import (
 	"quick2api/internal/quick"
 	"quick2api/internal/server"
 	"quick2api/internal/telemetry"
+	"quick2api/internal/tokens"
 	"quick2api/internal/update"
 )
 
@@ -82,6 +83,11 @@ func main() {
 				log.Fatalf("[quick2api] smoke: %v", err)
 			}
 			return
+		case "calibrate":
+			if err := cli.RunCalibrate(os.Args[2:]); err != nil {
+				log.Fatalf("[quick2api] calibrate: %v", err)
+			}
+			return
 		}
 	}
 
@@ -89,7 +95,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n  quick2api smoke -base url -key key [-model quick-fast]\n\nServer flags:\n"))
+		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n  quick2api smoke -base url -key key [-model quick-fast]\n  quick2api calibrate -key key [-base url] [-config path] [-samples paths]\n\nServer flags:\n"))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -207,6 +213,13 @@ func main() {
 	}()
 
 	handler := server.New(cfg, store, manager)
+	counter, err := tokens.Load(filepath.Join(cfg.DataDir, tokens.CalibrationFile))
+	if err != nil {
+		log.Printf("[quick2api] WARNING: token counter: %v; counting with the built-in calibration", err)
+		counter = tokens.Builtin()
+	}
+	handler.SetTokenCounter(counter)
+	log.Printf("[quick2api] token counter: %s", counter)
 	handler.SetLogBuffer(logBuf)
 	handler.SetResponseStoreDebug(cfg.Debug)
 	handler.SetConfigFile(path)

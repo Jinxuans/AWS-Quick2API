@@ -70,7 +70,12 @@ type Config struct {
 	UserTimezone string `yaml:"user_timezone"`
 	// MaxConcurrentTurn caps the turns running against Quick at once.
 	MaxConcurrentTurn int `yaml:"max_concurrent_turns"`
-	LogRetentionDays  int `yaml:"log_retention_days"`
+	// BillingMode is how a request is billed to its API key and reported to
+	// the client: BillingUpstream with the usage Quick reports, BillingLocal
+	// with the gateway's own count of what the client sent. A key's policy
+	// may set its own.
+	BillingMode      string `yaml:"billing_mode"`
+	LogRetentionDays int    `yaml:"log_retention_days"`
 	// RequestLogContent records conversation text next to the metadata log:
 	// "off", "errors" (only failed requests) or "all".
 	RequestLogContent string `yaml:"request_log_content"`
@@ -94,6 +99,29 @@ type Config struct {
 // less when log_retention_days is shorter.
 const ContentRetentionDays = 3
 
+// The billing modes of billing_mode and of a key's policy.
+const (
+	// BillingUpstream bills the usage Quick reports: its own prompt and
+	// tools, and the cache writes of every import, account switch and
+	// staged prompt, included.
+	BillingUpstream = "upstream"
+	// BillingLocal bills the client's request as the gateway counts it
+	// (internal/tokens), split by the prompt cache the client's own API
+	// would keep, and the output Quick reports.
+	BillingLocal = "local"
+)
+
+// NormalizeBillingMode returns mode as the gateway stores it, "" for an
+// empty one, or an error naming the values it takes.
+func NormalizeBillingMode(mode string) (string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "", BillingUpstream, BillingLocal:
+		return mode, nil
+	}
+	return "", fmt.Errorf("billing_mode must be %q or %q, got %q", BillingUpstream, BillingLocal, mode)
+}
+
 // Default returns safe loopback-only defaults.
 func Default() Config {
 	return Config{
@@ -102,6 +130,7 @@ func Default() Config {
 		UserLocale:        "en-US",
 		UserTimezone:      "UTC",
 		MaxConcurrentTurn: 200,
+		BillingMode:       BillingUpstream,
 		LogRetentionDays:  14,
 		RequestLogContent: ContentOff,
 		TrustedProxies:    []string{"127.0.0.1/32", "::1/128"},
@@ -172,6 +201,12 @@ func Parse(data []byte, name string) (Config, error) {
 	}
 	if cfg.MaxConcurrentTurn <= 0 {
 		cfg.MaxConcurrentTurn = 200
+	}
+	if cfg.BillingMode, err = NormalizeBillingMode(cfg.BillingMode); err != nil {
+		return cfg, err
+	}
+	if cfg.BillingMode == "" {
+		cfg.BillingMode = BillingUpstream
 	}
 	if cfg.LogRetentionDays == 0 {
 		cfg.LogRetentionDays = 14

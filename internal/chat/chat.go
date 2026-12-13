@@ -32,6 +32,11 @@ type Block struct {
 	// transport uploads as an attachment. Never serialized: keys and logs see
 	// only Digest.
 	Image *Image `json:"-"`
+	// Cache is the prompt-cache breakpoint the client put on the block
+	// (Anthropic's cache_control): how long the prompt up to it stays
+	// cached, "5m" or "1h", or "" for none. Only billing reads it: it is not
+	// part of the conversation key, and Quick caches on its own.
+	Cache string `json:"-"`
 }
 
 // Message is one conversation turn.
@@ -45,6 +50,8 @@ type Tool struct {
 	Name        string
 	Description string
 	Schema      json.RawMessage
+	// Cache is the tool's prompt-cache breakpoint, as on a Block.
+	Cache string `json:"-"`
 }
 
 // ToolChoice modes. Quick's cloud agent only chooses tools automatically, so
@@ -96,6 +103,9 @@ func ImageDigest(image Image) string {
 type Request struct {
 	Model  string
 	System string
+	// SystemCache is the system prompt's prompt-cache breakpoint, as on a
+	// Block: the one on its last block that has one.
+	SystemCache string
 	// Directive holds instructions derived from this request's options
 	// (tool_choice, response_format). Clients change them per turn, so they
 	// apply to the current turn only and stay out of the conversation key.
@@ -173,6 +183,10 @@ func Normalize(messages []Message) []Message {
 			}
 			if block.Type == "text" && len(blocks) > 0 && blocks[len(blocks)-1].Type == "text" {
 				blocks[len(blocks)-1].Text += block.Text
+				if block.Cache != "" {
+					// A breakpoint marks the end of what it covers.
+					blocks[len(blocks)-1].Cache = block.Cache
+				}
 				continue
 			}
 			blocks = append(blocks, block)

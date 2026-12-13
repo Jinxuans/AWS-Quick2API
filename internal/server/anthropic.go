@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"quick2api/internal/chat"
+	"quick2api/internal/config"
 	"quick2api/internal/models"
 	"quick2api/internal/prompts"
 	"quick2api/internal/quick"
@@ -41,10 +42,29 @@ type anthropicMessage struct {
 }
 
 type anthropicTool struct {
-	Type        string          `json:"type"`
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Type         string                 `json:"type"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description"`
+	InputSchema  json.RawMessage        `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control"`
+}
+
+// anthropicCacheControl is a block's cache_control: a prompt-cache
+// breakpoint, cached for TTL ("5m" when it names none, or "1h").
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+	TTL  string `json:"ttl"`
+}
+
+// ttl is the breakpoint as chat.Block.Cache holds it, "" without one.
+func (c *anthropicCacheControl) ttl() string {
+	switch {
+	case c == nil:
+		return ""
+	case c.TTL == "1h":
+		return "1h"
+	}
+	return "5m"
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +115,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 // handleCountTokens estimates Anthropic's CountTokens operation. Quick's
 // inspected proxy has no CountTokens endpoint, so the estimate prices the
-// content the model will read (tokencount.go) and is flagged in a header.
+// content the model will read and is flagged in a header. A key billed by the
+// gateway's own count gets that count (internal/tokens), the one its requests
+// are billed with; any other key, and a request /v1/messages would refuse,
+// gets the byte estimate (tokencount.go).
 func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Only POST is allowed.")
@@ -107,6 +130,14 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tokens := estimateInputTokens(body)
+	if s.billingMode(requestKey(r.Context())) == config.BillingLocal {
+		var request anthropicRequest
+		if json.Unmarshal(body, &request) == nil {
+			if converted, err := parseAnthropicRequest(request); err == nil {
+				tokens = s.counter.Request(converted).Total()
+			}
+		}
+	}
 	w.Header().Set("x-quick2api-token-count", "estimated")
 	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": tokens})
 }
@@ -123,6 +154,7 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 		Model:           strings.TrimSpace(request.Model),
 		MaxTokens:       request.MaxTokens,
 		System:          anthropicSystem(request.System),
+		SystemCache:     anthropicSystemCache(request.System),
 		Choice:          anthropicToolChoice(request.ToolChoice),
 		NoParallelTools: anthropicNoParallel(request.ToolChoice),
 		Images:          images,
@@ -144,7 +176,7 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 			if len(schema) == 0 || !json.Valid(schema) {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
-			out.Tools = append(out.Tools, chat.Tool{Name: tool.Name, Description: tool.Description, Schema: schema})
+			out.Tools = append(out.Tools, chat.Tool{Name: tool.Name, Description: tool.Description, Schema: schema, Cache: tool.CacheControl.ttl()})
 		}
 	}
 	if len(out.Tools) == 0 && (out.Choice.Mode == chat.ChoiceRequired || out.Choice.Mode == chat.ChoiceNamed) {
@@ -323,6 +355,24 @@ func anthropicSystem(raw json.RawMessage) string {
 	return strings.Join(parts, "\n\n")
 }
 
+// anthropicSystemCache is the system prompt's breakpoint: the one on its
+// last block that has one. A system prompt given as a string has none.
+func anthropicSystemCache(raw json.RawMessage) string {
+	var blocks []struct {
+		CacheControl *anthropicCacheControl `json:"cache_control"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	ttl := ""
+	for _, block := range blocks {
+		if block.CacheControl != nil {
+			ttl = block.CacheControl.ttl()
+		}
+	}
+	return ttl
+}
+
 func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.Block, []chat.Image, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
@@ -339,11 +389,13 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 	var images []chat.Image
 	for _, rawBlock := range blocks {
 		var kind struct {
-			Type string `json:"type"`
+			Type         string                 `json:"type"`
+			CacheControl *anthropicCacheControl `json:"cache_control"`
 		}
 		if err := json.Unmarshal(rawBlock, &kind); err != nil {
 			continue
 		}
+		appended := len(out)
 		switch kind.Type {
 		case "text":
 			var block struct {
@@ -427,6 +479,9 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			// Server-tool blocks and other first-party extensions have no
 			// equivalent in this transport. container_upload only references
 			// a file by id, so there is no content to carry.
+		}
+		if len(out) > appended {
+			out[len(out)-1].Cache = kind.CacheControl.ttl()
 		}
 	}
 	return out, images, nil
@@ -978,6 +1033,14 @@ func anthropicUsage(usage *quick.TurnUsage) map[string]any {
 	}
 	if usage.CacheWriteTokens > 0 {
 		report["cache_creation_input_tokens"] = usage.CacheWriteTokens
+	}
+	if usage.CacheWrite1hTokens > 0 {
+		// Anthropic's split of the write by time to live; an hour's write
+		// costs more than five minutes'.
+		report["cache_creation"] = map[string]any{
+			"ephemeral_5m_input_tokens": usage.CacheWriteTokens - usage.CacheWrite1hTokens,
+			"ephemeral_1h_input_tokens": usage.CacheWrite1hTokens,
+		}
 	}
 	return report
 }

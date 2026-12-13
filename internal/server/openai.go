@@ -26,6 +26,7 @@ import (
 	"quick2api/internal/quick"
 	"quick2api/internal/replycache"
 	"quick2api/internal/telemetry"
+	"quick2api/internal/tokens"
 	"quick2api/internal/webui"
 )
 
@@ -69,6 +70,11 @@ type Server struct {
 	update updateState
 	// replies answers repeated short requests from memory (replycache.go).
 	replies *replycache.Cache
+	// counter counts the tokens of what a client sends, and promptCache
+	// keeps the prompts each key would have in its API's prompt cache; both
+	// bill the keys whose billing mode is local (billing.go).
+	counter     *tokens.Counter
+	promptCache *tokens.Cache
 	// responses keeps recent Responses API turns for previous_response_id and
 	// GET /v1/responses/{id} (responsestore.go).
 	responses *responseStore
@@ -99,23 +105,25 @@ type Server struct {
 func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	adminPass, _ := cfg.EnsureAdminPassword()
 	s := &Server{
-		store:      store,
-		manager:    manager,
-		metrics:    telemetry.NewMetrics(),
-		health:     telemetry.NewHealthWindow(),
-		keys:       apikeys.NewMemory(),
-		logs:       telemetry.NewLogBuffer(1000),
-		adminAuth:  newAdminAuthManager(config.AdminUsername, adminPass),
-		webLogins:  newWebLogins(),
-		mux:        http.NewServeMux(),
-		probeURL:   "https://api.ipify.org?format=json",
-		skillSweep: newCloudSkillsQueue(),
-		replies:    replycache.New(),
-		responses:  newResponseStore(),
-		configPath: "config.yaml",
-		prom:       newPromMetrics(),
-		keepAlive:  sseKeepAlive,
-		maxBody:    maxBodyBytes,
+		store:       store,
+		manager:     manager,
+		metrics:     telemetry.NewMetrics(),
+		health:      telemetry.NewHealthWindow(),
+		keys:        apikeys.NewMemory(),
+		logs:        telemetry.NewLogBuffer(1000),
+		adminAuth:   newAdminAuthManager(config.AdminUsername, adminPass),
+		webLogins:   newWebLogins(),
+		mux:         http.NewServeMux(),
+		probeURL:    "https://api.ipify.org?format=json",
+		skillSweep:  newCloudSkillsQueue(),
+		replies:     replycache.New(),
+		counter:     tokens.Builtin(),
+		promptCache: tokens.NewCache(),
+		responses:   newResponseStore(),
+		configPath:  "config.yaml",
+		prom:        newPromMetrics(),
+		keepAlive:   sseKeepAlive,
+		maxBody:     maxBodyBytes,
 
 		requestTimeout: requestTimeout,
 	}
@@ -213,6 +221,12 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/keys/", s.withAdminAuth(s.handleAdminKeyUsageCSV))
 	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))
 	return s
+}
+
+// SetTokenCounter replaces the built-in token calibration with a measured
+// one (quick2api calibrate). Call it before serving.
+func (s *Server) SetTokenCounter(counter *tokens.Counter) {
+	s.counter = counter
 }
 
 // SetLogBuffer attaches the shared process log ring buffer to /admin/logs.
@@ -807,10 +821,13 @@ type chatMetrics struct {
 	status       string
 	httpStatus   int
 	usage        *quick.TurnUsage
-	toolCalls    int
-	ttft         time.Duration // 0 when no reply output reached the client
-	sessionID    string
-	sessionNew   bool
+	// billed is what the request's key is charged, when not usage (a key
+	// billed by the gateway's own count, billing.go).
+	billed     *quick.TurnUsage
+	toolCalls  int
+	ttft       time.Duration // 0 when no reply output reached the client
+	sessionID  string
+	sessionNew bool
 	// apiKey is the inference key the request used, "" for the console.
 	apiKey string
 	// cached marks a request answered from the reply cache.
@@ -874,10 +891,20 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		// A hit says nothing about how Quick is doing.
 		s.health.Record(m.httpStatus, rec.TTFTMs)
 	}
-	s.chargeKey(m.apiKey, int64(rec.TotalTokens))
-	if m.apiKey != "" && (rec.ServedModel != "" || rec.TotalTokens > 0) {
-		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), m.modelLabel(),
-			int64(rec.InputTokens), int64(rec.CacheReadTokens), int64(rec.CacheWriteTokens), int64(rec.OutputTokens))
+	// The statistics above keep what Quick reported; the key is charged what
+	// it is billed.
+	charged := u
+	if m.billed != nil {
+		charged = m.billed
+	}
+	var in, read, write, out int64
+	if charged != nil {
+		in, read, write, out = int64(charged.InputTokens), int64(charged.CacheReadTokens), int64(charged.CacheWriteTokens), int64(charged.OutputTokens)
+	}
+	total := in + read + write + out
+	s.chargeKey(m.apiKey, total)
+	if m.apiKey != "" && (rec.ServedModel != "" || total > 0) {
+		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), m.modelLabel(), in, read, write, out)
 	}
 }
 

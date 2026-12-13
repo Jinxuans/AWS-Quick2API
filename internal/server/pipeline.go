@@ -134,7 +134,9 @@ func queuedToolCallUsage() *quick.TurnUsage {
 // client saw rather than text the stop filter still holds back. canRetryStall
 // moves a reply that stalled before any output to another account instead
 // of failing it with 504. A reply ends early, the way a stop sequence ends it,
-// at maxTokens tokens of text (replyCap; 0 is no limit).
+// at maxTokens tokens of text (replyCap; 0 is no limit). The client is told
+// the usage bill gives it (nil bills what Quick reports); the directive
+// carries what Quick reported.
 func (s *Server) pumpTurn(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -151,6 +153,7 @@ func (s *Server) pumpTurn(
 	canRetryStall bool,
 	sink turnSink,
 	rl *requestLog,
+	bill *billing,
 ) (directive retryDirective) {
 	filter := prompt.NewStopFilter(stops)
 	limit := newReplyCap(maxTokens)
@@ -235,7 +238,7 @@ func (s *Server) pumpTurn(
 				if event.Usage != nil {
 					lastUsage = event.Usage
 					unreported = 0
-					sink.Usage(event.Usage)
+					sink.Usage(bill.usage(event.Usage))
 				}
 			case "tool_start":
 				if s.conf().Debug {
@@ -368,7 +371,7 @@ finalize:
 		// stays; only the output is estimated here.
 		if unreported > 0 {
 			lastUsage = withUnreportedOutput(lastUsage, unreported)
-			sink.Usage(lastUsage)
+			sink.Usage(bill.usage(lastUsage))
 		}
 		if named, ok := sink.(stopSequenceSink); ok && hitStop {
 			named.StopSequence(filter.Matched())
@@ -585,6 +588,10 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		}
 	}
 
+	// Priced once for every attempt the request makes; a local bill writes
+	// the key's prompt cache only once the request is billed.
+	bill := s.newBilling(requestKey(r.Context()), opts)
+
 	tried := make(map[string]bool)
 	maxRotate := s.store.AccountCount()
 	if maxRotate < 1 {
@@ -735,7 +742,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			recorder = &replyRecorder{turnSink: sink}
 			sink = recorder
 		}
-		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl)
+		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl, bill)
 		cancel()
 		rl.attemptDone(directive)
 		s.served.record(acct.ID, opts.target.AgentMode, directive.usage)
@@ -784,16 +791,22 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if !directive.firstOut.IsZero() {
 				ttft = directive.firstOut.Sub(started)
 			}
+			billed := bill.usage(directive.usage)
+			bill.charged(billed)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
-				usage: directive.usage, toolCalls: directive.toolCalls, ttft: ttft,
+				usage: directive.usage, billed: billed, toolCalls: directive.toolCalls, ttft: ttft,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),
 			})
 			if recorder != nil {
 				s.learnReply(id, cacheKey, recorder, directive.status)
 			}
-			rl.end(r.Context(), turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg})
+			outcome := turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg}
+			if bill != nil {
+				outcome.billed = billed
+			}
+			rl.end(r.Context(), outcome)
 			return
 		}
 	}

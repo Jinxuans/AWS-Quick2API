@@ -29,7 +29,7 @@ func TestMessagesJSONStopSequenceReportsSequenceAndUsage(t *testing.T) {
 	defer cancel()
 	w := httptest.NewRecorder()
 	sink := newMessagesJSONSink(w, "msg_1", "quick-fast", false)
-	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_1", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, stopSequenceEvents(), false, false, false, false, sink, nil)
+	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_1", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, stopSequenceEvents(), false, false, false, false, sink, nil, nil)
 	if dir.finish != "stop_sequence" {
 		t.Fatalf("finish = %q, want stop_sequence", dir.finish)
 	}
@@ -71,7 +71,7 @@ func TestStopSequenceAddsAnEstimateToReportedUsage(t *testing.T) {
 	close(events)
 	w := httptest.NewRecorder()
 	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_3", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false,
-		newMessagesJSONSink(w, "msg_3", "quick-fast", false), nil)
+		newMessagesJSONSink(w, "msg_3", "quick-fast", false), nil, nil)
 	estimate := estimateOutputTokens(len("1, 2, 3, 4, 5, 6"))
 	want := quick.TurnUsage{InputTokens: 2, CacheReadTokens: 100, CacheWriteTokens: 40, OutputTokens: 3 + estimate, TotalTokens: 145 + estimate}
 	if dir.finish != "stop_sequence" || dir.usage == nil || *dir.usage != want {
@@ -91,7 +91,7 @@ func TestMessagesJSONWithoutStopKeepsNullAndReportedUsage(t *testing.T) {
 	close(events)
 	w := httptest.NewRecorder()
 	sink := newMessagesJSONSink(w, "msg_2", "quick-fast", false)
-	srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_2", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false, sink, nil)
+	srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_2", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false, sink, nil, nil)
 	var body map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)

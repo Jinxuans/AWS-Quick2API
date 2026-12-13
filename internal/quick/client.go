@@ -70,6 +70,14 @@ type TurnUsage struct {
 	ServedModelID    string  `json:"served_model_id"`
 	CostUSD          float64 `json:"cost_usd"`
 	ContextWindow    int     `json:"context_window"`
+	// StagedOutputTokens is the part of OutputTokens that answered the
+	// staged parts of a prompt (stagedTurn): Quick acknowledging each part
+	// before the reply. Set on the attempt's total (usageTotal.event).
+	StagedOutputTokens int `json:"-"`
+	// CacheWrite1hTokens is the part of CacheWriteTokens cached for an hour
+	// rather than five minutes. Quick never reports it; a usage the gateway
+	// bills from its own count sets it (server/billing.go).
+	CacheWrite1hTokens int `json:"-"`
 }
 
 // add sums another model call's billed tokens and cost into u; the model and
@@ -211,6 +219,7 @@ func (t *usageTotal) event() StreamEvent {
 	sum := t.models
 	sum.add(t.done)
 	sum.add(t.message)
+	sum.StagedOutputTokens = t.done.OutputTokens
 	return StreamEvent{Kind: "turn_usage", Usage: &sum, UsageFrames: t.frames, UsageRepeats: t.repeats, UsageMode: t.mode()}
 }
 

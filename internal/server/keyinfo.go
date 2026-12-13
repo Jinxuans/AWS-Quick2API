@@ -78,6 +78,7 @@ func (s *Server) handleKeyInfo(w http.ResponseWriter, r *http.Request) {
 		"max_concurrent": maxConcurrent,
 		"rpm":            rpm,
 		"allowed_ips":    allowedIPs,
+		"billing_mode":   s.billingMode(key),
 		"usage": map[string]any{
 			"today": keyUsageFor(days, now.Format("2006-01-02")),
 			"month": keyUsageFor(days, now.Format("2006-01")),

@@ -242,13 +242,14 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `trusted_proxies` | `string[]` | `["127.0.0.1/32","::1/128"]` | 可信反向代理的 IP/CIDR。只有直连对端在列表里时，才相信它传来的 `client_ip_header`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`；控制台的 Secure Cookie、登录限流按客户端 IP 计数、以及 Host 被反代改写时的 CSRF 校验都依赖它。Docker 中 Nginx 在宿主机上时，加的是这个容器所在网络的**网关地址**（`compose.yaml` 固定为 `192.168.250.1/32`），不是整个网桥子网：任何能从可信网段连进来的客户端都能自己写一跳。保存即生效。规则与各家反代的配置见下文「反向代理与客户端 IP」。 |
 | `client_ip_header` | `string` | `"X-Forwarded-For"` | 采信哪个转发头作为客户端地址（只在对端属于 `trusted_proxies` 时生效）：从右往左读，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端；空跳或无法解析的跳按直连对端计算，其它转发头（包括 `X-Real-IP`）一律不采信。只设 `X-Real-IP` 的反代填 `X-Real-IP`，Cloudflare 直连源站时填 `CF-Connecting-IP`。`allowed_ips`、登录限流和请求日志都按这个地址匹配。保存即生效。见下文「反向代理与客户端 IP」。 |
 | `data_dir` | `string` | `"data"` | 数据目录，见上文「数据目录」。不存在时启动自动创建。 |
-| `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用数据目录里 `api_key.txt` 的 Key：文件不存在则首次启动生成随机 Key 写入（`0600`），并只打印到 stderr；文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。每个 Key 的限制（可用模型，支持 `*` 通配；过期时间；每 UTC 日请求数；总 Token 数；来源 IP）在控制台「设置 → 推理 API Key」里编辑，只存 Key 的哈希，文件损坏会拒绝启动；没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
+| `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用数据目录里 `api_key.txt` 的 Key：文件不存在则首次启动生成随机 Key 写入（`0600`），并只打印到 stderr；文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。每个 Key 的限制（可用模型，支持 `*` 通配；过期时间；每 UTC 日请求数；总 Token 数；来源 IP；计费方式）在控制台「设置 → 推理 API Key」里编辑，只存 Key 的哈希，文件损坏会拒绝启动；没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
 | `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`；Prometheus 抓取 `/metrics` 也用它。留空则 `/admin/*` 只接受控制台登录会话。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
 | `user_locale` | `string` | `"en-US"` | 上报给上游的用户语言（BCP 47 标签，如 `zh-CN`）。没有用户亲自输入的消息可参照时（例如最近一条只有工具结果或系统通知），模型按它选择回复语言。 |
 | `user_timezone` | `string` | `"UTC"` | 上报给上游的用户时区（IANA 名称，如 `Asia/Shanghai`）。模型据此判断用户当地的日期和时间，例如“今天”“明天”；拼错的时区名会让启动报错。 |
 | `max_concurrent_turns` | `int` | `200` | 同时在 Quick 上运行的对话数上限；满了的请求排队等待，最多 60 秒后返回 429。每个账号最多 5 条连接，实际并发还受可用账号数限制；这个上限防止账号很多时单机开出过多连接。保存即生效。 |
+| `billing_mode` | `string` | `"upstream"` | 计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：`upstream` 用 Quick 上游报的用量；`local` 用网关自己数的客户端请求，见下文「通过 new-api 等平台转售」里的「计费方式」。单个 Key 可在「Key 限制」里另设，覆盖这里的值。统计页的上游用量和成本两种方式下都不变。保存即生效。 |
 | `log_retention_days` | `int` | `14` | 会话日志（请求元数据，不含正文）最后一次写入后保留的天数；设为 `< 0` 永久保留。保存即生效。 |
 | `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。正文保留 3 天，`log_retention_days` 更短时随它；见下文「对话正文记录」。 |
 | `alert_webhook_url` | `string` | `""` | 运维告警 Webhook 地址，留空关闭。事件：`pool_low`（可用账号少于 3 个）、`pool_exhausted`（请求因全部账号冷却被 429）、`account_auth_lost`（账号的登录被撤销或停用）、`error_rate`（5 分钟内成功率低于 50% 且至少 20 个请求）、`pool_runway_low`（按最近 6 小时的月度用量估算，剩余额度撑不过 24 小时；消息含剩余小时数与下次恢复时间/额度，最多每 6 小时一次）、`trial_ending`（有账号的免费试用 7 天内到期，最多每天一次）、`recovered`（`pool_low`、`error_rate` 恢复）；同一事件 15 分钟内不重复。飞书（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）的机器人地址按各自的消息格式发送，其他地址收到 `{"event","severity","message","time","details"}`。消息只发给所有者，可能包含账号邮箱；请求路径只做非阻塞入队，不会被拖慢或失败。修改后需重启生效。 |
@@ -534,6 +535,18 @@ curl -X POST http://127.0.0.1:18082/admin/reload \
 
 逐项打印 `PASS` / `FAIL`、延迟与上游报告的 usage，覆盖 OpenAI 与 Anthropic 两种形状的 `/v1/models`、`/v1/key`、Chat Completions（非流式与带 `include_usage` 的流式）、`/v1/messages`（非流式与流式事件顺序）、`/v1/messages/count_tokens`、Responses（流式、`previous_response_id` 追问、读取与删除）、Chat 与 Messages 的 `get_time` 工具往返，以及错误 Key 在两种协议下各自的 401 形状。任一项失败时退出码非零。默认使用最便宜的 `quick-fast` 和极短提示；不要把它放进定时任务。
 
+### 重新测量计数器（`quick2api calibrate`）
+
+`billing_mode: local` 的计数器带有一份内置校准。Quick 换了底层模型或分词方式时，对着运行中的网关重新测一遍。每段文本都是一次真实请求，会消耗配额：默认 200 段约发 240 个请求，Quick 每个请求报约 6 万 token（几乎都是它自己提示词的缓存读），合计约 1400 万 token。
+
+```bash
+./quick2api calibrate -config config.yaml -key sk-... [-base http://127.0.0.1:18082] [-samples /path/to/repo,/path/to/docs] [-n 200]
+```
+
+文本来自请求日志里记下的正文（`request_log_content` 为 `errors` 或 `all` 时，系统提示、消息、工具调用和工具结果，最新的会话优先；`-logs=false` 不用），加上 `-samples` 指定的文件或目录里的源码和文档；600 字节以下的不用，超过 12 KB 的随机截取 1.5–12 KB 的一段；另有一组生成的数字、哈希、base64、emoji、日文、韩文、俄文等文本，只用来拟合，不参与评分。日志里的正文会再发给上游一次，输出里只有文件名和请求 id，不会打印正文；`-dump` 会把每段文本和测量结果写进指定文件。每段文本放在系统提示里发给 `-model`（默认 `quick-fast`），放在用户消息里会被 Quick 附上日历，干扰测量。运行中会穿插空文本测 Quick 自己的提示词大小，各次结果相差超过 100 token 时报错，不保存。
+
+结果按文本类型打印交叉验证误差、最差的几段，以及内置校准在这批文本上的误差，然后写入数据目录的 `token_calibration.json`（或 `-out` 指定的路径）。网关下次启动时读取它，启动日志会打印正在用哪份校准；文件不存在用内置校准，文件损坏或版本不符会告警并改用内置校准。
+
 ### Prometheus 指标（`/metrics`）
 
 `GET /metrics` 输出 Prometheus 文本格式（无第三方依赖），只接受管理员会话或管理 Key（`admin_api_keys`），抓取端用 Bearer：
@@ -661,7 +674,13 @@ print(resp.choices[0].message.content)
 - **`504` 不会重试**：new-api 把 `504` 列为永不重试。quick2api 的 `504` 表示请求超过了时限（10 分钟，`max` 强度 30 分钟）或回复长时间没有进展，属于可重试的临时失败；在 new-api 的重试状态码里加上 `504`。
 - **`Retry-After` 不被遵守**：quick2api 在全部账号冷却时返回 `429` 并带 `Retry-After`，new-api 的重试不看这个头，会立即重试。把 `RetryTimes` 控制在 1–2 次，避免在冷却期空转。
 - **渠道测试阈值**：`ChannelDisableThreshold` 默认 `5.0`，渠道测试连续失败会禁用渠道；quick2api 的健康检查依赖至少一个可用账号，新部署或账号全部冷却时测试会失败，调大阈值或先加好账号再启用自动测试。
-- **用量与计费**：OpenAI 格式的 `prompt_tokens` 已包含缓存读取与缓存写入，`prompt_tokens_details.cached_tokens`、`cache_creation_input_tokens` 和 `cache_write_tokens` 给出拆分；Anthropic 格式的 `input_tokens` 不含缓存，`cache_read_input_tokens` / `cache_creation_input_tokens` 单独计费。没有 5 分钟/1 小时缓存写入的拆分时，new-api 会把全部写入按 5 分钟档计价，1 小时缓存写入会少算。Quick 按每次模型调用报用量：分段发送时每一段是一条单独的用户消息，各报各的，网关逐项相加；同一条回复里有几帧用量时（中间调用了内置工具），只有一帧的每一项计数都不小于这条回复已计的用量、且费用在 1e-9 容差内不小于已计费用（小数额取绝对值，大数额按已计费用的相对值），才当作累计值替换，否则相加，同一笔用量不会算两次；判断不看 message id，同一 id 的两帧可能正是两次调用。反过来，后一帧若在每一项上都盖过前一帧，会被当作累计值而少算，这种情形没有在抓到的帧里出现过。回复被停止词截断时，Quick 还没报的那次调用只按已收到的文字估算输出，输入不估算，已报的部分（含分段）照常计入。客户端在回复中途断开同样计费：Quick 已报的用量保留，没覆盖到的输出按已经发给客户端的文字估算（规则同停止词），Quick 一次都没报时输入也按 `count_tokens` 的估算一并计入，这条请求记为 `client_gone`（HTTP 499）。
+- **计费方式**（`billing_mode`，单个 Key 可另设）：
+  - `upstream`（默认）把 Quick 报的用量原样转给客户端、记进 Key。其中有不少不是客户端发的：Quick 自己的提示词和工具每次模型调用约 5.8 万 token；大请求分段发送时每一段都再算一遍；会话导入、换账号、过期重建都要重新写一遍缓存；工具名和工具结果也被 Quick 包装过。
+  - `local` 改用网关自己数的客户端请求：工具定义、系统提示、每条消息的文字、工具调用和工具结果，按下面的计数器数；图片按 Anthropic 的规则，宽 × 高 / 750，长边先缩到 1568 像素，最多 1600，拿不到图片原始字节时按 1600 算。数出的输入再按客户端所用 API 的提示缓存规则拆开，每个 Key 每个模型一份：`/v1/messages` 照 Anthropic，只缓存 `cache_control` 断点标记的前缀，最少 1024 token，在断点及其前 19 个块里找已缓存的最长前缀算缓存读，断点之间新增的算缓存写，`ttl: "1h"` 的写入单独报在 `cache_creation.ephemeral_1h_input_tokens`，5 分钟内（1 小时断点 1 小时内）没再用到就过期，每次命中重新计时；Chat Completions 和 Responses 照 OpenAI，自动缓存所有前缀，按 128 token 一档算缓存读，写入不另收费。最后一个断点之后的部分算普通输入。输出仍用 Quick 报的数字，包括思考过程，只扣掉分段发送时 Quick 对每一段的确认回复。`count_tokens` 也改用同一个计数器。
+  - 两种方式下都不计费的情况不变：本地应答的旁路请求和重复短请求、Quick 没跑模型就交出的排队工具调用（只报 1 / 1）、失败且 Quick 没报用量的请求。`local` 下失败的请求不写缓存，下一次照样算缓存写入。
+  - 计数器是在 Quick 上实测拟合的：把一段文本放进系统提示发一次，Quick 报的提示总量减去空文本时的总量，就是这段文本的 token 数。内置的校准测了 240 段真实文本（Go、TS/JS、Python、Markdown、中文文档、JSON、diff、命令输出、线上客户端的系统提示）和 28 段生成的特殊字符文本，5 折交叉验证：合计误差 −0.6%，单段平均误差 4.3%，90% 的文本在 8.8% 以内，最差 23.8%（TypeScript 声明文件）。Quick 各档位共用一个分词器。Quick 换了模型或分词方式后，用 `quick2api calibrate` 重新测，见「重新测量计数器」。
+  - 代价：`local` 下客户端被计费的量少于账号池实际消耗的量，差额是 Quick 的开销，要算进售价；账号池的容量照统计页的上游用量规划。虚拟缓存只在内存里，重启后每个进行中的对话下一轮按缓存写入计；多个实例时同一个 Key 要固定落在同一个实例上。请求日志的 `turn_end` 里 `usage` 仍是 Quick 报的，`billed` 是 `local` 下实际计费的量，控制台「请求详情」两行都显示。
+- **用量与计费**：OpenAI 格式的 `prompt_tokens` 已包含缓存读取与缓存写入，`prompt_tokens_details.cached_tokens`、`cache_creation_input_tokens` 和 `cache_write_tokens` 给出拆分；Anthropic 格式的 `input_tokens` 不含缓存，`cache_read_input_tokens` / `cache_creation_input_tokens` 单独计费。没有 5 分钟/1 小时缓存写入的拆分时，new-api 会把全部写入按 5 分钟档计价，1 小时缓存写入会少算。Quick 按每次模型调用报用量：分段发送时每一段是一条单独的用户消息，各报各的，网关逐项相加；同一条回复里有几帧用量时（中间调用了内置工具），只有一帧的每一项计数都不小于这条回复已计的用量、且费用在 1e-9 容差内不小于已计费用（小数额取绝对值，大数额按已计费用的相对值），才当作累计值替换，否则相加，同一笔用量不会算两次；判断不看 message id，同一 id 的两帧可能正是两次调用。反过来，后一帧若在每一项上都盖过前一帧，会被当作累计值而少算，这种情形没有在抓到的帧里出现过。回复被停止词截断时，Quick 还没报的那次调用只按已收到的文字估算输出，输入不估算，已报的部分（含分段）照常计入。客户端在回复中途断开同样计费：Quick 已报的用量保留，没覆盖到的输出按已经发给客户端的文字估算（规则同停止词），Quick 一次都没报时输入也按 `count_tokens` 的估算一并计入（`billing_mode: local` 时输入按本地计数和虚拟缓存计），这条请求记为 `client_gone`（HTTP 499）。
 - **客户之间的数据隔离**：同一个 Quick 账号会轮流服务不同客户。网关建的会话都是无痕的，Quick 不会从中提取记忆（12-12 查了 44 个号，每个只有 7 条账号自带的种子记忆，没有一条来自对话）；但模型文件工具写的 Agent Files 跨对话保留，一个客户存的文件别的客户能列出、读出。网关会在用过 Quick 自带工具的那一轮结束后、以及每 30 分钟删掉这些文件，所以池里只能放网关专用的账号。空间（Spaces）、应用等账号级资源要模型按客户指示专门去建，网关没有清理。
 - **`max` 强度的超时**：`max` 请求最长可运行 30 分钟，new-api 的渠道超时要不小于 1800 秒，否则 new-api 先断开。
 - **错误文案**：发给客户端的错误只说明失败类型并带 `(request id: …)`，不含上游厂商、账号或凭据信息；原始错误在服务端日志和「请求日志」里按该 request id 可查。
@@ -853,10 +872,10 @@ curl -fsS http://127.0.0.1:18082/healthz
 | `GET /healthz` | 无 | 返回服务状态、可用账号数、活跃连接数与复用中的云端会话数 |
 | `GET /v1/models` | `Bearer <api_key>` | 返回可用模型列表 |
 | `GET /v1/models/{id}` | `Bearer <api_key>` | 查询单个模型信息 |
-| `GET /v1/key` | `Bearer <api_key>` | 查询**本 Key** 的限额与用量：模型白名单、到期时间、日请求数、Token 配额、并发与 RPM，以及今日 / 本月用量。没有策略的 Key，各项 limit 为 `null`（不限）；不会返回 Key 本身或其他 Key |
+| `GET /v1/key` | `Bearer <api_key>` | 查询**本 Key** 的限额与用量：模型白名单、到期时间、日请求数、Token 配额、并发与 RPM、实际生效的计费方式（`billing_mode`），以及今日 / 本月用量。没有策略的 Key，各项 limit 为 `null`（不限）；不会返回 Key 本身或其他 Key |
 | `POST /v1/chat/completions` | `Bearer <api_key>` | OpenAI Chat Completions（流式/非流式） |
 | `POST /v1/messages` | `Bearer <api_key>` 或 `x-api-key` | Anthropic Messages（流式/非流式，Claude Code 可用） |
-| `POST /v1/messages/count_tokens` | 同上 | 保守的 token 估算（响应头 `x-quick2api-token-count: estimated`） |
+| `POST /v1/messages/count_tokens` | 同上 | token 估算（响应头 `x-quick2api-token-count: estimated`）：计费方式为 `upstream` 的 Key 得到按字节的保守估算，`local` 的 Key 得到计费用的本地计数 |
 | `POST /v1/responses` | `Bearer <api_key>` | OpenAI Responses（流式/非流式，Codex 可用） |
 | `GET /v1/responses/{id}` | `Bearer <api_key>` | 取回由同一 Key 创建、仍在内存中的 Responses 响应；保留期是最后一次使用后 1 小时，读一次就重新计时（`get` 把整条链上的每个条目都延长，按 `previous_response_id` 回溯时同样如此） |
 | `DELETE /v1/responses/{id}` | `Bearer <api_key>` | 删除该响应；之后再用它的 `previous_response_id` 会返回 `previous_response_not_found` |

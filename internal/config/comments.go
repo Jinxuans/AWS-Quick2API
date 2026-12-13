@@ -23,6 +23,10 @@ var defaultComments = map[string]string{
 	"user_timezone": "上报给上游的用户时区（IANA 名称，如 Asia/Shanghai、Asia/Tokyo）。模型据此判断用户当地的日期和时间。",
 	"max_concurrent_turns": "同时在 Quick 上运行的对话数上限；满了的请求排队等待，最多 60 秒后返回 429。" +
 		"每个账号最多 5 条连接，实际并发还受可用账号数限制。",
+	"billing_mode": "计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：" +
+		"upstream 用 Quick 上游报的用量，里面含 Quick 自己约 5.8 万 token 的提示词和工具，以及导入、换账号、分段发送产生的缓存写入；" +
+		"local 用网关自己数的客户端请求：输入按校准过的计数器数，再按客户端所用 API 的提示缓存规则（Anthropic 看 cache_control 断点，OpenAI 格式自动前缀缓存）" +
+		"拆成缓存读、缓存写和输入，输出仍用上游数字。统计页的上游用量和成本两种方式下都不变。单个 Key 可在「Key 限制」里另设。保存即生效。",
 	"log_retention_days": "请求日志（元数据，不含正文）最后一次写入后保留的天数，小于 0 永久保留。",
 	"request_log_content": "额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。正文保留 " + strconv.Itoa(ContentRetentionDays) +
 		" 天（log_retention_days 更短时随它），连同图片和文件原样落盘、不脱敏，开启前请评估。",
