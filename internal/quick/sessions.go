@@ -47,6 +47,22 @@ type toolWait struct {
 // waiting reports a session waiting for tool results.
 func (e *sessionEntry) waiting() bool { return e.wait != nil }
 
+// compactedBy reports a request answering the calls that changed the history
+// they were made for (chain is the request's account-free chat.Chain): fewer
+// messages than the session holds, or other ones before the message that
+// asked for the calls. That is how clients compact, whatever their format: a
+// summary in place of the oldest messages (pi), old tool results cleared in
+// place between two tool calls (Kilo, production 12-13), a window that drops
+// the oldest. A history that only drifted keeps them. Of the 24 tool_ids
+// reuses in 44 minutes of production on 12-13, 7 were pi compacting; the 16
+// of claude-cli and the Claude Agent SDK whose next request was found changed
+// only the reply they echoed (they drop the `cd <dir> && ` a Bash command
+// starts with) and, twice, the message that asked, which retireOrphans lets
+// change too.
+func (w *toolWait) compactedBy(messages []chat.Message, chain []string) bool {
+	return len(messages) < w.asked+2 || chain[w.asked-1] != w.base
+}
+
 // orphanedBy reports that a request of the customer, named by the
 // account-free chat.Chain of its history, shows the calls will never be
 // answered (retireOrphans). Another customer's history says nothing about
@@ -128,15 +144,19 @@ type Route struct {
 	// imported for it), "import" (a fresh session seeded with the caller's
 	// history) or "new" (a fresh session, no history).
 	Path string
-	// Reason says why no pooled session was reused: "hit" on reuse, "dormant"
-	// on reattach, otherwise "new", "unknown_parent", "account_changed",
+	// Reason says why no pooled session was reused: "hit" on reuse
+	// ("tool_ids" when found by its pending tool calls), "dormant" on
+	// reattach, otherwise "new", "unknown_parent", "account_changed",
 	// "in_use", "forked", "expired", "evicted", "invalidated", "missed",
-	// "closed", "reattach_failed" or "directive" (a tool-result turn carrying
-	// per-turn options, which only a fresh session's prompt can deliver).
+	// "closed", "reattach_failed", "directive" (a tool-result turn carrying
+	// per-turn options, which only a fresh session's prompt can deliver) or
+	// "compacted" (a tool-result turn that changed the history its calls
+	// were made for, toolWait.compactedBy).
 	Reason string
 	// Detail qualifies Reason: the close reason for "closed" and "dormant",
 	// the previous account for "account_changed", why the dormant session was
-	// unusable for "reattach_failed".
+	// unusable for "reattach_failed", both histories' lengths for
+	// "compacted".
 	Detail string
 	// Warm reports that the turn ran on a spare socket dialed ahead of time,
 	// so it skipped the dial; SpareAge is how long that socket had waited.
@@ -211,16 +231,33 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 	}
 	var found *sessionEntry
 	var route Route
+	fallback, fallbackDetail := "", ""
 	if entry := m.takeSession(key, acct.ID); entry != nil {
 		found, route = entry, Route{Path: "reuse", Reason: "hit", Thread: entry.conv.thread}
 	} else if results := last.ResultBlocks(); len(results) > 0 {
 		if entry := m.takePending(accountIdentity(acct), acct.ID, req, results); entry != nil {
-			// The turn keys the session by the client's history from now
-			// on, so the next turn finds it by that.
-			entry.conv.chainLen = -1
-			log.Printf("[quick-ws] session %s found by its pending tool calls; the request's history differs from the session's", entry.conv.logTag())
-			found, route = entry, Route{Path: "reuse", Reason: "tool_ids",
-				Detail: "the history differs from the session's; its pending tool calls match", Thread: entry.conv.thread}
+			if chain := chat.Chain("", req.AgentMode, req.System, messages); entry.wait.compactedBy(messages, chain) {
+				// Quick would go on reading what the client dropped or
+				// cleared and report it as the context's size: the client
+				// sees no smaller context after compacting and compacts
+				// again on every reply (production 12-13: one pi
+				// conversation compacted eight times in eleven minutes,
+				// every reply on its session reporting 186k-206k prompt
+				// tokens). The client's history is imported instead.
+				held := entry.wait.asked + 1
+				log.Printf("[quick-ws] retiring %s: the request answering its tool calls changed the history they were made for (%d messages before the results, the session %d); the client compacted it",
+					entry.conv.logTag(), len(messages)-1, held)
+				m.retire(entry, "", "compacted")
+				fallback = "compacted"
+				fallbackDetail = fmt.Sprintf("the history the tool calls were made for changed: %d messages before the results, the session %d", len(messages)-1, held)
+			} else {
+				// The turn keys the session by the client's history from now
+				// on, so the next turn finds it by that.
+				entry.conv.chainLen = -1
+				log.Printf("[quick-ws] session %s found by its pending tool calls; the request's history differs from the session's", entry.conv.logTag())
+				found, route = entry, Route{Path: "reuse", Reason: "tool_ids",
+					Detail: "the history differs from the session's; its pending tool calls match", Thread: entry.conv.thread}
+			}
 		}
 	}
 	// Before a dial, which may need an orphan's connection.
@@ -229,7 +266,6 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 		return m.reuseSession(ctx, found, req, stickKey, route)
 	}
 
-	fallback, fallbackDetail := "", ""
 	if rec := m.takeDormant(key, acct.ID); rec != nil {
 		conv, route, err := m.reattach(ctx, acct, req, rec, stickKey)
 		if err == nil {

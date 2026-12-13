@@ -101,6 +101,58 @@ func TestPendingToolIDsFindTheSessionWhenHistoryDiffers(t *testing.T) {
 	}
 }
 
+// The results of the calls a session waits for go on in that session only
+// with the history the calls were made for. A client that compacted it, with
+// fewer messages (pi keeps a summary and the latest messages, the calls among
+// them) or as many with old ones changed (Kilo clears old tool results in
+// place between two tool calls), would leave what it dropped in Quick's
+// context and in the usage Quick reports, and compact again on every reply:
+// its history imports into a fresh session, and the old one never gets the
+// results. A reply echoed differently (claude-cli drops the `cd <dir> && ` its
+// Bash commands start with) is no compaction.
+func TestPendingToolIDsNeedTheHistoryTheCallsWereMadeFor(t *testing.T) {
+	old := func(output string) []chat.Message {
+		return []chat.Message{
+			userText("which module is this?"),
+			{Role: "assistant", Blocks: []chat.Block{{Type: "tool_use", ID: "old-call", Name: "read_file", Input: json.RawMessage(`{"path":"go.mod"}`)}}},
+			{Role: "user", Blocks: []chat.Block{{Type: "tool_result", ToolUseID: "old-call", Content: []chat.Block{{Type: "text", Text: output}}}}},
+			assistantText("It is module example."),
+		}
+	}
+	const full = "module example\n\ngo 1.27\n"
+	for name, tc := range map[string]struct {
+		history      []chat.Message
+		path, reason string
+	}{
+		"reply echoed differently": {append(old(full), answered("Reading it now.", pendingCall)...), "reuse", "tool_ids"},
+		"old result cleared":       {append(old("[Old tool result content cleared]"), answered("Reading it.", pendingCall)...), "import", "compacted"},
+		"summarized":               {append([]chat.Message{userText("Summary: the module is example.")}, answered("Reading it.", pendingCall)[1:]...), "import", "compacted"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gateway, manager, tools := pendingGateway(t)
+			if route, _ := pendingTurn(t, manager, gateway, toolTurn(append(old(full), userText("please read a.go")), tools)); route.Path != "import" {
+				t.Fatalf("route %+v: the first turn imports its history", route)
+			}
+			route, text := pendingTurn(t, manager, gateway, toolTurn(tc.history, tools))
+			if route.Path != tc.path || route.Reason != tc.reason {
+				t.Fatalf("route %+v, reply %q: want %s (%s)", route, text, tc.path, tc.reason)
+			}
+			gateway.mu.Lock()
+			defer gateway.mu.Unlock()
+			if tc.path == "reuse" {
+				if text != "Done." || gateway.dials != 1 || len(gateway.toolResults) != 1 {
+					t.Fatalf("reply %q, dials %d, results %d: want the results sent to the waiting session", text, gateway.dials, len(gateway.toolResults))
+				}
+				return
+			}
+			if route.Imported != len(tc.history) || text != "Imported." || gateway.dials != 2 || len(gateway.toolResults) != 0 {
+				t.Fatalf("route %+v, reply %q, dials %d, results %d: want the history imported into a new session, not the results sent to the old one",
+					route, text, gateway.dials, len(gateway.toolResults))
+			}
+		})
+	}
+}
+
 // The same calls answered under another system prompt, or with other tools,
 // are another conversation's: no session is found, and the history imports.
 func TestPendingToolIDsNeedTheSameConversation(t *testing.T) {

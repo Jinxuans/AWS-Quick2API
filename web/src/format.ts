@@ -182,6 +182,8 @@ export const PATH_LABEL: Record<string, string> = {
 };
 export const REASON_LABEL: Record<string, string> = {
   hit: "命中复用",
+  tool_ids: "按工具调用 ID 复用",
+  compacted: "客户端压缩了历史",
   dormant: "休眠后接回",
   new: "新对话",
   unknown_parent: "历史前缀未见过",
