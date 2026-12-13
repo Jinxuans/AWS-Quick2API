@@ -3,10 +3,13 @@ package tokens
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"math"
 	"math/rand/v2"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -266,6 +269,83 @@ func TestCacheExpiresAndRefreshes(t *testing.T) {
 	clock = clock.Add(50 * time.Minute)
 	if got := price(t, c, m, hour, anthropic, false); got.CacheRead != 2000 {
 		t.Fatalf("50 minutes after an hour's write = %+v, want a read", got)
+	}
+}
+
+// A saved cache loads into a new one as the next process reads it: what the
+// first would read the second reads, what expired meanwhile is gone, a file
+// it cannot read changes nothing, an unchanged cache is not written again,
+// and the file holds neither the scope nor the prompt.
+func TestCacheSurvivesSaveAndLoad(t *testing.T) {
+	m := letters(t)
+	clock := time.Unix(1_800_000_000, 0)
+	c := cacheAt(&clock)
+	const minutes, hour = "sk-q2a-secret\x00m\x00anthropic", "sk-other\x00m\x00anthropic"
+	short := conversation("5m", user(text(strings.Repeat("b", 10), "")))
+	long := conversation("1h", user(text(strings.Repeat("b", 10), "")))
+	for scope, req := range map[string]chat.Request{minutes: short, hour: long} {
+		_, commit := c.Price(scope, m.Prompt(req), anthropic)
+		commit()
+	}
+	var saved []byte
+	if err := c.Save(func(data []byte) error { saved = data; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(saved, []byte("sk-")) || bytes.Contains(saved, []byte("ssss")) {
+		t.Fatal("the saved cache holds a scope's name or the prompt")
+	}
+	if err := c.Save(func([]byte) error { t.Error("an unchanged cache was written again"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	reads := func(c *Cache, scope string, req chat.Request) bool {
+		bill, _ := c.Price(scope, m.Prompt(req), anthropic)
+		return bill.CacheRead == 2000
+	}
+
+	clock = clock.Add(4 * time.Minute)
+	next := cacheAt(&clock)
+	if err := next.Load(saved); err != nil {
+		t.Fatal(err)
+	}
+	damaged := bytes.Clone(saved)
+	damaged[len(cacheMagic)] ^= 1
+	for name, data := range map[string][]byte{"damaged": damaged, "torn": saved[:len(saved)-3], "empty": nil} {
+		if err := next.Load(data); err == nil {
+			t.Errorf("a %s file loaded", name)
+		}
+	}
+	if !reads(next, minutes, short) || !reads(next, hour, long) {
+		t.Fatal("4 minutes after the save, the loaded cache does not read what the saved one wrote")
+	}
+
+	clock = clock.Add(2 * time.Minute)
+	late := cacheAt(&clock)
+	if err := late.Load(saved); err != nil {
+		t.Fatal(err)
+	}
+	if reads(late, minutes, short) || !reads(late, hour, long) {
+		t.Fatal("6 minutes after the save, want the five-minute prefix gone and the hour's kept")
+	}
+}
+
+// Prefix names are the same in every process, so a cache one process saved
+// means the same prompts to the next one (Cache.Load): another run of this
+// test binary names a prompt exactly as this one does.
+func TestPrefixNamesAreTheSameInEveryProcess(t *testing.T) {
+	prompt := letters(t).Prompt(conversation("5m", user(text("read main.go", "")), assistant(text("ok", "1h"))))
+	names := fmt.Sprintf("names %v", prompt.blocks)
+	if os.Getenv("QUICK2API_TEST_PREFIX_NAMES") != "" {
+		fmt.Println(names)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPrefixNamesAreTheSameInEveryProcess$")
+	cmd.Env = append(os.Environ(), "QUICK2API_TEST_PREFIX_NAMES=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), names+"\n") {
+		t.Fatalf("another process named the prompt\n%s\nthis one named it\n%s", out, names)
 	}
 }
 

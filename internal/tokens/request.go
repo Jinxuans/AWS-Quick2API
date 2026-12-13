@@ -2,9 +2,10 @@ package tokens
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"hash/maphash"
+	"hash"
 	"image"
 	_ "image/gif" // image.DecodeConfig reads the sizes of the picture types a client sends
 	_ "image/jpeg"
@@ -268,44 +269,39 @@ func compactJSON(raw json.RawMessage) string {
 
 // prefixHash names the prefixes of a prompt: each block's name covers the
 // name of every block before it, so two prompts name a prefix alike exactly
-// as far as they agree. Two seeded 64-bit hashes make collisions negligible;
-// the seeds are the process's own, so names never outlive it, and neither
-// does the cache they key.
+// as far as they agree. A name is SHA-256 cut to 128 bits: no client can
+// make two prompts collide, and every process names a prompt alike, so the
+// cache they key survives a restart (Cache.Save).
 type prefixHash struct {
-	a, b maphash.Hash
-	sum  [2]uint64
+	h      hash.Hash
+	sum    [2]uint64
+	digest [sha256.Size]byte
+	// buf carries what is hashed: SHA-256 takes no string, and converting
+	// each field would copy the whole prompt once more.
+	buf [4096]byte
 }
 
-var prefixSeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
-
-func newPrefixHash() *prefixHash {
-	h := &prefixHash{}
-	h.a.SetSeed(prefixSeeds[0])
-	h.b.SetSeed(prefixSeeds[1])
-	return h
-}
+func newPrefixHash() *prefixHash { return &prefixHash{h: sha256.New()} }
 
 // begin starts the next block, of kind, on top of the prefix so far.
 func (h *prefixHash) begin(kind byte) {
-	h.a.Reset()
-	h.b.Reset()
-	var buf [17]byte
-	binary.LittleEndian.PutUint64(buf[:8], h.sum[0])
-	binary.LittleEndian.PutUint64(buf[8:16], h.sum[1])
-	buf[16] = kind
-	h.a.Write(buf[:])
-	h.b.Write(buf[:])
+	h.h.Reset()
+	binary.LittleEndian.PutUint64(h.buf[:8], h.sum[0])
+	binary.LittleEndian.PutUint64(h.buf[8:16], h.sum[1])
+	h.buf[16] = kind
+	h.h.Write(h.buf[:17])
 }
 
 // field adds one field of the block, its length first, so that fields
 // cannot run into each other.
 func (h *prefixHash) field(s string) {
-	var n [8]byte
-	binary.LittleEndian.PutUint64(n[:], uint64(len(s)))
-	h.a.Write(n[:])
-	h.b.Write(n[:])
-	h.a.WriteString(s)
-	h.b.WriteString(s)
+	binary.LittleEndian.PutUint64(h.buf[:8], uint64(len(s)))
+	n := copy(h.buf[8:], s)
+	h.h.Write(h.buf[:8+n])
+	for s = s[n:]; s != ""; s = s[n:] {
+		n = copy(h.buf[:], s)
+		h.h.Write(h.buf[:n])
+	}
 }
 
 func (h *prefixHash) flag(on bool) {
@@ -318,6 +314,7 @@ func (h *prefixHash) flag(on bool) {
 
 // end finishes the block and returns the name of the prefix it ends.
 func (h *prefixHash) end() [2]uint64 {
-	h.sum = [2]uint64{h.a.Sum64(), h.b.Sum64()}
+	sum := h.h.Sum(h.digest[:0])
+	h.sum = [2]uint64{binary.LittleEndian.Uint64(sum[:8]), binary.LittleEndian.Uint64(sum[8:16])}
 	return h.sum
 }

@@ -1,5 +1,5 @@
-import type { RequestRecord } from "../types";
-import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, sessionHue, shortAccountId } from "../format";
+import type { RequestRecord, TokenCount } from "../types";
+import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtNum, sessionHue, shortAccountId } from "../format";
 import { useRequestLink } from "../requestLink";
 import { Empty, Pill } from "./ui";
 
@@ -28,6 +28,19 @@ function SessionChip({ r, onSession }: { r: RequestRecord; onSession?: (id: stri
   );
 }
 
+function breakdown(label: string, t: TokenCount, billed: boolean): string {
+  return `${label}${billed ? "（计费）" : ""}：输入 ${fmtNum(t.input_tokens)} · 缓存读 ${fmtNum(t.cache_read_tokens)} · 缓存写 ${fmtNum(t.cache_write_tokens)} · 输出 ${fmtNum(t.output_tokens)}`;
+}
+
+function TokensCell({ t }: { t: TokenCount }) {
+  return (
+    <>
+      {fmtCompact(t.total_tokens)}
+      {t.cache_read_tokens > 0 && <span className="cache-tok"> / {fmtCompact(t.cache_read_tokens)}</span>}
+    </>
+  );
+}
+
 function StatusCell({ r }: { r: RequestRecord }) {
   if (r.status === "ok") return r.cached ? <Pill tone="info" title="回复缓存命中，未发给 Quick">缓存</Pill> : <Pill tone="ok">{r.http_status || 200}</Pill>;
   return <Pill tone="err" title={r.status}>{r.http_status || r.status}</Pill>;
@@ -46,7 +59,8 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
             <th>模型</th>
             <th className="col-hide-sm">账号</th>
             <th className="col-hide-md">会话</th>
-            <th className="num">Token / 缓存</th>
+            <th className="num">{detailed ? "上游 Token / 缓存" : "Token / 缓存"}</th>
+            {detailed && <th className="num col-hide-sm" title="网关按客户端请求自己数的量，每个 Key 都记；标「计费」的请求按它计费">本地 Token / 缓存</th>}
             <th className="num col-hide-sm">首字 / 总耗时</th>
             {detailed && <th className="num col-hide-md">速度</th>}
             {detailed && <th className="col-hide-md">标记</th>}
@@ -74,10 +88,15 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                 <td className="col-hide-md">
                   {r.session_id ? <SessionChip r={r} onSession={onSession} /> : "-"}
                 </td>
-                <td className="num mono">
-                  {fmtCompact(r.total_tokens)}
-                  {r.cache_read_tokens > 0 && <span className="cache-tok"> / {fmtCompact(r.cache_read_tokens)}</span>}
+                <td className="num mono" title={detailed ? breakdown("Quick 上游报告", r, !!r.local && !r.billed_local) : undefined}>
+                  <TokensCell t={r} />
                 </td>
+                {detailed && (
+                  <td className="num mono col-hide-sm" title={r.local ? breakdown("本地计数", r.local, !!r.billed_local) : "没有本地计数：Quick 没报用量，或请求早于本地计数"}>
+                    {r.billed_local && <><span className="tag">计费</span> </>}
+                    {r.local ? <TokensCell t={r.local} /> : "-"}
+                  </td>
+                )}
                 <td className="num mono col-hide-sm">{r.ttft_ms ? fmtLatency(r.ttft_ms) : "--"} / {fmtElapsed(r.latency_ms)}</td>
                 {detailed && <td className="num mono col-hide-md">{tps(r)}{tps(r) !== "--" && <span className="t-muted"> tok/s</span>}</td>}
                 {detailed && (

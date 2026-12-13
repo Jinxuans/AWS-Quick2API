@@ -590,8 +590,8 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		}
 	}
 
-	// Priced once for every attempt the request makes; a local bill writes
-	// the key's prompt cache only once the request is billed.
+	// Counted once for every attempt the request makes; the count writes the
+	// key's prompt cache only once the request is billed.
 	bill := s.newBilling(requestKey(r.Context()), opts)
 
 	tried := make(map[string]bool)
@@ -793,22 +793,21 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if !directive.firstOut.IsZero() {
 				ttft = directive.firstOut.Sub(started)
 			}
-			billed := bill.usage(directive.usage)
-			bill.charged(billed)
+			local := bill.count(directive.usage)
+			bill.charged(directive.usage)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
-				usage: directive.usage, billed: billed, toolCalls: directive.toolCalls, ttft: ttft,
+				usage: directive.usage, local: local, billedLocal: bill.local, toolCalls: directive.toolCalls, ttft: ttft,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),
 			})
 			if recorder != nil {
 				s.learnReply(id, cacheKey, recorder, directive.status)
 			}
-			outcome := turnOutcome{status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, usage: directive.usage, errMsg: directive.errMsg}
-			if bill != nil {
-				outcome.billed = billed
-			}
-			rl.end(r.Context(), outcome)
+			rl.end(r.Context(), turnOutcome{
+				status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, errMsg: directive.errMsg,
+				usage: directive.usage, local: local, billedLocal: bill.local,
+			})
 			return
 		}
 	}

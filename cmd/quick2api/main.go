@@ -243,7 +243,13 @@ func main() {
 	} else {
 		log.Printf("[quick2api] usage state: %s (restored: %t)", usagePath, restored)
 	}
-	handler.StartUsageSaver(bgCtx, time.Minute)
+	promptCachePath := filepath.Join(cfg.DataDir, "prompt_cache.bin")
+	if restored, err := handler.EnablePromptCacheState(promptCachePath); err != nil {
+		log.Printf("[quick2api] WARNING: the prompt cache starts empty: %v", err)
+	} else {
+		log.Printf("[quick2api] prompt cache: %s (restored: %t)", promptCachePath, restored)
+	}
+	handler.StartStateSaver(bgCtx, time.Minute)
 	keyPolicies, err := apikeys.Open(cfg.APIKeyPolicyFile)
 	if err != nil {
 		log.Fatalf("[quick2api] %v", err)

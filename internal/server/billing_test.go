@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"quick2api/internal/chat"
 	"quick2api/internal/config"
 	"quick2api/internal/quick"
+	"quick2api/internal/telemetry"
 	"quick2api/internal/tokens"
 )
 
@@ -44,25 +48,35 @@ func jsonString(s string) string {
 	return string(encoded)
 }
 
+// cachedSystemTurns are two turns of a /v1/messages conversation whose
+// system prompt carries a breakpoint, and that prompt's tokens.
+func cachedSystemTurns(t *testing.T, srv *Server) (first, second string, systemTokens int) {
+	t.Helper()
+	system := `[{"type":"text","text":` + jsonString(strings.Repeat("You are a careful assistant who reads every file before changing it. ", 80)) + `,"cache_control":{"type":"ephemeral"}}]`
+	first = `{"model":"quick-opus-5.5","max_tokens":64,"system":` + system + `,"messages":[{"role":"user","content":"read main.go"}]}`
+	second = `{"model":"quick-opus-5.5","max_tokens":64,"system":` + system + `,"messages":[
+		{"role":"user","content":"read main.go"},{"role":"assistant","content":"ok"},{"role":"user","content":"now rename the handler"}]}`
+	systemTokens = srv.counter.Request(chat.Request{System: parseMessages(t, first).System}).Total()
+	if systemTokens < minCacheTokens {
+		t.Fatalf("the system prompt is %d tokens, too short to cache", systemTokens)
+	}
+	return first, second, systemTokens
+}
+
 // A key billed locally is told, and charged, the client's own prompt as the
 // gateway counts it: the system prompt its breakpoint marks is written on
 // the first turn and read on the next, the rest is input, and the output is
-// Quick's. Cleared, the key is billed what Quick reports again.
+// Quick's. Cleared, the key is billed what Quick reports again, and the
+// gateway's count is still recorded next to it, unbilled.
 func TestLocalBillingBillsTheClientsPrompt(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	logLines := requestLogLines(t, srv)
 	stub.onUser = quickReportsItsOwnPrompt
 	if err := srv.keys.SetPolicy("sk-test", &apikeys.Policy{BillingMode: config.BillingLocal}); err != nil {
 		t.Fatal(err)
 	}
-	system := `[{"type":"text","text":` + jsonString(strings.Repeat("You are a careful assistant who reads every file before changing it. ", 80)) + `,"cache_control":{"type":"ephemeral"}}]`
-	first := `{"model":"quick-opus-5.5","max_tokens":64,"system":` + system + `,"messages":[{"role":"user","content":"read main.go"}]}`
-	second := `{"model":"quick-opus-5.5","max_tokens":64,"system":` + system + `,"messages":[
-		{"role":"user","content":"read main.go"},{"role":"assistant","content":"ok"},{"role":"user","content":"now rename the handler"}]}`
-	systemTokens := srv.counter.Request(chat.Request{System: parseMessages(t, first).System}).Total()
-	if systemTokens < minCacheTokens {
-		t.Fatalf("the system prompt is %d tokens, too short to cache", systemTokens)
-	}
+	first, second, systemTokens := cachedSystemTurns(t, srv)
 	firstTokens := srv.counter.Request(parseMessages(t, first)).Total()
 	secondTokens := srv.counter.Request(parseMessages(t, second)).Total()
 
@@ -98,6 +112,59 @@ func TestLocalBillingBillsTheClientsPrompt(t *testing.T) {
 	w := postAPI(srv, "/v1/messages", second)
 	if got, want := clientUsage(t, "anthropic", false, w.Body.String()), [4]int{4, 58000, 1200, 7}; got != want {
 		t.Fatalf("billed upstream: usage = %v, want Quick's %v", got, want)
+	}
+	if charged := srv.keyLimits("sk-test").Usage.Tokens; charged != int64(firstTokens+secondTokens+14)+4+58000+1200+7 {
+		t.Fatalf("billed upstream, the key was charged %d tokens in all", charged)
+	}
+	recent := srv.metrics.Snapshot().Recent // newest first
+	if len(recent) != 3 || !recent[1].BilledLocal || !recent[2].BilledLocal || recent[0].BilledLocal {
+		t.Fatalf("recorded requests = %+v, want two billed locally and the last not", recent)
+	}
+	local := recent[0].Local
+	if local == nil || recent[0].TotalTokens != 4+58000+1200+7 ||
+		*local != (telemetry.TokenCount{InputTokens: secondTokens - systemTokens, CacheReadTokens: systemTokens, OutputTokens: 7, TotalTokens: secondTokens + 7}) {
+		t.Fatalf("billed upstream, the request recorded Quick's %d tokens and the count %+v", recent[0].TotalTokens, local)
+	}
+	ends := linesOfType(logLines(), "turn_end")
+	if len(ends) != 3 || ends[1]["billed_local"] != true || ends[2]["billed_local"] != nil {
+		t.Fatalf("turn_end lines = %v", ends)
+	}
+	if logged, _ := ends[2]["local"].(map[string]any); logged["cache_read"] != float64(systemTokens) || logged["input"] != float64(secondTokens-systemTokens) {
+		t.Fatalf("the last turn_end logged the count %v", ends[2]["local"])
+	}
+}
+
+// The prompt cache is saved with the server's state and read back by the
+// next process: after a restart the conversation's next turn still reads the
+// prefix it wrote before, and the file names no API key.
+func TestPromptCacheSurvivesARestart(t *testing.T) {
+	stub := newGatewayStub(t)
+	stub.onUser = quickReportsItsOwnPrompt
+	path := filepath.Join(t.TempDir(), "prompt_cache.bin")
+	before := newAccountsServer(t, stub.srv.URL, "a1")
+	first, second, systemTokens := cachedSystemTurns(t, before)
+	if restored, err := before.EnablePromptCacheState(path); restored || err != nil {
+		t.Fatalf("no file yet: restored %t, %v", restored, err)
+	}
+	if w := postAPI(before, "/v1/messages", first); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if err := before.FlushState(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || bytes.Contains(data, []byte("sk-test")) {
+		t.Fatalf("the saved cache (%v) must not name the key", err)
+	}
+
+	after := newAccountsServer(t, stub.srv.URL, "a1")
+	if restored, err := after.EnablePromptCacheState(path); !restored || err != nil {
+		t.Fatalf("restored %t, %v", restored, err)
+	}
+	if w := postAPI(after, "/v1/messages", second); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if local := after.metrics.Snapshot().Recent[0].Local; local == nil || local.CacheReadTokens != systemTokens || local.CacheWriteTokens != 0 {
+		t.Fatalf("the turn after the restart was counted %+v, want the system prompt's %d tokens read", local, systemTokens)
 	}
 }
 
@@ -152,7 +219,7 @@ func TestCountTokensFollowsTheKeysBillingMode(t *testing.T) {
 // A local bill leaves out what Quick answered the staged parts of a prompt
 // with, and reports an hour's cache write in Anthropic's split.
 func TestLocalBillLeavesOutStagedAcknowledgements(t *testing.T) {
-	b := &billing{bill: tokens.Bill{Input: 10, CacheRead: 20, CacheWrite: 30, CacheWrite1h: 5}, commit: func() {}}
+	b := &billing{local: true, bill: tokens.Bill{Input: 10, CacheRead: 20, CacheWrite: 30, CacheWrite1h: 5}, commit: func() {}}
 	got := b.usage(&quick.TurnUsage{InputTokens: 4, CacheReadTokens: 58000, OutputTokens: 50, StagedOutputTokens: 8, ServedModelID: "m"})
 	want := quick.TurnUsage{InputTokens: 10, CacheReadTokens: 20, CacheWriteTokens: 35, CacheWrite1hTokens: 5, OutputTokens: 42, TotalTokens: 107, ServedModelID: "m"}
 	if *got != want {

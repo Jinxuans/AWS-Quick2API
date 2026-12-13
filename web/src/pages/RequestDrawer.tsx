@@ -30,8 +30,10 @@ interface Ev {
   [k: string]: unknown;
   blocks?: Block[];
   usage?: { input: number; cache_read: number; cache_write: number; output: number };
-  /** What the key was charged when it bills by the gateway's own count. */
-  billed?: { input: number; cache_read: number; cache_write: number; cache_write_1h?: number; output: number };
+  /** The gateway's own count of the request, recorded for every key. */
+  local?: { input: number; cache_read: number; cache_write: number; cache_write_1h?: number; output: number };
+  /** The key was charged `local`, not `usage`. */
+  billed_local?: boolean;
   error?: { code?: string; msg?: string };
 }
 interface Turn { req: string; t: number; model?: string; latency_ms?: number; attempts?: number; status?: string }
@@ -119,7 +121,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
   };
 
   const u = end?.usage;
-  const b = end?.billed;
+  const l = end?.local;
   const str = (v: unknown) => (v === undefined || v === null || v === "" ? "-" : String(v));
   const kv: [string, ReactNode][] = detail
     ? [
@@ -132,13 +134,13 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
         ["首字", end?.ttft_ms ? fmtLatency(Number(end.ttft_ms)) : "--"],
         ["尝试次数", str(end?.attempts)],
         ["结束 / 会话", [STOP_LABEL[String(end?.stop)], CLOSE_LABEL[String(end?.close)]].filter(Boolean).join(" · ") || "-"],
-        ["输入 / 缓存读 / 写", u ? <span className="mono">{fmtCompact(u.input)} / <span className="cache-tok">{fmtCompact(u.cache_read)}</span> / {fmtCompact(u.cache_write)}</span> : "-"],
-        ["输出", u ? fmtCompact(u.output) : "-"],
-        ...(b
+        ["上游 输入 / 缓存读 / 写", u ? <span className="mono">{fmtCompact(u.input)} / <span className="cache-tok">{fmtCompact(u.cache_read)}</span> / {fmtCompact(u.cache_write)}</span> : "-"],
+        ["上游 输出", u ? fmtCompact(u.output) : "-"],
+        ...(l
           ? ([[
-              "计费（本地计数）",
-              <span className="mono" title={b.cache_write_1h ? `缓存写入中 ${b.cache_write_1h} 个按 1 小时缓存` : undefined}>
-                {fmtCompact(b.input)} / <span className="cache-tok">{fmtCompact(b.cache_read)}</span> / {fmtCompact(b.cache_write)} · 输出 {fmtCompact(b.output)}
+              end?.billed_local ? "本地计数（计费）" : "本地计数（未计费）",
+              <span className="mono" title={l.cache_write_1h ? `缓存写入中 ${l.cache_write_1h} 个按 1 小时缓存` : undefined}>
+                {fmtCompact(l.input)} / <span className="cache-tok">{fmtCompact(l.cache_read)}</span> / {fmtCompact(l.cache_write)} · 输出 {fmtCompact(l.output)}
               </span>,
             ]] as [string, ReactNode][])
           : []),

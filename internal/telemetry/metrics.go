@@ -32,6 +32,12 @@ type RequestRecord struct {
 	CacheWriteTokens int     `json:"cache_write_tokens"`
 	TotalTokens      int     `json:"total_tokens"`
 	CostUSD          float64 `json:"cost_usd,omitempty"`
+	// Local is the gateway's own count of the request (billing_mode local),
+	// kept for every key next to what Quick reported above; nil when Quick
+	// reported no usage. BilledLocal marks a request whose key was charged
+	// Local instead.
+	Local       *TokenCount `json:"local,omitempty"`
+	BilledLocal bool        `json:"billed_local,omitempty"`
 	// SessionID is the conversation log session; empty when the request log is off.
 	SessionID  string `json:"session_id,omitempty"`
 	SessionNew bool   `json:"session_new,omitempty"`
@@ -41,6 +47,15 @@ type RequestRecord struct {
 	// Warm marks a request whose conversation ran on a spare socket dialed
 	// ahead of time, which skipped the dial.
 	Warm bool `json:"warm,omitempty"`
+}
+
+// TokenCount is one count of a request's tokens.
+type TokenCount struct {
+	InputTokens      int `json:"input_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 // TotalsSnapshot summarizes aggregate request and token activity since startup or last reset.

@@ -99,10 +99,11 @@ type turnOutcome struct {
 	httpStatus int
 	finish     string
 	usage      *quick.TurnUsage
-	// billed is what a key billed by the gateway's own count was charged,
-	// nil when it was charged usage.
-	billed *quick.TurnUsage
-	errMsg string
+	// local is the gateway's own count of the request (billing.go);
+	// billedLocal says its key was charged that, not usage.
+	local       *quick.TurnUsage
+	billedLocal bool
+	errMsg      string
 	// cached marks a reply served from the reply cache: it opened no session.
 	cached bool
 }
@@ -407,8 +408,9 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 		end.Usage = &convlog.Usage{Input: u.InputTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheWriteTokens, Output: u.OutputTokens}
 		end.ServedModel = servedModelID(u)
 	}
-	if b := out.billed; b != nil {
-		end.Billed = &convlog.Usage{Input: b.InputTokens, CacheRead: b.CacheReadTokens, CacheWrite: b.CacheWriteTokens, CacheWrite1h: b.CacheWrite1hTokens, Output: b.OutputTokens}
+	if l := out.local; l != nil {
+		end.Local = &convlog.Usage{Input: l.InputTokens, CacheRead: l.CacheReadTokens, CacheWrite: l.CacheWriteTokens, CacheWrite1h: l.CacheWrite1hTokens, Output: l.OutputTokens}
+		end.BilledLocal = out.billedLocal
 	}
 	if status != "ok" {
 		end.Error = logError(out.status, out.errMsg)

@@ -38,11 +38,15 @@ func (s *Server) CancelInflight() {
 	s.shutdownCancel()
 }
 
-// FlushState writes the state the server owns: usage statistics, key policies
-// and console sessions. The caller runs it after the drain, before exiting.
+// FlushState writes the state the server owns: usage statistics, the prompt
+// cache, key policies and console sessions. The caller runs it after the
+// drain, before exiting.
 func (s *Server) FlushState() error {
 	var errs []error
 	if err := s.SaveUsageState(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := s.SavePromptCacheState(); err != nil {
 		errs = append(errs, err)
 	}
 	if err := s.FlushKeyPolicies(); err != nil {

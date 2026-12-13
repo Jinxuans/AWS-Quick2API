@@ -139,8 +139,8 @@ type Diagnostic struct {
 }
 
 // Usage is a usage report, before any protocol conversion: Quick's own, or
-// what the gateway billed. CacheWrite1h is the part of CacheWrite cached for
-// an hour, which only a bill names.
+// the gateway's count. CacheWrite1h is the part of CacheWrite cached for an
+// hour, which only the gateway's count names.
 type Usage struct {
 	Input        int `json:"input"`
 	CacheRead    int `json:"cache_read"`
@@ -161,9 +161,11 @@ type TurnEnd struct {
 	TTFTMs    int64  `json:"ttft_ms,omitempty"`
 	Attempts  int    `json:"attempts"`
 	Usage     *Usage `json:"usage,omitempty"`
-	// Billed is what the request's key was charged when its billing mode is
-	// local: the client's request as the gateway counted it, not Usage.
-	Billed *Usage `json:"billed,omitempty"`
+	// Local is the gateway's own count of the client's request (billing_mode
+	// local), recorded for every key next to Usage; BilledLocal says the key
+	// was charged Local rather than Usage.
+	Local       *Usage `json:"local,omitempty"`
+	BilledLocal bool   `json:"billed_local,omitempty"`
 	// ServedModel is the model Quick reported serving the reply, as Quick
 	// names it (us.anthropic.claude-opus-5-5); "" when it sent no usage.
 	ServedModel string `json:"served_model,omitempty"`

@@ -8,7 +8,7 @@ import (
 
 // The console's usage statistics (metrics.go in telemetry) are kept in
 // memory. EnableUsageState reads them back from a file at start, and
-// StartUsageSaver and SaveUsageState write them out, so a restart does not
+// StartStateSaver and SaveUsageState write them out, so a restart does not
 // empty the overview.
 
 // EnableUsageState restores the saved statistics from path and keeps saving
@@ -38,10 +38,11 @@ func (s *Server) SaveUsageState() error {
 	return s.metrics.Save(s.usagePath)
 }
 
-// StartUsageSaver saves the statistics every interval until ctx ends. The
-// caller saves once more after its last request has finished.
-func (s *Server) StartUsageSaver(ctx context.Context, interval time.Duration) {
-	if s.usagePath == "" || interval <= 0 {
+// StartStateSaver saves the statistics and the prompt cache every interval
+// until ctx ends. The caller saves once more after its last request has
+// finished (FlushState).
+func (s *Server) StartStateSaver(ctx context.Context, interval time.Duration) {
+	if s.usagePath == "" && s.promptCachePath == "" || interval <= 0 {
 		return
 	}
 	ticker := time.NewTicker(interval)
@@ -52,8 +53,10 @@ func (s *Server) StartUsageSaver(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.SaveUsageState(); err != nil {
-					log.Printf("[quick2api] WARNING: %v", err)
+				for _, save := range []func() error{s.SaveUsageState, s.SavePromptCacheState} {
+					if err := save(); err != nil {
+						log.Printf("[quick2api] WARNING: %v", err)
+					}
 				}
 			}
 		}

@@ -185,10 +185,22 @@ export interface RequestRecord {
   cache_write_tokens: number;
   total_tokens: number;
   cost_usd?: number;
+  /** The gateway's own count, kept for every key; absent when Quick reported no usage. */
+  local?: TokenCount;
+  /** The key was charged `local`, not what Quick reported. */
+  billed_local?: boolean;
   session_id?: string;
   session_new?: boolean;
   cached?: boolean;
   warm?: boolean;
+}
+
+export interface TokenCount {
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
 }
 
 export interface Totals {

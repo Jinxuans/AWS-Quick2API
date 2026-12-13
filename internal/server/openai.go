@@ -64,15 +64,18 @@ type Server struct {
 	configPath string
 	configMu   sync.Mutex
 	// usagePath is the file the statistics are saved to (usagestate.go);
-	// empty until EnableUsageState.
-	usagePath string
+	// empty until EnableUsageState. promptCachePath is promptCache's
+	// (promptcachestate.go), empty until EnablePromptCacheState.
+	usagePath       string
+	promptCachePath string
 	// update is the console's self-update state (update.go).
 	update updateState
 	// replies answers repeated short requests from memory (replycache.go).
 	replies *replycache.Cache
 	// counter counts the tokens of what a client sends, and promptCache
-	// keeps the prompts each key would have in its API's prompt cache; both
-	// bill the keys whose billing mode is local (billing.go).
+	// keeps the prompts each key would have in its API's prompt cache: the
+	// gateway's own count of every request, which bills the keys whose
+	// billing mode is local (billing.go).
 	counter     *tokens.Counter
 	promptCache *tokens.Cache
 	// responses keeps recent Responses API turns for previous_response_id and
@@ -821,13 +824,14 @@ type chatMetrics struct {
 	status       string
 	httpStatus   int
 	usage        *quick.TurnUsage
-	// billed is what the request's key is charged, when not usage (a key
-	// billed by the gateway's own count, billing.go).
-	billed     *quick.TurnUsage
-	toolCalls  int
-	ttft       time.Duration // 0 when no reply output reached the client
-	sessionID  string
-	sessionNew bool
+	// local is the gateway's own count of the request (billing.go), made
+	// for every key; billedLocal says the key is charged it, not usage.
+	local       *quick.TurnUsage
+	billedLocal bool
+	toolCalls   int
+	ttft        time.Duration // 0 when no reply output reached the client
+	sessionID   string
+	sessionNew  bool
 	// apiKey is the inference key the request used, "" for the console.
 	apiKey string
 	// cached marks a request answered from the reply cache.
@@ -886,6 +890,13 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 		rec.CostUSD = u.CostUSD
 		rec.ServedModel = servedModelID(u)
 	}
+	if l := m.local; l != nil {
+		rec.Local = &telemetry.TokenCount{
+			InputTokens: l.InputTokens, CacheReadTokens: l.CacheReadTokens, CacheWriteTokens: l.CacheWriteTokens,
+			OutputTokens: l.OutputTokens, TotalTokens: l.TotalTokens,
+		}
+		rec.BilledLocal = m.billedLocal
+	}
 	s.metrics.Record(rec)
 	if !m.cached {
 		// A hit says nothing about how Quick is doing.
@@ -894,8 +905,8 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 	// The statistics above keep what Quick reported; the key is charged what
 	// it is billed.
 	charged := u
-	if m.billed != nil {
-		charged = m.billed
+	if m.billedLocal {
+		charged = m.local
 	}
 	var in, read, write, out int64
 	if charged != nil {

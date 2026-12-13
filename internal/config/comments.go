@@ -26,7 +26,8 @@ var defaultComments = map[string]string{
 	"billing_mode": "计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：" +
 		"upstream 用 Quick 上游报的用量，里面含 Quick 自己约 5.8 万 token 的提示词和工具，以及导入、换账号、分段发送产生的缓存写入；" +
 		"local 用网关自己数的客户端请求：输入按校准过的计数器数，再按客户端所用 API 的提示缓存规则（Anthropic 看 cache_control 断点，OpenAI 格式自动前缀缓存）" +
-		"拆成缓存读、缓存写和输入，输出仍用上游数字。统计页的上游用量和成本两种方式下都不变。单个 Key 可在「Key 限制」里另设。保存即生效。",
+		"拆成缓存读、缓存写和输入，输出仍用上游数字。统计页的上游用量和成本两种方式下都不变；本地计数两种方式下都会算，记在请求记录里和上游用量对照。" +
+		"单个 Key 可在「Key 限制」里另设。保存即生效。",
 	"log_retention_days": "请求日志（元数据，不含正文）最后一次写入后保留的天数，小于 0 永久保留。",
 	"request_log_content": "额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。正文保留 " + strconv.Itoa(ContentRetentionDays) +
 		" 天（log_retention_days 更短时随它），连同图片和文件原样落盘、不脱敏，开启前请评估。",
