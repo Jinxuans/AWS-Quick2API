@@ -189,6 +189,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/logs", s.withAdminAuth(s.handleAdminLogs))
 	s.mux.HandleFunc("/admin/logs/clear", s.withAdminAuth(s.handleAdminLogsClear))
 	s.mux.HandleFunc("/admin/logs/export", s.withAdminAuth(s.handleAdminLogsExport))
+	s.mux.HandleFunc("/admin/debug/pprof/", s.withAdminAuth(servePprof))
 	// The console's playground runs turns without an inference key.
 	s.mux.HandleFunc("/admin/playground/models", s.withAdminSession(s.handleModels))
 	s.mux.HandleFunc("/admin/playground/chat", s.withRequestLog(s.withAdminSession(s.handleChatCompletions)))

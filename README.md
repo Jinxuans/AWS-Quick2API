@@ -979,6 +979,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/accounts/outposts` | 只读：读取账号在 Quick 里的全部设备记录并按类型计数（`{"id"}`），结果放进账号状态的 `outposts` 字段，控制台「账号池」的「设备记录」一行用它；不删除任何记录，同一账号同时只运行一个读取或清理，记录多时约需 1 分钟 |
 | `POST /admin/accounts/outposts/clean` | 立即清理单个账号（`{"id"}`）里已确认无用的设备记录，规则与后台定期清理相同（离线超过 1 小时的网关设备和空记录；官方客户端、在线的、其他名字的、本网关仍持有的一律保留）。清理在后台进行（每条约 1 秒，最长 2 小时），马上返回 `202`，账号状态里 `outposts_busy` 为 `true`，`outposts` 的数字随进度更新，结束后 `outposts_busy` 消失。该账号的设备记录正被读取或清理时返回 `409`；网关退出时清理中止 |
 | `GET /admin/logs/export?days=` | 下载运行日志缓冲与最近 `days`（默认 1）天请求日志元数据的 ZIP；不含对话正文 |
+| `GET /admin/debug/pprof/` | Go 运行时性能分析（标准库 `net/http/pprof`）：根路径列出各项；`profile?seconds=60` 采集 60 秒 CPU（默认 30 秒），另有 `heap`、`allocs`、`goroutine?debug=2`、`trace?seconds=5` 等，用法同标准库；采集期间多占少量 CPU。例：`curl -H "Authorization: Bearer <admin_api_key>" -o cpu.pprof "http://127.0.0.1:18082/admin/debug/pprof/profile?seconds=60"`，再 `go tool pprof -top cpu.pprof` |
 | `POST /admin/logs/clear` | 清空运行日志缓冲 |
 | `POST /admin/metrics/reset` | 清零请求计数与延迟统计（`/admin/metrics` 的累计值），账号与 Key 的用量不受影响 |
 | `POST /admin/config/key-policy` | 设置或清除一个推理 Key 的限制，或重置其用量（`{"id","action":"set" \| "clear" \| "reset_usage","policy":{...}}`，Key 以控制台 id 指定；**仅管理员会话**） |
