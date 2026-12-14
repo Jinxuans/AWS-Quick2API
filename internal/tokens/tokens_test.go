@@ -240,6 +240,40 @@ func TestCacheBillsBreakpointsLikeAnthropic(t *testing.T) {
 	}
 }
 
+// The reasoning an assistant turn comes back with is prompt like the rest,
+// read first in its turn: it is counted, the next breakpoint writes it and
+// the turn after reads it, and once a client stops sending it back the turns
+// after it no longer match what was cached.
+func TestThinkingSentBackIsPartOfThePrompt(t *testing.T) {
+	m := letters(t)
+	clock := time.Unix(1_800_000_000, 0)
+	c := cacheAt(&clock)
+	first := conversation("5m", user(text(strings.Repeat("b", 500), "5m")))
+	if got, want := price(t, c, m, first, anthropic, true), (Bill{CacheWrite: 2500}); got != want {
+		t.Fatalf("first turn = %+v, want %+v", got, want)
+	}
+	reply := assistant(text(strings.Repeat("c", 100), ""))
+	reply.Thinking = strings.Repeat("r", 300)
+	history := []chat.Message{user(text(strings.Repeat("b", 500), "")), reply}
+	second := conversation("5m", append(history, user(text(strings.Repeat("d", 200), "5m")))...)
+	if got := m.Request(second).Total(); got != 2000+500+300+100+200 {
+		t.Fatalf("the second turn counts %d tokens, want its thinking's 300 among them", got)
+	}
+	if got, want := price(t, c, m, second, anthropic, true), (Bill{CacheRead: 2500, CacheWrite: 600}); got != want {
+		t.Fatalf("second turn = %+v, want %+v", got, want)
+	}
+	more := []chat.Message{user(text(strings.Repeat("d", 200), "")), assistant(text(strings.Repeat("e", 50), "")), user(text(strings.Repeat("f", 10), "5m"))}
+	third := conversation("5m", append(history, more...)...)
+	if got, want := price(t, c, m, third, anthropic, false), (Bill{CacheRead: 3100, CacheWrite: 60}); got != want {
+		t.Fatalf("third turn = %+v, want %+v", got, want)
+	}
+	dropped := third
+	dropped.Messages = append([]chat.Message{history[0], assistant(text(strings.Repeat("c", 100), ""))}, more...)
+	if got, want := price(t, c, m, dropped, anthropic, false), (Bill{CacheRead: 2500, CacheWrite: 360}); got != want {
+		t.Fatalf("third turn without the thinking = %+v, want %+v", got, want)
+	}
+}
+
 // A prefix lasts five minutes unused, an hour when its breakpoint asks for
 // one, and every read keeps it that long again. An hour's write is billed
 // apart.

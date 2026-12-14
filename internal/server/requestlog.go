@@ -133,6 +133,9 @@ func (s *Server) beginRequestLog(r *http.Request, id string, opts completionOpti
 	if key := requestKey(r.Context()); key != "" {
 		start.Key = keyID(key)
 	}
+	if opts.protocol == "anthropic" {
+		start.CacheControl = &convlog.CacheMarks{Sent: request.CacheMarks, Used: request.Breakpoints()}
+	}
 	if request.System != "" {
 		start.SystemSHA = shortHash([]byte(request.System))
 	}

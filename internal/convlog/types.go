@@ -15,6 +15,21 @@ type TurnStart struct {
 	// Key is the id of the inference key the request came with, as the
 	// console's key list shows it; empty for the console's playground.
 	Key string `json:"key,omitempty"`
+	// CacheControl counts a Messages API request's prompt-cache
+	// breakpoints; nil for the other APIs, which have none.
+	CacheControl *CacheMarks `json:"cache_control,omitempty"`
+}
+
+// CacheMarks are a Messages API request's prompt-cache breakpoints
+// (cache_control): Sent is how many it carried, Used how many the gateway
+// keeps for billing. Sent 0 means none reached the gateway: the client sent
+// none, or something on the way removed them. The rest of Sent sat where the
+// gateway keeps none (thinking and server-tool blocks, mid-conversation
+// system turns, the blocks inside a tool result) or merged with another (the
+// system prompt's blocks, adjacent text blocks).
+type CacheMarks struct {
+	Sent int `json:"sent"`
+	Used int `json:"used"`
 }
 
 // Message is one message's shape without its content. Partial marks a reply

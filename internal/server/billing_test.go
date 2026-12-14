@@ -134,6 +134,46 @@ func TestLocalBillingBillsTheClientsPrompt(t *testing.T) {
 	}
 }
 
+// The thinking a client sends back with an assistant turn is part of the
+// prompt it is billed, as Anthropic keeps it (Claude Opus 4.5 and later):
+// the next turn's breakpoint writes it with the rest of what the turn added.
+func TestLocalBillingCountsTheThinkingSentBack(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	stub.onUser = quickReportsItsOwnPrompt
+	if err := srv.keys.SetPolicy("sk-test", &apikeys.Policy{BillingMode: config.BillingLocal}); err != nil {
+		t.Fatal(err)
+	}
+	task := jsonString(strings.Repeat("Read every file under internal/server before changing the handler. ", 80))
+	thinking := strings.Repeat("The handler is registered twice, so the rename has to touch both places. ", 40)
+	first := `{"model":"quick-opus-5.5","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":` + task + `,"cache_control":{"type":"ephemeral"}}]}]}`
+	second := func(reply string) string {
+		return `{"model":"quick-opus-5.5","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":` + task + `}]},
+			{"role":"assistant","content":[` + reply + `{"type":"text","text":"ok"}]},
+			{"role":"user","content":[{"type":"text","text":"now rename the handler","cache_control":{"type":"ephemeral"}}]}]}`
+	}
+	withThinking := second(`{"type":"thinking","thinking":` + jsonString(thinking) + `,"signature":"c2ln"},`)
+	firstTokens := srv.counter.Request(parseMessages(t, first)).Total()
+	added := srv.counter.Request(parseMessages(t, second(""))).Total() - firstTokens
+	thinkingTokens := srv.counter.Request(chat.Request{System: thinking}).Total()
+	if firstTokens < minCacheTokens || thinkingTokens < 300 {
+		t.Fatalf("the first turn is %d tokens and the thinking %d, too short to tell", firstTokens, thinkingTokens)
+	}
+
+	var got [4]int // input, cache read, cache write, output
+	for _, body := range []string{first, withThinking} {
+		w := postAPI(srv, "/v1/messages", body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		got = clientUsage(t, "anthropic", false, w.Body.String())
+	}
+	if newTokens := got[0] + got[2]; got[1] != firstTokens || newTokens < added+thinkingTokens-2 || newTokens > added+thinkingTokens+2 || got[3] != 7 {
+		t.Fatalf("second turn (input, cache read, cache write, output) = %v, want %d read and the %d tokens it added plus its thinking's %d new",
+			got, firstTokens, added, thinkingTokens)
+	}
+}
+
 // The prompt cache is saved with the server's state and read back by the
 // next process: after a restart the conversation's next turn still reads the
 // prefix it wrote before, and the file names no API key.

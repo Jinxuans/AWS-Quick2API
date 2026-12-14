@@ -146,15 +146,18 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 	if len(request.Messages) == 0 {
 		return chat.Request{}, fmt.Errorf("messages must be a non-empty array")
 	}
-	messages, addedTools, images, err := anthropicMessages(request.Messages)
+	var parse anthropicParse
+	messages, addedTools, images, err := anthropicMessages(request.Messages, &parse)
 	if err != nil {
 		return chat.Request{}, err
 	}
+	systemCache, systemMarks := anthropicSystemCache(request.System)
 	out := chat.Request{
 		Model:           strings.TrimSpace(request.Model),
 		MaxTokens:       request.MaxTokens,
 		System:          anthropicSystem(request.System),
-		SystemCache:     anthropicSystemCache(request.System),
+		SystemCache:     systemCache,
+		CacheMarks:      parse.cacheMarks + systemMarks,
 		Choice:          anthropicToolChoice(request.ToolChoice),
 		NoParallelTools: anthropicNoParallel(request.ToolChoice),
 		Images:          images,
@@ -163,6 +166,9 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 	seenTools := make(map[string]bool)
 	for _, tools := range [][]anthropicTool{request.Tools, addedTools} {
 		for _, tool := range tools {
+			if tool.CacheControl != nil {
+				out.CacheMarks++
+			}
 			if tool.Name == "" || seenTools[tool.Name] {
 				continue
 			}
@@ -200,7 +206,7 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 // before system turns existed (folding follows QuickWay, MIT). Folding them
 // into the system prompt instead would change it every turn and defeat
 // session reuse.
-func anthropicMessages(source []anthropicMessage) ([]chat.Message, []anthropicTool, []chat.Image, error) {
+func anthropicMessages(source []anthropicMessage, p *anthropicParse) ([]chat.Message, []anthropicTool, []chat.Image, error) {
 	// laterUser[i]: a user turn follows message i.
 	laterUser := make([]bool, len(source))
 	seenUser := false
@@ -214,15 +220,15 @@ func anthropicMessages(source []anthropicMessage) ([]chat.Message, []anthropicTo
 	// pending holds reminders from system turns that followed an assistant
 	// turn; they open the next user turn, after its tool results.
 	var pending []chat.Block
-	imageIndex := 0
 	for i, message := range source {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		switch role {
 		case "system":
+			// Parsed even when dropped, to count its breakpoints.
+			blocks, tools := anthropicSystemTurn(message.Content, p)
 			if message.ClearAt == "next_user_message" && laterUser[i] {
 				continue
 			}
-			blocks, tools := anthropicSystemTurn(message.Content)
 			addedTools = append(addedTools, tools...)
 			if len(blocks) == 0 {
 				continue
@@ -237,14 +243,14 @@ func anthropicMessages(source []anthropicMessage) ([]chat.Message, []anthropicTo
 		default:
 			return nil, nil, nil, fmt.Errorf("invalid message role %q", message.Role)
 		}
-		blocks, turnImages, err := anthropicBlocks(role, message.Content, &imageIndex)
+		blocks, turnImages, thinking, err := anthropicBlocks(role, message.Content, p)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		if role == "assistant" {
 			images = nil
 			if len(blocks) > 0 {
-				messages = append(messages, chat.Message{Role: role, Blocks: blocks})
+				messages = append(messages, chat.Message{Role: role, Blocks: blocks, Thinking: thinking})
 			}
 			continue
 		}
@@ -273,11 +279,19 @@ func anthropicMessages(source []anthropicMessage) ([]chat.Message, []anthropicTo
 	return messages, addedTools, images, nil
 }
 
+// anthropicParse is what converting a request's messages counts across
+// them: the images and files so far, which name each by its position, and
+// the cache_control breakpoints on their blocks (chat.Request.CacheMarks).
+type anthropicParse struct {
+	images     int
+	cacheMarks int
+}
+
 // anthropicSystemTurn converts a mid-conversation system turn into reminder
 // text and the tool definitions its tool_addition blocks announce. Tool
 // removals and other first-party system blocks have no equivalent here; tools
 // stay declared for the conversation.
-func anthropicSystemTurn(raw json.RawMessage) ([]chat.Block, []anthropicTool) {
+func anthropicSystemTurn(raw json.RawMessage, p *anthropicParse) ([]chat.Block, []anthropicTool) {
 	var blocks []json.RawMessage
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
@@ -290,14 +304,18 @@ func anthropicSystemTurn(raw json.RawMessage) ([]chat.Block, []anthropicTool) {
 	var tools []anthropicTool
 	for _, rawBlock := range blocks {
 		var block struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-			Tool struct {
+			Type         string                 `json:"type"`
+			Text         string                 `json:"text"`
+			CacheControl *anthropicCacheControl `json:"cache_control"`
+			Tool         struct {
 				Definition anthropicTool `json:"definition"`
 			} `json:"tool"`
 		}
 		if err := json.Unmarshal(rawBlock, &block); err != nil {
 			continue
+		}
+		if block.CacheControl != nil {
+			p.cacheMarks++
 		}
 		switch block.Type {
 		case "text":
@@ -355,36 +373,40 @@ func anthropicSystem(raw json.RawMessage) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// anthropicSystemCache is the system prompt's breakpoint: the one on its
-// last block that has one. A system prompt given as a string has none.
-func anthropicSystemCache(raw json.RawMessage) string {
+// anthropicSystemCache is the system prompt's breakpoint, the one on its
+// last block that has one, and how many of its blocks have one. A system
+// prompt given as a string has none.
+func anthropicSystemCache(raw json.RawMessage) (ttl string, marks int) {
 	var blocks []struct {
 		CacheControl *anthropicCacheControl `json:"cache_control"`
 	}
 	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
+		return "", 0
 	}
-	ttl := ""
 	for _, block := range blocks {
 		if block.CacheControl != nil {
 			ttl = block.CacheControl.ttl()
+			marks++
 		}
 	}
-	return ttl
+	return ttl, marks
 }
 
-func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.Block, []chat.Image, error) {
+// anthropicBlocks converts a message's content, and returns apart the text of
+// the thinking blocks an assistant turn carries.
+func anthropicBlocks(role string, raw json.RawMessage, p *anthropicParse) ([]chat.Block, []chat.Image, string, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
 		if strings.TrimSpace(text) == "" {
-			return nil, nil, nil
+			return nil, nil, "", nil
 		}
-		return []chat.Block{{Type: "text", Text: text}}, nil, nil
+		return []chat.Block{{Type: "text", Text: text}}, nil, "", nil
 	}
 	var blocks []json.RawMessage
 	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return nil, nil, fmt.Errorf("message content must be text or a block array")
+		return nil, nil, "", fmt.Errorf("message content must be text or a block array")
 	}
+	var thinking strings.Builder
 	out := make([]chat.Block, 0, len(blocks))
 	var images []chat.Image
 	for _, rawBlock := range blocks {
@@ -394,6 +416,9 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 		}
 		if err := json.Unmarshal(rawBlock, &kind); err != nil {
 			continue
+		}
+		if kind.CacheControl != nil {
+			p.cacheMarks++
 		}
 		appended := len(out)
 		switch kind.Type {
@@ -408,9 +433,9 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 				out = append(out, chat.Block{Type: "text", Text: block.Text})
 			}
 		case "image":
-			image, ok := anthropicImage(rawBlock, imageIndex)
+			image, ok := anthropicImage(rawBlock, &p.images)
 			if !ok {
-				return nil, nil, chat.ErrUnreadableImage
+				return nil, nil, "", chat.ErrUnreadableImage
 			}
 			images = append(images, image)
 			out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(image)})
@@ -443,21 +468,33 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			if err := json.Unmarshal(rawBlock, &block); err != nil || block.ToolUseID == "" {
 				continue
 			}
-			content := anthropicResultContent(block.Content, imageIndex)
+			content := anthropicResultContent(block.Content, p)
 			out = append(out, chat.Block{
 				Type: "tool_result", ToolUseID: block.ToolUseID,
 				IsError: block.IsError, Content: content,
 			})
-		case "thinking", "redacted_thinking":
+		case "thinking":
 			// Reasoning is not replayable through Quick's transport, and the
-			// signatures this gateway emits carry no upstream state.
+			// signatures this gateway emits carry no upstream state. Only
+			// billing counts it (chat.Message.Thinking).
+			var block struct {
+				Thinking string `json:"thinking"`
+			}
+			if role == "assistant" && json.Unmarshal(rawBlock, &block) == nil && block.Thinking != "" {
+				if thinking.Len() > 0 {
+					thinking.WriteByte('\n')
+				}
+				thinking.WriteString(block.Thinking)
+			}
+		case "redacted_thinking":
+			// Encrypted reasoning: neither replayable nor countable.
 		case "document":
-			file, isFile, ok := anthropicFile(rawBlock, imageIndex)
+			file, isFile, ok := anthropicFile(rawBlock, &p.images)
 			switch {
 			case !isFile:
 				out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})
 			case !ok:
-				return nil, nil, chat.ErrUnreadableFile
+				return nil, nil, "", chat.ErrUnreadableFile
 			default:
 				images = append(images, file)
 				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(file)})
@@ -484,7 +521,7 @@ func anthropicBlocks(role string, raw json.RawMessage, imageIndex *int) ([]chat.
 			out[len(out)-1].Cache = kind.CacheControl.ttl()
 		}
 	}
-	return out, images, nil
+	return out, images, thinking.String(), nil
 }
 
 func anthropicImage(raw json.RawMessage, index *int) (chat.Image, bool) {
@@ -527,7 +564,7 @@ func anthropicImage(raw json.RawMessage, index *int) (chat.Image, bool) {
 // anthropicResultContent converts a tool_result's content. Images keep their
 // source so the transport can upload them; other non-text blocks become a
 // placeholder.
-func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
+func anthropicResultContent(raw json.RawMessage, p *anthropicParse) []chat.Block {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -542,23 +579,27 @@ func anthropicResultContent(raw json.RawMessage, imageIndex *int) []chat.Block {
 	out := make([]chat.Block, 0, len(blocks))
 	for _, rawBlock := range blocks {
 		var block struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type         string                 `json:"type"`
+			Text         string                 `json:"text"`
+			CacheControl *anthropicCacheControl `json:"cache_control"`
 		}
 		if err := json.Unmarshal(rawBlock, &block); err != nil {
 			continue
+		}
+		if block.CacheControl != nil {
+			p.cacheMarks++
 		}
 		switch block.Type {
 		case "text":
 			out = append(out, chat.Block{Type: "text", Text: block.Text})
 		case "image":
-			if image, ok := anthropicImage(rawBlock, imageIndex); ok {
+			if image, ok := anthropicImage(rawBlock, &p.images); ok {
 				out = append(out, chat.Block{Type: "image", Digest: chat.ImageDigest(image), Image: &image})
 				continue
 			}
 			out = append(out, chat.Block{Type: "text", Text: prompts.UnreadableImage})
 		case "document":
-			file, isFile, ok := anthropicFile(rawBlock, imageIndex)
+			file, isFile, ok := anthropicFile(rawBlock, &p.images)
 			switch {
 			case !isFile:
 				out = append(out, chat.Block{Type: "text", Text: anthropicDocumentText(rawBlock)})

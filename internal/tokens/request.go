@@ -43,11 +43,12 @@ func (c Count) Total() int { return c.total }
 
 // Request counts what the client sent: the system prompt, each tool's name,
 // description and schema, and every message's text, tool calls (name and
-// arguments) and tool results. An image costs what its size costs; one whose
-// size is unknown (a URL, history that kept only its digest), and any
-// document, costs the most an image can. Reasoning blocks are not in a
-// chat.Request (chat.Normalize drops them), nor is the gateway's own text:
-// Quick's prompt and the per-turn directives.
+// arguments) and tool results, and the reasoning an assistant turn came back
+// with (chat.Message.Thinking), which Anthropic keeps in the prompt. An image
+// costs what its size costs; one whose size is unknown (a URL, history that
+// kept only its digest), and any document, costs the most an image can. The
+// gateway's own text is not counted: Quick's prompt and the per-turn
+// directives.
 func (m *Counter) Request(req chat.Request) Count {
 	var tools, system, text, images float64
 	m.walk(req, nil, func(b block) {
@@ -81,7 +82,7 @@ type promptBlock struct {
 func (m *Counter) Prompt(req chat.Request) Prompt {
 	n := len(req.Tools) + 1
 	for _, message := range req.Messages {
-		n += len(message.Blocks)
+		n += len(message.Blocks) + 1
 	}
 	p := Prompt{blocks: make([]promptBlock, 0, n)}
 	total := 0.0
@@ -129,8 +130,9 @@ type block struct {
 }
 
 // walk visits the billable blocks of req in the order the model reads them:
-// each tool, the system prompt, then every block of every message. With a
-// prefixHash it names each block's prefix too.
+// each tool, the system prompt, then every message: its thinking, as one
+// block, and each of its blocks. With a prefixHash it names each block's
+// prefix too.
 func (m *Counter) walk(req chat.Request, hash *prefixHash, visit func(block)) {
 	for _, tool := range req.Tools {
 		schema := compactJSON(tool.Schema)
@@ -155,6 +157,15 @@ func (m *Counter) walk(req chat.Request, hash *prefixHash, visit func(block)) {
 	}
 	attached := attachments{req: &req}
 	for _, message := range req.Messages {
+		if message.Thinking != "" {
+			b := block{part: partMessages, text: m.estimate(message.Thinking)}
+			if hash != nil {
+				hash.begin('R')
+				hash.field(message.Thinking)
+				b.prefix = hash.end()
+			}
+			visit(b)
+		}
 		for _, mb := range message.Blocks {
 			b := block{part: partMessages, cache: mb.Cache}
 			if hash != nil {

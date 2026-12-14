@@ -34,6 +34,8 @@ interface Ev {
   local?: { input: number; cache_read: number; cache_write: number; cache_write_1h?: number; output: number };
   /** The key was charged `local`, not `usage`. */
   billed_local?: boolean;
+  /** A Messages API request's cache_control breakpoints: carried, and kept for billing. */
+  cache_control?: { sent: number; used: number };
   error?: { code?: string; msg?: string };
 }
 interface Turn { req: string; t: number; model?: string; latency_ms?: number; attempts?: number; status?: string }
@@ -64,6 +66,8 @@ const DETAIL_ERRORS: Record<string, string> = {
   request_log_disabled: "请求日志不可用。",
   request_not_found: "日志里没有这个请求：可能来自上次重启之前，或日志已过保留期。",
 };
+const CACHE_MARKS_HINT =
+  "请求里的 cache_control 断点。带 0 个：断点没到网关，客户端没发或中转删了。带的比计费用的多：多出的在思考块、服务端工具块、对话中间的 system 消息或工具结果内部，网关不用；或和别的断点合并了（系统提示的几个块、相邻的文字块）。";
 const INLINE_IMAGE = /^image\/(png|jpe?g|gif|webp)$/i;
 const OPEN_LIMIT = 1200;
 
@@ -142,6 +146,12 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
               <span className="mono" title={l.cache_write_1h ? `缓存写入中 ${l.cache_write_1h} 个按 1 小时缓存` : undefined}>
                 {fmtCompact(l.input)} / <span className="cache-tok">{fmtCompact(l.cache_read)}</span> / {fmtCompact(l.cache_write)} · 输出 {fmtCompact(l.output)}
               </span>,
+            ]] as [string, ReactNode][])
+          : []),
+        ...(start?.cache_control
+          ? ([[
+              "缓存断点",
+              <span title={CACHE_MARKS_HINT}>请求带 {fmtNum(start.cache_control.sent)} 个 · 计费用 {fmtNum(start.cache_control.used)} 个</span>,
             ]] as [string, ReactNode][])
           : []),
         ["协议", [detail.session?.protocol, start?.stream ? "SSE" : ""].filter(Boolean).join(" · ") || "-"],

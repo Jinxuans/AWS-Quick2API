@@ -14,7 +14,7 @@ func blockTexts(t *testing.T, content string) string {
 	if err := json.Unmarshal([]byte(content), &messages); err != nil {
 		t.Fatal(err)
 	}
-	converted, _, _, err := anthropicMessages(messages)
+	converted, _, _, err := anthropicMessages(messages, &anthropicParse{})
 	if err != nil {
 		t.Fatal(err)
 	}

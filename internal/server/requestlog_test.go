@@ -164,6 +164,9 @@ func TestRequestLogRecordsConversationWithoutContent(t *testing.T) {
 	if len(starts) != 2 || starts[1]["parent"] != ends[0]["key"] || starts[1]["parent"] == nil {
 		t.Fatalf("the second turn must continue the first turn's key: starts=%v ends=%v", starts, ends)
 	}
+	if starts[0]["cache_control"] != nil {
+		t.Fatalf("a Chat Completions request has no cache_control to count: %v", starts[0])
+	}
 
 	// The second request logs only the message it added: the tool result.
 	messages := linesOfType(lines, "message")
@@ -190,6 +193,44 @@ func TestRequestLogRecordsConversationWithoutContent(t *testing.T) {
 	}
 	if errInfo, _ := refused[0]["error"].(map[string]any); errInfo["code"] != "invalid_api_key" {
 		t.Fatalf("rejected entry must carry the error code: %v", refused[0])
+	}
+}
+
+// A Messages API request's turn_start counts the cache_control breakpoints
+// it carried and those the gateway keeps for billing, wherever the client
+// put them, so a breakpoint that never reached the gateway shows apart from
+// one it dropped or merged.
+func TestRequestLogCountsCacheBreakpoints(t *testing.T) {
+	stub := newGatewayStub(t)
+	stub.onUser = quickReportsItsOwnPrompt
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	logLines := requestLogLines(t, srv)
+	const mark = `"cache_control":{"type":"ephemeral"}`
+	// Sent 11: the system prompt's two, both tools, the first user text, the
+	// server tool call, the system turn, the tool result and the text inside
+	// it, and the last two texts. Used 5: the system prompt's, merged; the
+	// read tool; the first user text; the tool result; the last two texts,
+	// merged.
+	body := `{"model":"quick-opus-5.5","max_tokens":64,
+		"system":[{"type":"text","text":"You are a coding agent.",` + mark + `},{"type":"text","text":"Work in /repo.",` + mark + `}],
+		"tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"},` + mark + `},
+			{"type":"web_search_20250305","name":"web_search",` + mark + `}],
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"open main.go",` + mark + `}]},
+			{"role":"assistant","content":[{"type":"text","text":"Opening it."},{"type":"tool_use","id":"t1","name":"read","input":{"path":"main.go"}},
+				{"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"go"},` + mark + `}]},
+			{"role":"system","content":[{"type":"text","text":"The user switched branches.",` + mark + `}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"package main",` + mark + `}],` + mark + `},
+				{"type":"text","text":"Now rename it.",` + mark + `},{"type":"text","text":"Keep the tests.",` + mark + `}]}]}`
+	if w := postAPI(srv, "/v1/messages", body); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	starts := linesOfType(logLines(), "turn_start")
+	if len(starts) != 1 {
+		t.Fatalf("turn_start lines = %v", starts)
+	}
+	if counted, _ := starts[0]["cache_control"].(map[string]any); counted["sent"] != float64(11) || counted["used"] != float64(5) {
+		t.Fatalf("turn_start counted the breakpoints %v, want 11 sent and 5 used", starts[0]["cache_control"])
 	}
 }
 

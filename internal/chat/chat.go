@@ -43,6 +43,11 @@ type Block struct {
 type Message struct {
 	Role   string  `json:"role"`
 	Blocks []Block `json:"blocks"`
+	// Thinking is the reasoning an assistant turn came back with (Anthropic's
+	// thinking blocks, joined). Quick's transport cannot replay it, so only
+	// billing reads it: Anthropic keeps it in the prompt of every request
+	// that sends it back (Claude Opus 4.5 and later).
+	Thinking string `json:"-"`
 }
 
 // Tool is a caller-declared function.
@@ -106,6 +111,11 @@ type Request struct {
 	// SystemCache is the system prompt's prompt-cache breakpoint, as on a
 	// Block: the one on its last block that has one.
 	SystemCache string
+	// CacheMarks is how many cache_control breakpoints the client's
+	// Messages API request carried, on its tools, system prompt and message
+	// blocks; Breakpoints is how many of them the request keeps. Only the
+	// request log reads it.
+	CacheMarks int
 	// Directive holds instructions derived from this request's options
 	// (tool_choice, response_format). Clients change them per turn, so they
 	// apply to the current turn only and stay out of the conversation key.
@@ -124,6 +134,28 @@ type Request struct {
 	MaxTokens int
 	Effort    string
 	Images    []Image
+}
+
+// Breakpoints is how many prompt-cache breakpoints the request keeps for
+// billing: on its tools, its system prompt and its message blocks.
+func (r Request) Breakpoints() int {
+	n := 0
+	for _, tool := range r.Tools {
+		if tool.Cache != "" {
+			n++
+		}
+	}
+	if r.System != "" && r.SystemCache != "" {
+		n++
+	}
+	for _, message := range r.Messages {
+		for _, block := range message.Blocks {
+			if block.Cache != "" {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // Text returns the concatenated text blocks of a message.
@@ -164,11 +196,11 @@ func (m Message) ResultImages() []Image {
 	return out
 }
 
-// Normalize makes messages safe for both keying and upstream replay: thinking
-// blocks and cache markers disappear, adjacent text blocks merge, and empty
-// text blocks are dropped. A "..." text block in an assistant reply that calls
-// tools is a client's placeholder, not something Quick said, and is dropped
-// too. Roles and tool payloads are preserved verbatim.
+// Normalize makes messages safe for both keying and upstream replay: adjacent
+// text blocks merge, and empty text blocks are dropped. A "..." text block in
+// an assistant reply that calls tools is a client's placeholder, not something
+// Quick said, and is dropped too. Roles and tool payloads are preserved
+// verbatim, and so are the cache markers and thinking only billing reads.
 //
 // Adjacent assistant messages merge into the one reply Quick produced: the
 // Responses API (Codex) sends a reply's text and each tool call as separate
@@ -196,9 +228,10 @@ func Normalize(messages []Message) []Message {
 		}
 		if n := len(out); n > 0 && out[n-1].Role == message.Role && mergeable(message.Role, out[n-1].Blocks, blocks) {
 			out[n-1].Blocks = append(out[n-1].Blocks, blocks...)
+			out[n-1].Thinking += message.Thinking
 			continue
 		}
-		out = append(out, Message{Role: message.Role, Blocks: blocks})
+		out = append(out, Message{Role: message.Role, Blocks: blocks, Thinking: message.Thinking})
 	}
 	for i := range out {
 		if out[i].Role == "assistant" && hasType(out[i].Blocks, "tool_use") {

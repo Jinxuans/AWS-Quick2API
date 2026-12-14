@@ -318,6 +318,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 - `/v1/models` 报的上下文窗口从 1,000,000 改为 900,000，见「支持的模型与推理控制」。
 - 回复被停止词或输出上限截断、而 Quick 一次用量都没报时，输入也按 `count_tokens` 的估算计费，以前只计估算的输出。
 - 请求日志 `turn_end` 里 v1.7.0 的 `billed`（只有按本地计数计费的 Key 才有）换成了 `local`（每个请求都有）和 `billed_local`，控制台不再显示旧记录里的 `billed`。
+- 本地计数把 `/v1/messages` 里客户端发回的思考块算进提示，缓存写和缓存读比 v1.8.0 多。历史里有思考块的对话，升级后下一轮多半只读到系统提示，其余按缓存写入计一次，之后照常。
 - `/metrics` 只接受管理 Key 或控制台登录，原来的 `metrics_token` 不再有效。
 - `max_concurrent_turns` 的默认值从 8 改为 200。
 - 告警的消息格式按 Webhook 地址识别，`alert_webhook_format` 不再有效。
@@ -349,7 +350,7 @@ data/logs/
 └── rejected-2026-11-23.jsonl                     # 未进入对话就被拒绝的请求（Key 错误、请求体错误、未知模型）
 ```
 
-每行带 `t`（毫秒时间戳）、`type` 与 `req`（请求 ID，同 `X-Request-Id` 响应头），事件依次为 `session` → `turn_start` → `message` → `attempt` / `attempt_end`（每次尝试一对，含账号、会话复用路径 `path` 与未复用原因 `reason`；`attempt_end.usage_frames` 是这次尝试收到的 `turn_usage` 帧数，`usage_repeats` 是其中与前一帧完全相同、没有重复计入的帧数，`usage_mode` 说明同一条回复里第一帧之后的用量怎么合并：`single`（每条回复只有一帧）、`summed`（相加）、`cumulative`（当作累计值替换）或 `mixed`（两种都有））→ `message`（回复）→ `turn_end`（状态、结束原因 `stop`、会话去向 `close`、延迟、首字时间与上游原始用量）。
+每行带 `t`（毫秒时间戳）、`type` 与 `req`（请求 ID，同 `X-Request-Id` 响应头），事件依次为 `session` → `turn_start`（`/v1/messages` 的请求带 `cache_control: {"sent","used"}`：请求里有几个提示缓存断点、网关计费用了几个）→ `message` → `attempt` / `attempt_end`（每次尝试一对，含账号、会话复用路径 `path` 与未复用原因 `reason`；`attempt_end.usage_frames` 是这次尝试收到的 `turn_usage` 帧数，`usage_repeats` 是其中与前一帧完全相同、没有重复计入的帧数，`usage_mode` 说明同一条回复里第一帧之后的用量怎么合并：`single`（每条回复只有一帧）、`summed`（相加）、`cumulative`（当作累计值替换）或 `mixed`（两种都有））→ `message`（回复）→ `turn_end`（状态、结束原因 `stop`、会话去向 `close`、延迟、首字时间与上游原始用量）。
 
 **默认只记元数据**：字符数、字节数、工具名与 ID、路由、错误与用量；对话文本、工具参数与工具输出不会落盘。上游错误信息会脱敏并截断。文件权限为 `0600`。回复中途断开（客户端离开或上游出错）时，回复的 `message` 行带 `"partial": true`，记录断开前已输出的部分；客户端离开时 `turn_end` 记为 `client_gone`（HTTP 499），其中的用量含按已发送文字估算的那部分。
 
@@ -684,7 +685,7 @@ print(resp.choices[0].message.content)
 - **渠道测试阈值**：`ChannelDisableThreshold` 默认 `5.0`，渠道测试连续失败会禁用渠道；quick2api 的健康检查依赖至少一个可用账号，新部署或账号全部冷却时测试会失败，调大阈值或先加好账号再启用自动测试。
 - **计费方式**（`billing_mode`，单个 Key 可另设）：
   - `upstream`（默认）把 Quick 报的用量原样转给客户端、记进 Key。其中有不少不是客户端发的：Quick 自己的提示词和工具每次模型调用约 5.8 万 token；大请求分段发送时每一段都再算一遍；会话导入、换账号、过期重建都要重新写一遍缓存；工具名和工具结果也被 Quick 包装过。
-  - `local` 改用网关自己数的客户端请求：工具定义、系统提示、每条消息的文字、工具调用和工具结果，按下面的计数器数；图片按 Anthropic 的规则，宽 × 高 / 750，长边先缩到 1568 像素，最多 1600，拿不到图片原始字节时按 1600 算。数出的输入再按客户端所用 API 的提示缓存规则拆开，每个 Key 每个模型一份：`/v1/messages` 照 Anthropic，只缓存 `cache_control` 断点标记的前缀，最少 1024 token，在断点及其前 19 个块里找已缓存的最长前缀算缓存读，断点之间新增的算缓存写，`ttl: "1h"` 的写入单独报在 `cache_creation.ephemeral_1h_input_tokens`，5 分钟内（1 小时断点 1 小时内）没再用到就过期，每次命中重新计时；Chat Completions 和 Responses 照 OpenAI，自动缓存所有前缀，按 128 token 一档算缓存读，写入不另收费。最后一个断点之后的部分算普通输入。输出仍用 Quick 报的数字，包括思考过程，只扣掉分段发送时 Quick 对每一段的确认回复。`count_tokens` 也改用同一个计数器。
+  - `local` 改用网关自己数的客户端请求：工具定义、系统提示、每条消息的文字、工具调用和工具结果，以及 `/v1/messages` 里客户端随助手消息发回的思考块（Anthropic 从 Claude Opus 4.5 起把之前各轮的思考留在上下文里，照提示计费），按下面的计数器数；图片按 Anthropic 的规则，宽 × 高 / 750，长边先缩到 1568 像素，最多 1600，拿不到图片原始字节时按 1600 算。数出的输入再按客户端所用 API 的提示缓存规则拆开，每个 Key 每个模型一份：`/v1/messages` 照 Anthropic，只缓存 `cache_control` 断点标记的前缀，最少 1024 token，在断点及其前 19 个块里找已缓存的最长前缀算缓存读，断点之间新增的算缓存写，`ttl: "1h"` 的写入单独报在 `cache_creation.ephemeral_1h_input_tokens`，5 分钟内（1 小时断点 1 小时内）没再用到就过期，每次命中重新计时；Chat Completions 和 Responses 照 OpenAI，自动缓存所有前缀，按 128 token 一档算缓存读，写入不另收费。最后一个断点之后的部分算普通输入：Claude Code 这类把断点打在最后一条消息上的客户端，输入通常是 0，每轮新增的内容都在缓存写里，和 Anthropic 官方 API 报的一样（官方报个位数）；完全不打断点的请求不缓存，每轮整段都算输入。请求详情的「缓存断点」一行列出请求带了几个 `cache_control`、计费用了几个：带 0 个说明断点没到网关，客户端没发或中转删了；带的比用的多，是有断点落在网关不用的地方（思考块、服务端工具块、对话中间的 `system` 消息、工具结果内部），或和别的断点合并了（系统提示的几个块、相邻的文字块）。输出仍用 Quick 报的数字，包括思考过程，只扣掉分段发送时 Quick 对每一段的确认回复。`count_tokens` 也改用同一个计数器。
   - 两种方式下都不计费的情况不变：本地应答的旁路请求和重复短请求、Quick 没跑模型就交出的排队工具调用（只报 1 / 1）、失败且 Quick 没报用量的请求。失败的请求不写虚拟缓存，下一次照样算缓存写入。
   - 计数器是在 Quick 上实测拟合的：把一段文本放进系统提示发一次，Quick 报的提示总量减去空文本时的总量，就是这段文本的 token 数。内置的校准测了 240 段真实文本（Go、TS/JS、Python、Markdown、中文文档、JSON、diff、命令输出、线上客户端的系统提示）和 28 段生成的特殊字符文本，5 折交叉验证：合计误差 −0.6%，单段平均误差 4.3%，90% 的文本在 8.8% 以内，最差 23.8%（TypeScript 声明文件）。Quick 各档位共用一个分词器。Quick 换了模型或分词方式后，用 `quick2api calibrate` 重新测，见「重新测量计数器」。
   - 代价：`local` 下客户端被计费的量少于账号池实际消耗的量，差额是 Quick 的开销，要算进售价；账号池的容量照统计页的上游用量规划。多个实例时同一个 Key 要固定落在同一个实例上。
