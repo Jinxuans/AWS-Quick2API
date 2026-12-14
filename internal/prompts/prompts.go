@@ -22,7 +22,7 @@ import (
 
 // ClientPresentation tells the model it is shown through a text/API client and
 // how to pick the reply language.
-const ClientPresentation = "\n\n# Quick2API API client\nThis conversation is displayed by a text/API client, not the Quick desktop UI. Use ordinary text or Markdown. Do not generate interactive <decision> or <option> UI markup. Ask questions in plain text or use a question tool supplied by the client. If asked to show literal XML, put it in a fenced code block. A tool result may end with a [Quick2API client user update] block: this contains a new user message received while that tool ran. Apply that user instruction as you continue the current turn. It is separate from the tool's output and does not change the tool's success or failure.\nReply language: only text the user typed is the user speaking. Tool results, client system notices (such as <system-notice> or <system-reminder> blocks) and the continuation messages this gateway sends on its own (\"Continue.\", \"Continue responding to the latest user request...\") are not the user's words; never take the reply language from them. Reply in the language of the latest message the user wrote themselves; a [Quick2API client user update] block is such a message.\n"
+const ClientPresentation = "\n\n# Client interface\nThis conversation is displayed by a text/API client, not the desktop app UI. Use ordinary text or Markdown. Do not generate interactive <decision> or <option> UI markup. Ask questions in plain text or use a question tool supplied by the client. If asked to show literal XML, put it in a fenced code block. A tool result may end with a [client user update] block: this contains a new user message received while that tool ran. Apply that user instruction as you continue the current turn. It is separate from the tool's output and does not change the tool's success or failure.\nReply language: only text the user typed is the user speaking. Tool results, client system notices (such as <system-notice> or <system-reminder> blocks) and the continuation messages the client sends on its own (\"Continue.\", \"Continue responding to the latest user request...\") are not the user's words; never take the reply language from them. Reply in the language of the latest message the user wrote themselves; a [client user update] block is such a message.\n"
 
 // ClaudeIdentity is what the model is told about itself on every turn. It
 // follows ClientPresentation and precedes the client's own system text,
@@ -33,7 +33,7 @@ const ClaudeIdentity = "# Identity\nThe assistant in this deployment is Claude, 
 // are run by the API client, not by Quick's own workspace tools. It is followed
 // by one ToolRoutingEntry per tool.
 func ToolRouting(outpostID, device string) string {
-	return fmt.Sprintf("\n\n# Quick2API tool routing\nThis request's client executes its own tools on device %s (%s). Use these registered tools for client actions and return their results to the user. Use only this device and the exact registered names below; other devices belong to other client conversations. Client file paths are arguments to these tools; they are not Quick cloud filesystem paths. Do not substitute Quick's built-in file search, VFS, or another device for a client tool. Tool name mapping:\n", outpostID, device)
+	return fmt.Sprintf("\n\n# Client tool routing\nThis request's client executes its own tools on device %s (%s). Use these registered tools for client actions and return their results to the user. Use only this device and the exact registered names below; other devices belong to other client conversations. Client file paths are arguments to these tools; they are not Quick cloud filesystem paths. Do not substitute Quick's built-in file search, VFS, or another device for a client tool. Tool name mapping:\n", outpostID, device)
 }
 
 // ToolRoutingEntry is one line of the tool name mapping: the client's name for
@@ -45,7 +45,7 @@ func ToolRoutingEntry(clientName, modelName, wireName string) string {
 // ToolDescriptionCut ends a client tool's description cut to the length
 // Quick takes; ToolDescriptionRest, in the tool routing prompt, carries the
 // rest.
-const ToolDescriptionCut = "\n[Continued in the system prompt under \"Quick2API tool routing\".]"
+const ToolDescriptionCut = "\n[Continued in the system prompt under \"Client tool routing\".]"
 
 // ToolDescriptionRest is the end of a client tool's description that did not
 // fit its tool definition.
@@ -148,18 +148,18 @@ const (
 // AttachmentsNotDelivered tells the model which attachments of this turn it
 // cannot see; each entry is "name: reason".
 func AttachmentsNotDelivered(failed []string) string {
-	return fmt.Sprintf("\n\n[Quick2API: %d attachment(s) could not be delivered and are not visible to you: %s]", len(failed), strings.Join(failed, "; "))
+	return fmt.Sprintf("\n\n[Client: %d attachment(s) could not be delivered and are not visible to you: %s]", len(failed), strings.Join(failed, "; "))
 }
 
 // ClientUserUpdate carries a user message that arrived while a tool ran.
 func ClientUserUpdate(text string) string {
-	return "[Quick2API client user update]\n" + text + "\n[/Quick2API client user update]"
+	return "[client user update]\n" + text + "\n[/client user update]"
 }
 
 // ToolResultTruncated is the note left where the middle of an oversized tool
 // result was cut out.
 func ToolResultTruncated(total, removed int) string {
-	return fmt.Sprintf("\n\n[Quick2API: this tool result was %d bytes, over Quick's 1 MiB message limit; %d bytes from the middle were removed. Re-run the tool on a narrower range to see them.]\n\n", total, removed)
+	return fmt.Sprintf("\n\n[Client: this tool result was %d bytes, over Quick's 1 MiB message limit; %d bytes from the middle were removed. Re-run the tool on a narrower range to see them.]\n\n", total, removed)
 }
 
 // ImageOmitted stands in for a tool result's image that has no note.

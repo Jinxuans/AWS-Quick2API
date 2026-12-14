@@ -147,7 +147,7 @@ func TestPreloadFailedConfirmationFailsTheTurn(t *testing.T) {
 	h := newPreloadHarness(t)
 	h.confirming(false)
 	h.gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
-		_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": false, "reason": "skill_not_found"}})
+		_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": preloadedSkills[0], "success": false, "reason": "skill_not_found"}})
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_complete", "payload": map[string]any{"text": "ok"}})
 	}
 	h.wantMissing("r1", "failed confirmation", true)

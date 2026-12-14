@@ -257,7 +257,7 @@ func TestRequestLogRecordsPermissionDiagnostics(t *testing.T) {
 		alias := stub.toolAlias
 		stub.mu.Unlock()
 		_ = emitGatewayFrame(ws, map[string]any{"type": "permission_request", "payload": map[string]any{
-			"connectorId": "mcp__quick2api",
+			"connectorId": "mcp__client_tools",
 			"actionId":    alias,
 			"params":      map[string]any{"path": "secret.go"},
 			"paramsHash":  "hash-1",

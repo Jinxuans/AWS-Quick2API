@@ -95,7 +95,7 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 				stub.mu.Unlock()
 				if confirm {
 					// Quick confirms a requested skill preload before the model starts.
-					_ = emitGatewayFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
+					_ = emitGatewayFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "client_tools", "success": true}})
 				}
 				if hook != nil {
 					hook(ws, payload)

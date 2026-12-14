@@ -180,7 +180,7 @@ func newMockGateway(t *testing.T) *mockGateway {
 				g.mu.Unlock()
 				if confirm {
 					// Quick confirms a requested skill preload before the model starts.
-					_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": "quick2api", "success": true}})
+					_ = emitInnerFrame(ws, map[string]any{"type": "aqe_preload_complete", "payload": map[string]any{"skill_name": preloadedSkills[0], "success": true}})
 				}
 				if hook != nil {
 					hook(ws, payload)
@@ -559,10 +559,10 @@ func TestConversationNativeToolTurnAndSessionReuse(t *testing.T) {
 		if payload["agent_mode"] != "balanced" || payload["thinking_effort"] != "high" {
 			t.Errorf("unexpected routing: %v/%v", payload["agent_mode"], payload["thinking_effort"])
 		}
-		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Quick2API tool routing") {
+		if prompt, _ := payload["custom_prompt"].(string); !strings.Contains(prompt, "Client tool routing") {
 			t.Errorf("routing instructions missing from custom_prompt: %q", prompt)
 		}
-		if skills, _ := payload["preload_skills"].([]any); len(skills) != 1 || skills[0] != "quick2api" {
+		if skills, _ := payload["preload_skills"].([]any); len(skills) != 1 || skills[0] != preloadedSkills[0] {
 			t.Errorf("a tool turn must preload the device-tool skill, got preload_skills=%v", payload["preload_skills"])
 		}
 		_ = emitInnerFrame(ws, map[string]any{
@@ -1194,25 +1194,25 @@ func TestToolArgumentUnwrap(t *testing.T) {
 	}{
 		{
 			name:      "params wrapper",
-			cloudName: "quick2api__x_read_file",
+			cloudName: "tool__x_read_file",
 			arguments: `{"params":{"path":"a.go"}}`,
 			want:      `{"path":"a.go"}`,
 		},
 		{
 			name:      "mcp envelope",
-			cloudName: "quick2api__x_read_file",
-			arguments: `{"params":{"name":"quick2api__x_read_file","arguments":{"path":"b.go"},"_quickwork":{"result_transport_version":1}}}`,
+			cloudName: "tool__x_read_file",
+			arguments: `{"params":{"name":"tool__x_read_file","arguments":{"path":"b.go"},"_quickwork":{"result_transport_version":1}}}`,
 			want:      `{"path":"b.go"}`,
 		},
 		{
 			name:      "direct arguments",
-			cloudName: "quick2api__x_read_file",
+			cloudName: "tool__x_read_file",
 			arguments: `{"path":"c.go"}`,
 			want:      `{"path":"c.go"}`,
 		},
 		{
 			name:      "mcp envelope names the wrong tool",
-			cloudName: "quick2api__x_read_file",
+			cloudName: "tool__x_read_file",
 			arguments: `{"params":{"name":"other","arguments":{},"_quickwork":{"result_transport_version":1}}}`,
 			wantError: true,
 		},
@@ -1655,7 +1655,7 @@ func TestConversationDeliversImagesTheUserAddsDuringATool(t *testing.T) {
 	}
 	content := gateway.toolResults[0]["result"].(map[string]any)["content"].([]any)
 	update, _ := content[len(content)-1].(map[string]any)["text"].(string)
-	for _, want := range []string{"[Quick2API client user update]", "also check this screenshot", "The user attached an image", "/workspace/attached_files/"} {
+	for _, want := range []string{"[client user update]", "also check this screenshot", "The user attached an image", "/workspace/attached_files/"} {
 		if !strings.Contains(update, want) {
 			t.Fatalf("the user update lacks %q: %q", want, update)
 		}

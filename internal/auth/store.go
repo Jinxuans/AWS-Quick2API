@@ -271,8 +271,9 @@ type PreloadInfo struct {
 // every conversation leaves one in the Quick account, and accounts holding
 // thousands of them fail to load the client-tool skill far more often
 // (docs/preload-miss-investigation.md, sections 16-18). The kinds are
-// exclusive: Gateway are named "Quick2API ...", Empty are named after their
-// own id and have no tools, Official are Quick's own clients ("device"),
+// exclusive: Gateway carry this gateway's connector capability (older ones
+// are named "Quick2API ..."), Empty are named after their own id and have no
+// tools, Official are Quick's own clients ("device" without that connector),
 // Other is the rest. Online counts across the kinds. Removable are the
 // records the cleanup may remove now; Removed counts those it removed since
 // the gateway started.

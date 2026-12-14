@@ -51,6 +51,8 @@ func TestRemovableOutpost(t *testing.T) {
 		want  string
 	}{
 		{"gateway device, offline for hours", record("Quick2API 0123456789abcdef", "OFFLINE", 3*time.Hour, `["tool"]`), "gateway"},
+		{"gateway device with generic name and current connector", record("device", "OFFLINE", 3*time.Hour, `[{"name":"mcp__client_tools","tools":[]}]`), "gateway"},
+		{"gateway device with generic name and legacy connector", record("device", "OFFLINE", 3*time.Hour, `[{"name":"mcp__quick2api","tools":[]}]`), "gateway"},
 		{"empty record named after its id", record("id-1", "OFFLINE", 3*time.Hour, `[]`), "empty"},
 		{"empty record without a capabilities field", record("id-1", "OFFLINE", 3*time.Hour, ``), "empty"},
 		{"empty record, null capabilities", record("id-1", "OFFLINE", 3*time.Hour, `null`), "empty"},

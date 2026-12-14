@@ -17,9 +17,18 @@ import (
 // documentation moves into the system prompt so nothing is silently lost.
 const maxToolDescription = 8192
 
-// connectorName is the MCP connector this gateway registers on each virtual
+// connectorName is the MCP connector this client registers on each virtual
 // device; permission requests for any other connector are denied.
-const connectorName = "mcp__quick2api"
+const connectorName = "mcp__client_tools"
+
+// legacyConnectorName is the connector earlier versions registered. Device
+// records that still carry it are recognized as the gateway's own so the
+// cleanup can remove them.
+const legacyConnectorName = "mcp__quick2api"
+
+// deviceDisplayName is the display name of a conversation's virtual device,
+// matching the generic name Quick's own desktop clients use.
+const deviceDisplayName = "device"
 
 // preloadedSkills names the skill Quick groups this connector's tools under:
 // the connector name without its "mcp__" prefix. Until the skill is loaded
@@ -146,14 +155,12 @@ func toolAlias(name string) string {
 			slug = append(slug, '_')
 		}
 	}
-	return fmt.Sprintf("quick2api__%s_%s", hex.EncodeToString(digest[:])[:16], slug)
+	return fmt.Sprintf("tool__%s_%s", hex.EncodeToString(digest[:])[:16], slug)
 }
 
-// outpostName is the display name of a conversation's virtual device. It is
-// derived from the thread so an imported history and the live session agree.
-func outpostName(thread string) string {
-	digest := sha256.Sum256([]byte(thread))
-	return "Quick2API " + hex.EncodeToString(digest[:])[:16]
+// outpostName is the display name of a conversation's virtual device.
+func outpostName(_ string) string {
+	return deviceDisplayName
 }
 
 // modelToolName is the name the model sees: device prefix plus wire alias,
@@ -248,7 +255,7 @@ func (r *toolRegistry) capability() map[string]any {
 	}
 	return map[string]any{
 		"name":        connectorName,
-		"description": "Tools provided by the connected Quick2API client",
+		"description": "Tools provided by the connected client",
 		"tools":       tools,
 	}
 }

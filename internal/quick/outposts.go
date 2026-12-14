@@ -43,7 +43,9 @@ const (
 	// outpostMaxFailed consecutive failed removals end a sweep.
 	outpostMaxFailed = 10
 
-	gatewayDevicePrefix = "Quick2API "
+	// legacyGatewayDevicePrefix is the name earlier versions gave their
+	// device records; the cleanup still recognizes them.
+	legacyGatewayDevicePrefix = "Quick2API "
 )
 
 // The device API throttles per account. One removal a second, backing off
@@ -72,15 +74,38 @@ func hasCapabilities(raw json.RawMessage) bool {
 	return true
 }
 
+// hasGatewayCapability reports whether the capabilities carry the connector
+// this client registers. Current gateway devices use the generic display name
+// "device" too, so the capability is what tells them apart from Quick's own
+// clients; earlier versions named them "Quick2API ...".
+func hasGatewayCapability(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var capabilities []struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(unquoteJSON(raw), &capabilities) != nil {
+		return false
+	}
+	for _, capability := range capabilities {
+		if capability.Name == connectorName || capability.Name == legacyConnectorName {
+			return true
+		}
+	}
+	return false
+}
+
 // outpostKind says what a device record is: "gateway" (one a conversation
-// registered, named "Quick2API ..."), "official" (Quick's own clients,
-// named "device"), "empty" (named after its own id and without tools: what
-// a conversation without tools leaves) or "other".
+// registered, carrying the gateway's connector capability or the legacy
+// "Quick2API ..." name), "official" (Quick's own clients, named "device"
+// without that connector), "empty" (named after its own id and without tools:
+// what a conversation without tools leaves) or "other".
 func outpostKind(o outpostRecord) string {
 	switch {
-	case strings.HasPrefix(o.Name, gatewayDevicePrefix):
+	case strings.HasPrefix(o.Name, legacyGatewayDevicePrefix) || hasGatewayCapability(o.Capabilities):
 		return "gateway"
-	case o.Name == "device":
+	case o.Name == deviceDisplayName:
 		return "official"
 	case o.Name == o.ID && !hasCapabilities(o.Capabilities):
 		return "empty"
@@ -124,9 +149,7 @@ func (m *Manager) qbsEvent(ctx context.Context, acct auth.Account, kind string, 
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	setQuickHeaders(request, acct, "application/json")
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, networkFailure(netproxy.SanitizeError(err, proxy))

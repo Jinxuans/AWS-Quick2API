@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/clientversion"
 )
 
 // A dormant session is an idle cloud session whose socket was closed to free a
@@ -400,7 +401,7 @@ func (s sessionState) problem(want int) string {
 func (c *conversation) sessionState(ctx context.Context, thread string) sessionState {
 	raw, err := c.api(ctx, "invokeAgent", map[string]any{
 		"path":             "store/sessions/" + thread,
-		"queryParams":      map[string]string{"_method": "GET"},
+		"queryParams":      map[string]string{"_method": "GET", "surfaceType": surfaceType, "appVersion": clientversion.Version},
 		"body":             map[string]any{},
 		"outpostId":        c.outpost,
 		"workingSessionId": c.working,

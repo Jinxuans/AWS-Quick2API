@@ -107,8 +107,9 @@ func TestBranchKeepsTheDeviceName(t *testing.T) {
 	registered, _ := gateway.puts[0]["name"].(string)
 	prompt, _ := gateway.userMessages[len(gateway.userMessages)-1]["custom_prompt"].(string)
 	gateway.mu.Unlock()
-	if registered != outpostName(root) || !strings.Contains(prompt, modelToolName(registered, "read_file")) ||
-		strings.Contains(prompt, modelToolName(outpostName("branch-1"), "read_file")) {
+	if registered != outpostName(root) || registered != deviceDisplayName ||
+		!strings.Contains(prompt, "("+registered+")") ||
+		!strings.Contains(prompt, modelToolName(registered, "read_file")) {
 		t.Fatalf("the routing on the branch must name the registered device %q:\n%s", registered, prompt)
 	}
 }

@@ -111,11 +111,12 @@ func newSkillTestManager(t *testing.T) *Manager {
 }
 
 func TestDisableAndRestoreCloudSkillsReturnsAccountToItsState(t *testing.T) {
+	ownSkill := strings.TrimPrefix(connectorName, "mcp__")
 	tenant := &fakeSkillTenant{
 		// b's integration entry ignores skill_toggle; c is off as a skill but
 		// on as an integration; kb exists only as an integration.
-		skills:       map[string]bool{"a": true, "b": true, "c": false, "quick2api": true},
-		integrations: map[string]bool{"skill:a": true, "skill:b": true, "skill:c": true, "skill:kb": true, "skill:quick2api": true},
+		skills:       map[string]bool{"a": true, "b": true, "c": false, ownSkill: true},
+		integrations: map[string]bool{"skill:a": true, "skill:b": true, "skill:c": true, "skill:kb": true, "skill:" + ownSkill: true},
 		sticky:       map[string]bool{"b": true},
 	}
 	srv := httptest.NewServer(tenant)
@@ -133,20 +134,20 @@ func TestDisableAndRestoreCloudSkillsReturnsAccountToItsState(t *testing.T) {
 	}
 	skills, integrations := tenant.snapshot()
 	for id, on := range skills {
-		if on && id != "quick2api" {
+		if on && id != ownSkill {
 			t.Fatalf("skill %s still on: %v", id, skills)
 		}
 	}
 	for id, on := range integrations {
-		if on && id != "skill:quick2api" {
+		if on && id != "skill:"+ownSkill {
 			t.Fatalf("integration %s still on: %v", id, integrations)
 		}
 	}
-	if !skills["quick2api"] || !integrations["skill:quick2api"] {
+	if !skills[ownSkill] || !integrations["skill:"+ownSkill] {
 		t.Fatalf("the gateway's own skill was switched off: %v %v", skills, integrations)
 	}
 	for _, call := range tenant.calls {
-		if strings.Contains(call, "quick2api") {
+		if strings.Contains(call, ownSkill) {
 			t.Fatalf("switched the gateway's own skill: %v", tenant.calls)
 		}
 	}

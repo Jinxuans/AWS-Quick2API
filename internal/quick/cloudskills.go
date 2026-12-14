@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"quick2api/internal/auth"
+	"quick2api/internal/clientversion"
 	"quick2api/internal/netproxy"
 )
 
@@ -33,7 +34,7 @@ func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, metho
 	if body == nil {
 		body = map[string]any{}
 	}
-	params := map[string]string{"_method": method, "surfaceType": surfaceType}
+	params := map[string]string{"_method": method, "surfaceType": surfaceType, "appVersion": clientversion.Version}
 	for key, value := range query {
 		params[key] = value
 	}
@@ -41,9 +42,11 @@ func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, metho
 		"eventType": "invokeAgent",
 		"eventBody": map[string]any{
 			"invokeAgent": map[string]any{
-				"path":        path,
-				"queryParams": params,
-				"body":        body,
+				"path":             path,
+				"queryParams":      params,
+				"body":             body,
+				"outpostId":        stableOutpostID(acct),
+				"workingSessionId": NewUUID(),
 			},
 		},
 	})
@@ -54,9 +57,7 @@ func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, metho
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-	req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	setQuickHeaders(req, acct, "application/json")
 	effProxy := m.effectiveProxy(acct)
 	hc, err := m.httpClientForProxy(effProxy)
 	if err != nil {

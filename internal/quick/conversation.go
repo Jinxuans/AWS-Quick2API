@@ -334,6 +334,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	query.Set("token", acct.AccessToken)
 	query.Set("outpostId", outpost)
 	query.Set("workingSessionId", working)
+	query.Set("replayContext", newReplayContext())
 	query.Set("channel", channelName)
 	endpoint.RawQuery = query.Encode()
 
@@ -348,7 +349,7 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		return nil, err
 	}
 	headers := http.Header{}
-	headers.Set("User-Agent", "Amazon Quick/"+clientversion.Version)
+	setQuickWSHeaders(headers, acct, outpost, working)
 	// The connection comes before any REST call: on a full account the dial
 	// fails at once, without a user-info round trip.
 	slot, err := m.reserveSlot(ctx, acct.ID, req.RequestID, !opts.noEvict, opts.onSlot)
@@ -406,28 +407,23 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	go conv.pingLoop(m.heartbeat)
 	// Nothing is attached to the thread yet, and a reattach dial must keep the
 	// dormant session: setup failures close without deleting.
+	connectPayload := map[string]any{
+		"actor_id":    actor,
+		"surfaceType": surfaceType,
+		"outpostId":   outpost,
+		"appVersion":  clientversion.Version,
+	}
+	addDesktopCapabilities(connectPayload)
 	if err := conv.write(map[string]any{
-		"type": "session_connect",
-		"payload": map[string]any{
-			"actor_id":          actor,
-			"surfaceType":       surfaceType,
-			"outpostId":         outpost,
-			"appVersion":        clientversion.Version,
-			"acp_first_text":    1,
-			"user_notification": 1,
-		},
+		"type":    "session_connect",
+		"payload": connectPayload,
 	}); err != nil {
 		conv.closeKeep("session_connect_send_failed")
 		return nil, err
 	}
 	if err := conv.write(map[string]any{
-		"type": "federate_status",
-		"payload": map[string]any{"user": map[string]any{
-			"name":     acct.DisplayName,
-			"email":    acct.Email,
-			"role":     "user",
-			"user_arn": actor,
-		}},
+		"type":    "federate_status",
+		"payload": map[string]any{},
 	}); err != nil {
 		conv.closeKeep("federate_status_send_failed")
 		return nil, err
@@ -486,9 +482,7 @@ func (m *Manager) fetchActor(ctx context.Context, acct auth.Account) (string, er
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-	request.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	setQuickHeaders(request, acct, "application/json")
 	response, err := client.Do(request)
 	if err != nil {
 		return "", networkFailure(netproxy.SanitizeError(err, m.effectiveProxy(acct)))
@@ -1213,7 +1207,7 @@ func (c *conversation) importHistory(ctx context.Context, messages []chat.Messag
 	}
 	if _, err := c.store(ctx, "POST", "store/sessions", map[string]any{
 		"session_id":   c.thread,
-		"title":        "Quick2API conversation",
+		"title":        "New conversation",
 		"session_type": "main",
 		"incognito":    true,
 	}); err != nil {
@@ -1246,7 +1240,7 @@ func (c *conversation) importHistory(ctx context.Context, messages []chat.Messag
 func (c *conversation) store(ctx context.Context, method, path string, body any) (json.RawMessage, error) {
 	result, err := c.api(ctx, "invokeAgent", map[string]any{
 		"path":             path,
-		"queryParams":      map[string]string{"_method": method},
+		"queryParams":      map[string]string{"_method": method, "surfaceType": surfaceType, "appVersion": clientversion.Version},
 		"body":             body,
 		"outpostId":        c.outpost,
 		"workingSessionId": c.working,
@@ -1267,18 +1261,18 @@ func (c *conversation) attachSession() error {
 	if c.mgr != nil {
 		c.mgr.trackLive(c)
 	}
+	payload := map[string]any{
+		"session_id":  c.thread,
+		"focus_only":  true,
+		"incognito":   true,
+		"surfaceType": surfaceType,
+		"outpostId":   c.outpost,
+		"appVersion":  clientversion.Version,
+	}
+	addDesktopCapabilities(payload)
 	return c.write(map[string]any{
-		"type": "session_connect",
-		"payload": map[string]any{
-			"session_id":        c.thread,
-			"focus_only":        true,
-			"incognito":         true,
-			"surfaceType":       surfaceType,
-			"outpostId":         c.outpost,
-			"appVersion":        clientversion.Version,
-			"acp_first_text":    1,
-			"user_notification": 1,
-		},
+		"type":    "session_connect",
+		"payload": payload,
 	})
 }
 
@@ -1295,6 +1289,10 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 		"surfaceType":        surfaceType,
 		"outpostId":          c.outpost,
 		"appVersion":         clientversion.Version,
+		"activityType":       "chat",
+		"surface":            desktopSurfaceName,
+		"clientVersion":      clientversion.Version,
+		"cohort":             "general_availability",
 		"thread_id":          thread,
 		"message_id":         c.lastUserID,
 		"text":               text,
@@ -1306,6 +1304,7 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 		"user_timezone":      timezone,
 		"user_locale":        locale,
 	}
+	addDesktopCapabilities(payload)
 	if len(attachments) > 0 {
 		payload["attachments"] = attachments
 	}
@@ -1315,8 +1314,19 @@ func (c *conversation) userMessage(text, customPrompt, locale, timezone, agentMo
 	kind := "user_message"
 	if edit != nil {
 		kind = "edit_message"
+		payload["coding_agent_setup_card"] = 0
 		payload["original_message_id"] = edit.message
 		payload["root_session_id"] = c.rootThread()
+	} else {
+		traceID := NewUUID()
+		payload["traceId"] = traceID
+		payload["traceparent"] = newTraceparent(traceID)
+		payload["send_origin"] = "composer"
+		payload["had_physical_input"] = true
+		payload["voice_mode"] = false
+		payload["voice_id"] = "matthew"
+		payload["tts_speed"] = 1.1
+		payload["incognito"] = true
 	}
 	if err := c.write(map[string]any{"type": kind, "payload": payload}); err != nil {
 		return err

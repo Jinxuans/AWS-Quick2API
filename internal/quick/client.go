@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
+	"quick2api/internal/clientversion"
 	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 )
@@ -567,9 +568,15 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 		// Local stand-ins and tests use plain HTTP.
 		scheme = "ws"
 	}
+	working := NewUUID()
+	outpost := stableOutpostID(acct)
 	query := url.Values{}
 	query.Set("surfaceType", surfaceType)
-	query.Set("workingSessionId", NewUUID())
+	query.Set("token", acct.AccessToken)
+	query.Set("outpostId", outpost)
+	query.Set("workingSessionId", working)
+	query.Set("replayContext", newReplayContext())
+	query.Set("channel", channelName)
 	endpoint := url.URL{
 		Scheme:   scheme,
 		Host:     tenant.Host,
@@ -588,7 +595,7 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 		return err
 	}
 	headers := http.Header{}
-	headers.Set("Authorization", "Bearer "+acct.AccessToken)
+	setQuickWSHeaders(headers, acct, outpost, working)
 	ws, resp, err := dialer.DialContext(ctx, endpoint.String(), headers)
 	if err != nil {
 		if resp != nil {
@@ -608,9 +615,16 @@ func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
 	ws.SetReadLimit(wsReadLimit)
 	_ = ws.SetReadDeadline(time.Now().Add(25 * time.Second))
 
+	connectPayload := map[string]any{
+		"actor_id":    "",
+		"surfaceType": surfaceType,
+		"outpostId":   outpost,
+		"appVersion":  clientversion.Version,
+	}
+	addDesktopCapabilities(connectPayload)
 	frame, err := EncodeAIDPFrame(map[string]any{
 		"type":    "session_connect",
-		"payload": map[string]any{"surfaceType": surfaceType},
+		"payload": connectPayload,
 	})
 	if err != nil {
 		return err
@@ -804,9 +818,7 @@ func (m *Manager) UploadAttachment(ctx context.Context, acct auth.Account, name,
 	if err != nil {
 		return Attachment{}, err
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-	req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+	setQuickHeaders(req, acct, "application/octet-stream")
 	effProxy := m.effectiveProxy(acct)
 	hc, err := m.httpClientForProxy(effProxy)
 	if err != nil {
@@ -891,8 +903,7 @@ func (m *Manager) waitAttachmentDLP(ctx context.Context, acct auth.Account, atta
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-		req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+		setQuickHeaders(req, acct, "")
 		resp, err := hc.Do(req)
 		if err != nil {
 			return netproxy.SanitizeError(err, effProxy)
@@ -952,10 +963,13 @@ func (m *Manager) deliverAttachmentToSession(ctx context.Context, acct auth.Acco
 				"queryParams": map[string]string{
 					"_method":     "POST",
 					"surfaceType": surfaceType,
+					"appVersion":  clientversion.Version,
 				},
 				"body": map[string]any{
 					"attachmentId": attachmentID,
 				},
+				"outpostId":        stableOutpostID(acct),
+				"workingSessionId": NewUUID(),
 			},
 		},
 	}
@@ -974,9 +988,7 @@ func (m *Manager) deliverAttachmentToSession(ctx context.Context, acct auth.Acco
 		if err != nil {
 			return "", err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
-		req.Header.Set("x-amzn-qs-internal-trace-id", NewUUID())
+		setQuickHeaders(req, acct, "application/json")
 		resp, err := hc.Do(req)
 		if err != nil {
 			lastErr = netproxy.SanitizeError(err, effProxy)
