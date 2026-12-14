@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +73,162 @@ func TestRequestCountsPartsAndImagesBySize(t *testing.T) {
 	if p := m.Prompt(req); p.Tokens() != got.Total() {
 		t.Fatalf("prompt = %d tokens, request = %d", p.Tokens(), got.Total())
 	}
+}
+
+// remembering is the built-in calibration with a memory of its own, in
+// generations of limit blocks.
+func remembering(limit int) *Counter {
+	m := *Builtin()
+	m.memo = newCountMemo(limit)
+	return &m
+}
+
+// countsAfresh fails unless m counts req as a counter of the same weights
+// that remembers nothing counts it: each block's tokens, prefix name and
+// breakpoint, and the request's parts.
+func countsAfresh(t *testing.T, m *Counter, req chat.Request) {
+	t.Helper()
+	afresh := *m
+	afresh.memo = nil
+	got, want := m.Prompt(req).blocks, afresh.Prompt(req).blocks
+	if len(got) != len(want) {
+		t.Errorf("remembering, the prompt has %d blocks, counted afresh %d", len(got), len(want))
+	}
+	for i := range min(len(got), len(want)) {
+		if got[i] != want[i] {
+			t.Errorf("block %d: remembering %+v, counted afresh %+v", i, got[i], want[i])
+			break
+		}
+	}
+	if got, want := m.Request(req), afresh.Request(req); got != want {
+		t.Errorf("remembering, the request counts %+v, counted afresh %+v", got, want)
+	}
+}
+
+// interleaved are the requests of four coding agents' conversations as the
+// users of one key send them, a turn of each in turn. Each sends the same
+// tools and system prompt, then a tool call and its result a turn, its
+// thinking, and a breakpoint on its last message. One clears an old tool
+// result halfway, as agents do when their context fills. One attaches a
+// picture, whose bytes only the turn that attached it carries, and its
+// tools return a screenshot and an image whose bytes are gone. Last, a tool
+// result spells the screenshot's digest where its sibling sends the
+// screenshot.
+func interleaved(t *testing.T) []chat.Request {
+	t.Helper()
+	tools := []chat.Tool{
+		{Name: "read_file", Description: "Reads a file of the workspace.", Schema: json.RawMessage(`{"type": "object", "properties": {"path": {"type": "string"}}}`)},
+		{Name: "edit_file", Description: "Replaces text in a file.", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}}}`), Cache: "5m"},
+	}
+	agent := func(name string, opening []chat.Block, result func(turn int) []chat.Block, edit func(turn int, req *chat.Request)) []chat.Request {
+		messages := []chat.Message{user(opening...)}
+		var requests []chat.Request
+		for turn := range 12 {
+			call := fmt.Sprintf("toolu_%s%02d", name, turn)
+			messages = append(messages,
+				chat.Message{Role: "assistant", Thinking: fmt.Sprintf("Turn %d: %s registers the handler twice.", turn, name), Blocks: []chat.Block{
+					text(fmt.Sprintf("Reading file %d.", turn), ""),
+					{Type: "tool_use", ID: call, Name: "read_file", Input: json.RawMessage(fmt.Sprintf(`{"path": "internal/%s/file%d.go"}`, name, turn))},
+				}},
+				user(chat.Block{Type: "tool_result", ToolUseID: call, Content: result(turn)}),
+			)
+			req := chat.Request{System: "You are a coding agent. Read before you edit.", SystemCache: "5m", Tools: tools, Messages: slices.Clone(messages)}
+			last := &req.Messages[len(req.Messages)-1]
+			last.Blocks = slices.Clone(last.Blocks)
+			last.Blocks[0].Cache = "5m"
+			if edit != nil {
+				edit(turn, &req)
+			}
+			requests = append(requests, req)
+		}
+		return requests
+	}
+	source := func(name string) func(int) []chat.Block {
+		return func(turn int) []chat.Block {
+			return []chat.Block{text(fmt.Sprintf("package %s\n\nfunc Handle%d(w http.ResponseWriter, r *http.Request) {\n\tserve(w, r, %d)\n}\n", name, turn, 7*turn), "")}
+		}
+	}
+	photo := chat.Image{Name: "photo.png", MimeType: "image/png", Data: pngOf(t, 640, 480)}
+	screenshot := chat.Image{Name: "shot.png", MimeType: "image/png", Data: pngOf(t, 1200, 800)}
+	shown := chat.Block{Type: "image", Digest: chat.ImageDigest(screenshot), Image: &screenshot}
+	conversations := [][]chat.Request{
+		agent("a", []chat.Block{text("Rename the handler and update its callers.", "")}, source("a"), nil),
+		agent("b", []chat.Block{text("Add a test for the handler.", "")}, source("b"), nil),
+		agent("c", []chat.Block{text("Find where the handler is registered.", "")}, source("c"), func(turn int, req *chat.Request) {
+			if turn >= 6 {
+				cleared := &req.Messages[4] // the result of turn 1
+				cleared.Blocks = []chat.Block{{Type: "tool_result", ToolUseID: cleared.Blocks[0].ToolUseID, Content: []chat.Block{text("[Old tool result content cleared]", "")}}}
+			}
+		}),
+		agent("d", []chat.Block{text("Why does the page look like this?", ""), {Type: "image", Digest: chat.ImageDigest(photo)}}, func(turn int) []chat.Block {
+			switch turn {
+			case 1:
+				return []chat.Block{text("The page as rendered:", ""), shown}
+			case 2:
+				return []chat.Block{{Type: "image", Digest: "sha256:no-longer-in-the-request"}}
+			}
+			return source("d")(turn)
+		}, func(turn int, req *chat.Request) {
+			if turn == 0 {
+				req.Images = []chat.Image{photo}
+			}
+		}),
+	}
+	var requests []chat.Request
+	for turn := range 12 {
+		for _, c := range conversations {
+			requests = append(requests, c[turn])
+		}
+	}
+	sibling := func(content chat.Block) chat.Request {
+		req := conversations[3][4]
+		req.Messages = slices.Clone(req.Messages)
+		last := &req.Messages[len(req.Messages)-1]
+		last.Blocks = []chat.Block{{Type: "tool_result", ToolUseID: last.Blocks[0].ToolUseID, Content: []chat.Block{content}}}
+		return req
+	}
+	withImage, spelled := sibling(shown), sibling(text(shown.Digest, ""))
+	return append(requests, withImage, spelled, withImage, spelled)
+}
+
+// A counter remembers the blocks it counted, by the prefix each ends, so a
+// conversation's next turn counts only what it added; what it remembers
+// never changes a count. Conversations that share their tools and system
+// prompt, clear an old tool result, attach images later turns no longer
+// carry and spell an image's digest as a tool's text, a turn of each in
+// turn, count block by block as a counter that remembers nothing counts
+// them: remembered whole, evicted all along, and from several requests at
+// once.
+func TestRememberedBlocksCountAsCountedAfresh(t *testing.T) {
+	requests := interleaved(t)
+	t.Run("remembered", func(t *testing.T) {
+		m := remembering(countMemoGeneration)
+		for _, req := range requests {
+			countsAfresh(t, m, req)
+		}
+	})
+	t.Run("evicted", func(t *testing.T) {
+		const limit = 8
+		m := remembering(limit)
+		for _, req := range requests {
+			countsAfresh(t, m, req)
+			if n := len(m.memo.young) + len(m.memo.old); n > 2*limit {
+				t.Fatalf("the counter remembers %d blocks, want at most %d", n, 2*limit)
+			}
+		}
+	})
+	t.Run("concurrently", func(t *testing.T) {
+		m := remembering(32)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for _, req := range requests {
+					countsAfresh(t, m, req)
+				}
+			})
+		}
+		wg.Wait()
+	})
 }
 
 func uniform(weight float64) Calibration {

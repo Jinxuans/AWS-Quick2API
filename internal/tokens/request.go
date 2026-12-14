@@ -11,6 +11,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
+	"sync"
 	"time"
 
 	_ "golang.org/x/image/bmp"
@@ -51,7 +52,7 @@ func (c Count) Total() int { return c.total }
 // directives.
 func (m *Counter) Request(req chat.Request) Count {
 	var tools, system, text, images float64
-	m.walk(req, nil, func(b block) {
+	m.walk(req, func(b block) {
 		switch b.part {
 		case partTools:
 			tools += b.text
@@ -86,7 +87,7 @@ func (m *Counter) Prompt(req chat.Request) Prompt {
 	}
 	p := Prompt{blocks: make([]promptBlock, 0, n)}
 	total := 0.0
-	m.walk(req, newPrefixHash(), func(b block) {
+	m.walk(req, func(b block) {
 		total += b.text + b.images
 		p.blocks = append(p.blocks, promptBlock{end: total, prefix: b.prefix, ttl: breakpointTTL(b.cache)})
 	})
@@ -120,8 +121,8 @@ const (
 	partMessages
 )
 
-// block is one billable block of a request: what it costs and, when the
-// walk hashes, the prefix it ends.
+// block is one billable block of a request: what it costs and the prefix it
+// ends.
 type block struct {
 	part         part
 	text, images float64
@@ -129,96 +130,174 @@ type block struct {
 	prefix       [2]uint64
 }
 
-// walk visits the billable blocks of req in the order the model reads them:
-// each tool, the system prompt, then every message: its thinking, as one
-// block, and each of its blocks. With a prefixHash it names each block's
-// prefix too.
-func (m *Counter) walk(req chat.Request, hash *prefixHash, visit func(block)) {
+// walk visits the billable blocks of req in the order the model reads them,
+// each with the name of the prefix it ends: each tool, the system prompt,
+// then every message: its thinking, as one block, and each of its blocks.
+// It counts the text of a block m does not remember (countMemo); an image
+// is sized every time, since only the request that attached a picture may
+// carry its bytes.
+func (m *Counter) walk(req chat.Request, visit func(block)) {
+	hash := newPrefixHash()
 	for _, tool := range req.Tools {
 		schema := compactJSON(tool.Schema)
-		b := block{part: partTools, cache: tool.Cache, text: m.estimate(tool.Name) + m.estimate(tool.Description) + m.estimate(schema)}
-		if hash != nil {
-			hash.begin('T')
-			hash.field(tool.Name)
-			hash.field(tool.Description)
-			hash.field(schema)
-			b.prefix = hash.end()
+		hash.begin('T')
+		hash.field(tool.Name)
+		hash.field(tool.Description)
+		hash.field(schema)
+		b := block{part: partTools, cache: tool.Cache, prefix: hash.end()}
+		var known bool
+		if b.text, known = m.memo.get(b.prefix); !known {
+			b.text = m.estimate(tool.Name) + m.estimate(tool.Description) + m.estimate(schema)
+			m.memo.put(b.prefix, b.text)
 		}
 		visit(b)
 	}
 	if req.System != "" {
-		b := block{part: partSystem, cache: req.SystemCache, text: m.estimate(req.System)}
-		if hash != nil {
-			hash.begin('S')
-			hash.field(req.System)
-			b.prefix = hash.end()
+		hash.begin('S')
+		hash.field(req.System)
+		b := block{part: partSystem, cache: req.SystemCache, prefix: hash.end()}
+		var known bool
+		if b.text, known = m.memo.get(b.prefix); !known {
+			b.text = m.estimate(req.System)
+			m.memo.put(b.prefix, b.text)
 		}
 		visit(b)
 	}
 	attached := attachments{req: &req}
 	for _, message := range req.Messages {
 		if message.Thinking != "" {
-			b := block{part: partMessages, text: m.estimate(message.Thinking)}
-			if hash != nil {
-				hash.begin('R')
-				hash.field(message.Thinking)
-				b.prefix = hash.end()
+			hash.begin('R')
+			hash.field(message.Thinking)
+			b := block{part: partMessages, prefix: hash.end()}
+			var known bool
+			if b.text, known = m.memo.get(b.prefix); !known {
+				b.text = m.estimate(message.Thinking)
+				m.memo.put(b.prefix, b.text)
 			}
 			visit(b)
 		}
 		for _, mb := range message.Blocks {
 			b := block{part: partMessages, cache: mb.Cache}
-			if hash != nil {
-				hash.begin('M')
-				hash.field(message.Role)
-				hash.field(mb.Type)
-			}
+			hash.begin('M')
+			hash.field(message.Role)
+			hash.field(mb.Type)
+			// An image block has no text to count. A tool result's prefix
+			// name reads an image's digest as it reads a text, so a text
+			// that spells the digest names the same prefix: a tool result
+			// that carries an image is counted every time, never remembered.
+			remember := true
+			var input string
 			switch mb.Type {
 			case "text":
-				b.text = m.estimate(mb.Text)
-				if hash != nil {
-					hash.field(mb.Text)
-				}
+				hash.field(mb.Text)
 			case "tool_use":
-				input := compactJSON(mb.Input)
-				b.text = m.estimate(mb.Name) + m.estimate(input)
-				if hash != nil {
-					hash.field(chat.ToolID(mb.ID))
-					hash.field(mb.Name)
-					hash.field(input)
-				}
+				input = compactJSON(mb.Input)
+				hash.field(chat.ToolID(mb.ID))
+				hash.field(mb.Name)
+				hash.field(input)
 			case "tool_result":
-				if hash != nil {
-					hash.field(chat.ToolID(mb.ToolUseID))
-					hash.flag(mb.IsError)
-				}
+				hash.field(chat.ToolID(mb.ToolUseID))
+				hash.flag(mb.IsError)
 				for _, content := range mb.Content {
 					switch content.Type {
 					case "text":
-						b.text += m.estimate(content.Text)
-						if hash != nil {
-							hash.field(content.Text)
-						}
+						hash.field(content.Text)
 					case "image":
+						remember = false
 						b.images += float64(imageCost(attached.of(content)))
-						if hash != nil {
-							hash.field(content.Digest)
-						}
+						hash.field(content.Digest)
 					}
 				}
 			case "image":
+				remember = false
 				b.images = float64(imageCost(attached.of(mb)))
-				if hash != nil {
-					hash.field(mb.Digest)
-				}
+				hash.field(mb.Digest)
 			default:
 				continue
 			}
-			if hash != nil {
-				b.prefix = hash.end()
+			b.prefix = hash.end()
+			var known bool
+			if remember {
+				b.text, known = m.memo.get(b.prefix)
+			}
+			if !known {
+				switch mb.Type {
+				case "text":
+					b.text = m.estimate(mb.Text)
+				case "tool_use":
+					b.text = m.estimate(mb.Name) + m.estimate(input)
+				case "tool_result":
+					for _, content := range mb.Content {
+						if content.Type == "text" {
+							b.text += m.estimate(content.Text)
+						}
+					}
+				}
+				if remember {
+					m.memo.put(b.prefix, b.text)
+				}
 			}
 			visit(b)
 		}
+	}
+}
+
+// countMemoGeneration is how many blocks a generation of a countMemo holds.
+// A counter remembers at most twice as many, 3.5 MB; a coding agent's
+// conversation of 380 turns has about 1,550 blocks.
+const countMemoGeneration = 1 << 15
+
+// countMemo remembers the text tokens of the blocks a counter counted, by
+// the name of the prefix each block ends. A prefix name covers the block and
+// every block before it (prefixHash), so it names the block as surely as it
+// names the prompt. Coding agents send the whole conversation every turn:
+// remembered, the next turn hashes what it repeats and counts only what it
+// adds. It holds no text, and what it remembers changes how fast a counter
+// counts, never what.
+//
+// Two generations bound it: a block found in the old one moves to the young
+// one, and a full young one becomes the old one, dropping the old one. A nil
+// countMemo remembers nothing.
+type countMemo struct {
+	mu         sync.Mutex
+	limit      int
+	young, old map[[2]uint64]float64
+}
+
+func newCountMemo(limit int) *countMemo {
+	return &countMemo{limit: limit, young: map[[2]uint64]float64{}}
+}
+
+// get returns the tokens remembered for the block that ends prefix.
+func (c *countMemo) get(prefix [2]uint64) (float64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tokens, ok := c.young[prefix]
+	if !ok {
+		if tokens, ok = c.old[prefix]; ok {
+			c.add(prefix, tokens)
+		}
+	}
+	return tokens, ok
+}
+
+// put remembers the tokens of the block that ends prefix.
+func (c *countMemo) put(prefix [2]uint64, tokens float64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.add(prefix, tokens)
+	c.mu.Unlock()
+}
+
+func (c *countMemo) add(prefix [2]uint64, tokens float64) {
+	c.young[prefix] = tokens
+	if len(c.young) >= c.limit {
+		c.old, c.young = c.young, map[[2]uint64]float64{}
 	}
 }
 

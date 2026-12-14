@@ -41,12 +41,14 @@ type Calibration struct {
 	Weights   map[string]float64 `json:"weights"`
 }
 
-// Counter counts tokens with the weights of one calibration. It is immutable
-// and safe for concurrent use.
+// Counter counts tokens with the weights of one calibration. It is safe for
+// concurrent use: its weights never change, and the blocks it remembers
+// having counted (countMemo) change how fast it counts, never what.
 type Counter struct {
 	weights   [numFeatures]float64
 	intercept float64
 	about     string
+	memo      *countMemo
 }
 
 //go:embed builtin.json
@@ -99,7 +101,7 @@ func (c Calibration) Counter() (*Counter, error) {
 	if len(c.Weights) != numFeatures {
 		return nil, fmt.Errorf("calibration has %d weights, want %d", len(c.Weights), numFeatures)
 	}
-	m := &Counter{intercept: c.Intercept}
+	m := &Counter{intercept: c.Intercept, memo: newCountMemo(countMemoGeneration)}
 	for i, name := range featureNames {
 		w, ok := c.Weights[name]
 		if !ok {
