@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"time"
 
 	"quick2api/internal/tempfiles"
@@ -134,18 +135,100 @@ func (m *Manager) saveState() error {
 	if m.statePath == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(m.snapshotState(), "", "  ")
+	data, err := m.stateEnc.encode(m.stateNext[:0], m.snapshotState())
 	if err != nil {
 		return err
 	}
+	m.stateNext = data
 	if bytes.Equal(data, m.stateLast) {
 		return nil
 	}
 	if err := writeFileAtomic(m.statePath, data); err != nil {
 		return err
 	}
-	m.stateLast = data
+	// The bytes written stay for the next comparison, and the buffer they
+	// replace takes the next save.
+	m.stateLast, m.stateNext = data, m.stateLast
 	return nil
+}
+
+// stateEncoder writes a savedState as json.Marshal does, encoding only the
+// entries the previous save did not have. The state lists every session the
+// process holds and is saved every second and at every turn's start: encoding
+// all of it each time (indented, as files were before 1.8.4) was a tenth of
+// the gateway's CPU and a fifth of its allocations (production, 2026-12-14,
+// about 300 sessions).
+type stateEncoder struct {
+	dormant entryEncodings[dormantState]
+	deletes entryEncodings[deleteState]
+}
+
+func (e *stateEncoder) encode(dst []byte, state savedState) ([]byte, error) {
+	defer e.dormant.rotate()
+	defer e.deletes.rotate()
+	dst = append(dst, `{"version":`...)
+	dst = strconv.AppendInt(dst, int64(state.Version), 10)
+	var err error
+	if len(state.Dormant) > 0 {
+		dst = append(dst, `,"dormant":[`...)
+		for i, entry := range state.Dormant {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if dst, err = e.dormant.encode(dst, entry.Key, entry); err != nil {
+				return nil, err
+			}
+		}
+		dst = append(dst, ']')
+	}
+	if len(state.Deletes) > 0 {
+		dst = append(dst, `,"deletes":[`...)
+		for i, entry := range state.Deletes {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if dst, err = e.deletes.encode(dst, entry.Thread, entry); err != nil {
+				return nil, err
+			}
+		}
+		dst = append(dst, ']')
+	}
+	return append(dst, '}'), nil
+}
+
+// entryEncodings remembers the encoding of every entry of the last save,
+// found by the entry's session key or thread. (An entry is too big to be a
+// map key a map holds in place: every save would allocate every entry.)
+type entryEncodings[T comparable] struct {
+	last, next map[string]*encodedEntry[T]
+}
+
+type encodedEntry[T comparable] struct {
+	entry T
+	data  []byte
+}
+
+// encode appends entry's encoding to dst and keeps it for the next save.
+func (e *entryEncodings[T]) encode(dst []byte, name string, entry T) ([]byte, error) {
+	encoded := e.last[name]
+	if encoded == nil || encoded.entry != entry {
+		data, err := json.Marshal(entry)
+		if err != nil {
+			return dst, err
+		}
+		encoded = &encodedEntry[T]{entry: entry, data: data}
+	}
+	if e.next == nil {
+		e.next = make(map[string]*encodedEntry[T], len(e.last))
+	}
+	e.next[name] = encoded
+	return append(dst, encoded.data...), nil
+}
+
+// rotate forgets the entries the save just written did not have.
+func (e *entryEncodings[T]) rotate() {
+	clear(e.last)
+	e.last, e.next = e.next, e.last
 }
 
 // snapshotState lists what a restarted process should resume or delete, in a

@@ -1,10 +1,13 @@
 package quick
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -35,6 +38,61 @@ func readState(t *testing.T, path string) savedState {
 		t.Fatalf("state file is not JSON: %v", err)
 	}
 	return state
+}
+
+// The state file holds what json.Marshal writes of the state, though a save
+// encodes only the entries the last one did not have: an entry that changed
+// is written changed, one that went is not written, and the encoder forgets
+// the entries the state no longer lists.
+func TestStateEncoderWritesWhatMarshalWrites(t *testing.T) {
+	since := time.Date(2026, 12, 14, 21, 33, 7, 123456789, time.FixedZone("CST", 8*3600))
+	session := func(i int) dormantState {
+		return dormantState{Key: fmt.Sprintf("k%02d<&>", i), StickKey: "s" + fmt.Sprint(i), Account: "a1", Thread: fmt.Sprintf("t%02d", i),
+			Outpost: "o1", Working: `C:\Users\中文`, Device: "Quick2API_\u2028", UserMsgs: i, Since: since.Add(time.Duration(i) * time.Second)}
+	}
+	full := savedState{Version: stateVersion}
+	for i := range 6 {
+		full.Dormant = append(full.Dormant, session(i))
+		full.Deletes = append(full.Deletes, deleteState{Account: "a2", Thread: fmt.Sprintf("d%02d", i), Since: since.UTC()})
+	}
+	for i := range reflect.TypeFor[savedState]().NumField() {
+		if reflect.ValueOf(full).Field(i).IsZero() {
+			t.Fatalf("savedState.%s is not set: the encoder could leave it out unseen", reflect.TypeFor[savedState]().Field(i).Name)
+		}
+	}
+	changed := full
+	changed.Dormant = slices.Clone(full.Dormant)
+	changed.Dormant[2].UserMsgs++
+	changed.Dormant[4].Since = changed.Dormant[4].Since.Add(time.Nanosecond)
+	gone := changed
+	gone.Dormant = slices.Delete(slices.Clone(changed.Dormant), 1, 3)
+	gone.Deletes = append(slices.Clone(full.Deletes), deleteState{Account: "a3", Thread: "new", Since: since})
+	states := []savedState{full, full, changed, gone, {Version: stateVersion, Deletes: full.Deletes},
+		{Version: stateVersion, Dormant: full.Dormant}, {Version: stateVersion},
+		{Version: stateVersion, Dormant: full.Dormant[:1], Deletes: full.Deletes[:1]}, full,
+		// A thread both closing and queued for deletion is listed twice.
+		{Version: stateVersion, Deletes: append(slices.Clone(full.Deletes), deleteState{Account: "a2", Thread: "d03", Since: since})}}
+
+	var encoder stateEncoder
+	var buf []byte
+	for i, state := range states {
+		got, err := encoder.encode(buf[:0], state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("state %d:\n got %s\nwant %s", i, got, want)
+		}
+		if len(encoder.dormant.last) > len(state.Dormant) || len(encoder.deletes.last) > len(state.Deletes) {
+			t.Fatalf("state %d: the encoder remembers %d dormant and %d deletes, the state lists %d and %d",
+				i, len(encoder.dormant.last), len(encoder.deletes.last), len(state.Dormant), len(state.Deletes))
+		}
+		buf = got
+	}
 }
 
 // A restart must not cost an idle conversation a history import: the next

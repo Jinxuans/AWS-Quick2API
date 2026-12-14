@@ -280,17 +280,10 @@ func hasType(blocks []Block, kind string) bool {
 
 // Key is the identity of a replayed conversation prefix. Two requests that
 // agree on account, model, system prompt and normalized history may resume the
-// same cloud session; anything else starts or imports one.
+// same cloud session; anything else starts or imports one. It is the SHA-256
+// of the JSON object of the four, the history canonical (keyMemo.key).
 func Key(identity, model, system string, messages []Message) string {
-	value := map[string]any{
-		"identity": identity,
-		"model":    model,
-		"system":   system,
-		"messages": canonical(Normalize(messages)),
-	}
-	encoded, _ := json.Marshal(value)
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return keyStates.key(identity, model, system, Normalize(messages))
 }
 
 // Chain names every prefix of an already normalized history at once:
@@ -317,46 +310,45 @@ func ChainNext(key string, message Message) string {
 	if len(normalized) == 0 {
 		normalized = []Message{{Role: message.Role}}
 	}
-	encoded, _ := json.Marshal(canonical(normalized)[0])
+	encoded, _ := json.Marshal(canonicalMessage(normalized[0]))
 	hash := sha256.New()
 	hash.Write([]byte(key))
 	hash.Write(encoded)
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func canonical(messages []Message) []any {
-	out := make([]any, 0, len(messages))
-	for _, message := range messages {
-		blocks := make([]any, 0, len(message.Blocks))
-		for _, block := range message.Blocks {
-			switch block.Type {
-			case "text":
-				blocks = append(blocks, map[string]any{"type": "text", "text": block.Text})
-			case "tool_use":
-				blocks = append(blocks, map[string]any{
-					"type": "tool_use", "id": ToolID(block.ID), "name": block.Name,
-					"input": rawObject(block.Input),
-				})
-			case "tool_result":
-				content := make([]any, 0, len(block.Content))
-				for _, part := range block.Content {
-					if part.Type == "image" {
-						content = append(content, map[string]any{"type": "image", "digest": part.Digest})
-						continue
-					}
-					content = append(content, map[string]any{"type": "text", "text": part.Text})
+// canonicalMessage is what a key encodes of a message. A field it reads has
+// to be written by nameWriter too, or the key memo mistakes histories that
+// differ in it for one another.
+func canonicalMessage(message Message) any {
+	blocks := make([]any, 0, len(message.Blocks))
+	for _, block := range message.Blocks {
+		switch block.Type {
+		case "text":
+			blocks = append(blocks, map[string]any{"type": "text", "text": block.Text})
+		case "tool_use":
+			blocks = append(blocks, map[string]any{
+				"type": "tool_use", "id": ToolID(block.ID), "name": block.Name,
+				"input": rawObject(block.Input),
+			})
+		case "tool_result":
+			content := make([]any, 0, len(block.Content))
+			for _, part := range block.Content {
+				if part.Type == "image" {
+					content = append(content, map[string]any{"type": "image", "digest": part.Digest})
+					continue
 				}
-				blocks = append(blocks, map[string]any{
-					"type": "tool_result", "tool_use_id": ToolID(block.ToolUseID),
-					"is_error": block.IsError, "content": content,
-				})
-			case "image":
-				blocks = append(blocks, map[string]any{"type": "image", "digest": block.Digest})
+				content = append(content, map[string]any{"type": "text", "text": part.Text})
 			}
+			blocks = append(blocks, map[string]any{
+				"type": "tool_result", "tool_use_id": ToolID(block.ToolUseID),
+				"is_error": block.IsError, "content": content,
+			})
+		case "image":
+			blocks = append(blocks, map[string]any{"type": "image", "digest": block.Digest})
 		}
-		out = append(out, map[string]any{"role": message.Role, "blocks": blocks})
 	}
-	return out
+	return map[string]any{"role": message.Role, "blocks": blocks}
 }
 
 // toolIDPrefixes are the tool call id prefixes of Anthropic ("toolu_"), Chat

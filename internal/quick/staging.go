@@ -112,6 +112,117 @@ func measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, cu
 	return len(b), nil
 }
 
+// jsonEscapes is how many bytes each kind of character takes inside a JSON
+// string MarshalAIDPInner writes. It is read off the encoder rather than
+// written down: Go's JSON rewrite changed it (a byte that is not UTF-8 became
+// a raw U+FFFD instead of \ufffd), and frames must be sized as they are sent.
+var jsonEscapes = measureJSONEscapes()
+
+type jsonEscapeSizes struct {
+	ascii [utf8.RuneSelf]int
+	// invalid is a byte that is not part of a UTF-8 character, which the
+	// encoder replaces with U+FFFD; separator is U+2028 or U+2029, which it
+	// escapes. Every other character is written as it is.
+	invalid, separator int
+}
+
+func measureJSONEscapes() jsonEscapeSizes {
+	var sizes jsonEscapeSizes
+	quoted := func(s string) int {
+		b, _ := MarshalAIDPInner(s)
+		return len(b) - len(`""`)
+	}
+	for c := range sizes.ascii {
+		sizes.ascii[c] = quoted(string(rune(c)))
+	}
+	sizes.invalid = quoted("\x80")
+	sizes.separator = quoted("\u2028")
+	return sizes
+}
+
+// jsonEscapedLen is len(MarshalAIDPInner(s)) without the quotes. It is the
+// sum of the lengths of s's characters, so a text cut where a character starts
+// measures as the sum of its parts.
+func jsonEscapedLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			n += jsonEscapes.ascii[c]
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += jsonEscapes.invalid
+		case r == '\u2028' || r == '\u2029':
+			n += jsonEscapes.separator
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
+// frameSizer sizes the user_message frames PlanTurnFrames tries as
+// measureUserMessageInnerBytes does, without encoding them: a frame is the
+// same fields around its custom prompt and text, so it measures as the frame
+// without them plus their escaped lengths. The planner's searches try dozens
+// of cuts of a prompt or a text of up to a megabyte, and encoding every
+// candidate frame whole was 5% of the gateway's CPU (production, 2026-12-14).
+type frameSizer struct {
+	surface, locale, agentMode string
+	attachments                []Attachment
+	bare                       map[bareFrame]int
+}
+
+// bareFrame is a frame without custom prompt and text. Those differ only in
+// their effort and in whether they carry the request's attachments.
+type bareFrame struct {
+	effort      string
+	attachments bool
+}
+
+// noPrompt is the prompt length of a frame without custom prompt, whose
+// custom_prompt is null.
+const noPrompt = -1
+
+func newFrameSizer(surface string, req TurnRequest) *frameSizer {
+	return &frameSizer{surface: surface, locale: req.UserLocale, agentMode: req.AgentMode, attachments: req.Attachments, bare: make(map[bareFrame]int)}
+}
+
+// size is the size of the frame with effort, the request's attachments when
+// withAttachments, a custom prompt of escaped length prompt (promptLen) and a
+// text of escaped length text (jsonEscapedLen).
+func (s *frameSizer) size(effort string, withAttachments bool, prompt, text int) (int, error) {
+	key := bareFrame{effort: effort, attachments: withAttachments && len(s.attachments) > 0}
+	size, ok := s.bare[key]
+	if !ok {
+		var attachments []Attachment
+		if key.attachments {
+			attachments = s.attachments
+		}
+		var err error
+		if size, err = measureUserMessageInnerBytes(s.surface, s.locale, s.agentMode, effort, "", "", attachments); err != nil {
+			return 0, err
+		}
+		s.bare[key] = size
+	}
+	if prompt != noPrompt {
+		size += len(`""`) - len("null") + prompt
+	}
+	return size + text, nil
+}
+
+// promptLen is the escaped length of a custom prompt, noPrompt for none.
+func promptLen(prompt string) int {
+	if prompt == "" {
+		return noPrompt
+	}
+	return jsonEscapedLen(prompt)
+}
+
 // PlanTurnFrames decides whether req fits inside a single Quick user_message frame
 // (<= maxInnerBytes) or must be staged across multiple sequential turns on the same
 // thread_id so SNCS never rejects it with FrameTooLarge.
@@ -122,7 +233,9 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	// stagedByteLimit is the frame budget a request may fill across every
 	// staging turn; overflowing it is the context-length failure clients see.
 	stagedByteLimit := maxInnerBytes * MaxStagedTurns
-	singleSize, err := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, req.Text, req.Attachments)
+	sizer := newFrameSizer(surface, req)
+	customPrompt := promptLen(req.CustomPrompt)
+	singleSize, err := sizer.size(req.ThinkingEffort, true, customPrompt, jsonEscapedLen(req.Text))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -146,6 +259,8 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	refPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("reference"))
 	convPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("conversation"))
 	attPrefixSample := prompts.StagedPartHeader(99, 99, prompts.PartLabel("attachments"))
+	// headroomText is the final part's text at its smallest.
+	headroomText := jsonEscapedLen(finalPrefixSample + strings.Repeat("a", MinFinalTextHeadroom))
 
 	// When staging across multiple turns, place Attachments on the first staging turn
 	// (which uses the tiny prompts.StagingDirective) instead of the final turn. Quick retains
@@ -153,7 +268,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	// custom_prompt budget.
 	stageAttachmentsOnFirst := len(req.Attachments) > 0
 	if stageAttachmentsOnFirst {
-		attOverhead, aerr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", prompts.StagingDirective, attPrefixSample+prompts.AttachmentsPartBody, req.Attachments)
+		attOverhead, aerr := sizer.size("low", true, promptLen(prompts.StagingDirective), jsonEscapedLen(attPrefixSample+prompts.AttachmentsPartBody))
 		if aerr != nil {
 			return nil, singleSize, aerr
 		}
@@ -171,7 +286,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		keepCustomPromptInline = true
 		finalCP = ""
 	} else {
-		probeSize, perr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, req.CustomPrompt, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
+		probeSize, perr := sizer.size(req.ThinkingEffort, false, customPrompt, headroomText)
 		if perr == nil && probeSize <= maxInnerBytes {
 			keepCustomPromptInline = true
 			finalCP = req.CustomPrompt
@@ -188,17 +303,18 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				candidateBody = req.CustomPrompt
 			}
 			if toolCP := strings.TrimSpace(req.ToolInlineCustomPrompt); toolCP != "" {
-				if tsz, terr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, toolCP, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil); terr == nil && tsz <= maxInnerBytes {
+				if tsz, terr := sizer.size(req.ThinkingEffort, false, promptLen(toolCP), headroomText); terr == nil && tsz <= maxInnerBytes {
 					baseCP = toolCP
 					candidateBody = strings.TrimSpace(req.StageableSystemBody)
 				}
 			}
-			stageBody, finalCP = splitSuffixForInlineCP(baseCP, candidateBody, surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalPrefixSample, maxInnerBytes)
+			stageBody, finalCP = splitSuffixForInlineCP(sizer, baseCP, candidateBody, req.ThinkingEffort, headroomText, maxInnerBytes)
 		}
 	}
 
 	// Ensure finalCustomPrompt itself isn't oversized.
-	finalOverhead, err := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
+	finalHead := jsonEscapedLen(finalPrefixSample)
+	finalOverhead, err := sizer.size(req.ThinkingEffort, false, promptLen(finalCP), finalHead)
 	if err != nil {
 		return nil, singleSize, err
 	}
@@ -209,7 +325,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		if stageBody == "" {
 			stageBody = req.CustomPrompt
 		}
-		finalOverhead, err = measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample, nil)
+		finalOverhead, err = sizer.size(req.ThinkingEffort, false, promptLen(finalCP), finalHead)
 		if err != nil {
 			return nil, singleSize, err
 		}
@@ -217,6 +333,8 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			return nil, singleSize, contextOverflow(fmt.Sprintf("request metadata exceed Amazon Quick's %d-byte frame limit (%d bytes)", maxInnerBytes, finalOverhead), finalOverhead, maxInnerBytes)
 		}
 	}
+
+	finalPrompt := promptLen(finalCP)
 
 	type rawPart struct {
 		kind string // "attachments", "reference", or "conversation"
@@ -233,11 +351,12 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 
 	// Helper to slice a string into JSON-size-verified chunks for staging frames.
 	sliceForFrame := func(src, kind, cp, effort, prefixTpl string, limit int) error {
+		prompt, head := promptLen(cp), jsonEscapedLen(prefixTpl)
 		rem := src
 		for len(rem) > 0 {
 			curAtts := attsForNextPart()
 			fit := func(n int) bool {
-				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, effort, cp, prefixTpl+rem[:n], curAtts)
+				sz, merr := sizer.size(effort, len(curAtts) > 0, prompt, head+jsonEscapedLen(rem[:n]))
 				return merr == nil && sz <= limit
 			}
 			if fit(len(rem)) {
@@ -296,7 +415,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			parts = append(parts, rawPart{kind: "attachments", body: prompts.AttachmentsPartBody})
 		}
 		parts = append(parts, rawPart{kind: "conversation", body: prompts.Continue})
-	} else if sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+req.Text, nil); merr == nil && sz <= maxInnerBytes {
+	} else if sz, merr := sizer.size(req.ThinkingEffort, false, finalPrompt, finalHead+jsonEscapedLen(req.Text)); merr == nil && sz <= maxInnerBytes {
 		// If singleSize exceeded maxInnerBytes only because of attachments (while Text+finalCP fits alone),
 		// put attachments on a dedicated Part 1 so the final turn stays strictly <= maxInnerBytes.
 		if stageAttachmentsOnFirst && len(parts) == 0 {
@@ -304,17 +423,18 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		}
 		parts = append(parts, rawPart{kind: "conversation", body: req.Text})
 	} else {
+		stagingPrompt, convHead := promptLen(prompts.StagingDirective), jsonEscapedLen(convPrefixSample)
 		rem := req.Text
 		for len(rem) > 0 {
 			if len(parts) > 0 || !stageAttachmentsOnFirst {
-				if sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem, nil); merr == nil && sz <= maxInnerBytes {
+				if sz, merr := sizer.size(req.ThinkingEffort, false, finalPrompt, finalHead+jsonEscapedLen(rem)); merr == nil && sz <= maxInnerBytes {
 					parts = append(parts, rawPart{kind: "conversation", body: rem})
 					break
 				}
 			}
 			curAtts := attsForNextPart()
 			fit := func(n int) bool {
-				sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, "low", prompts.StagingDirective, convPrefixSample+rem[:n], curAtts)
+				sz, merr := sizer.size("low", len(curAtts) > 0, stagingPrompt, convHead+jsonEscapedLen(rem[:n]))
 				return merr == nil && sz <= maxInnerBytes
 			}
 			lo, hi, best := 1, len(rem), 0
@@ -354,7 +474,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 						tailHi = mid - 1
 						continue
 					}
-					sz, merr := measureUserMessageInnerBytes(surface, req.UserLocale, req.AgentMode, req.ThinkingEffort, finalCP, finalPrefixSample+rem[start:], nil)
+					sz, merr := sizer.size(req.ThinkingEffort, false, finalPrompt, finalHead+jsonEscapedLen(rem[start:]))
 					if merr == nil && sz <= maxInnerBytes {
 						bestStart = start
 						tailLo = mid + 1
@@ -423,10 +543,10 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 }
 
 // splitSuffixForInlineCP packs the largest UTF-8/newline-aligned suffix of body into
-// baseCP + "\n\n" + suffix so the combined final turn (with MinFinalTextHeadroom bytes
-// of text and nil attachments) stays strictly <= maxInnerBytes.
+// baseCP + "\n\n" + suffix so the combined final turn (with a text of escaped length
+// text and nil attachments) stays strictly <= maxInnerBytes.
 // It returns (remainingPrefixToStage, combinedFinalCP).
-func splitSuffixForInlineCP(baseCP, body, surface, locale, agentMode, thinkingEffort, finalPrefixSample string, maxInnerBytes int) (string, string) {
+func splitSuffixForInlineCP(sizer *frameSizer, baseCP, body, thinkingEffort string, text, maxInnerBytes int) (string, string) {
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return "", baseCP
@@ -437,9 +557,13 @@ func splitSuffixForInlineCP(baseCP, body, surface, locale, agentMode, thinkingEf
 		}
 		return baseCP + "\n\n" + suf
 	}
+	// Only the suffix changes from one try to the next.
+	head := 0
+	if baseCP != "" {
+		head = jsonEscapedLen(baseCP + "\n\n")
+	}
 	fits := func(start int) bool {
-		cp := joinCP(body[start:])
-		sz, err := measureUserMessageInnerBytes(surface, locale, agentMode, thinkingEffort, cp, finalPrefixSample+strings.Repeat("a", MinFinalTextHeadroom), nil)
+		sz, err := sizer.size(thinkingEffort, false, head+jsonEscapedLen(body[start:]), text)
 		return err == nil && sz <= maxInnerBytes
 	}
 	if fits(0) {

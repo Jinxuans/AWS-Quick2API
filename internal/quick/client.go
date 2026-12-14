@@ -369,10 +369,13 @@ type Manager struct {
 	liveMu sync.Mutex
 	live   map[*conversation]struct{}
 	// stateMu guards the session state file (state.go): its path, "" when
-	// disabled, and the bytes written last.
+	// disabled, the bytes written last, the buffer the next save goes into,
+	// and the encoder that remembers the last save's entries.
 	stateMu   sync.Mutex
 	statePath string
 	stateLast []byte
+	stateNext []byte
+	stateEnc  stateEncoder
 	stateKick chan struct{}
 	// stateDone closes when the state writer exits.
 	stateDone chan struct{}
