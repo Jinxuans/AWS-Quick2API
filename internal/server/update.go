@@ -55,6 +55,10 @@ type updateState struct {
 	restartOnce sync.Once
 
 	exe string
+	// requestUpgrade, set by SetSeamless under a master, replaces the drain
+	// and restart: it asks the master to start a successor that serves at once
+	// while this process finishes its streams.
+	requestUpgrade func() error
 	// Overridable in tests.
 	newUpdater func() (*update.Updater, error)
 	drain      time.Duration
@@ -67,6 +71,11 @@ func (s *Server) SetExecutable(path string) { s.update.exe = path }
 
 // Executable is the file an update replaces and a restart starts.
 func (s *Server) Executable() string { return s.update.exe }
+
+// SetSeamless makes the console's update hand over to a successor process
+// instead of draining and restarting: once the new file is installed,
+// requestUpgrade asks the master to start it. Call before serving.
+func (s *Server) SetSeamless(requestUpgrade func() error) { s.update.requestUpgrade = requestUpgrade }
 
 // RestartRequested is closed when an update has been installed and the
 // requests in flight are done (or out of time): the program should shut down
@@ -309,6 +318,19 @@ func (s *Server) handleAdminUpdateApply(w http.ResponseWriter, r *http.Request) 
 	if err := update.Install(s.update.exe, staged); err != nil {
 		_ = os.Remove(staged)
 		writeOpenAIError(w, http.StatusInternalServerError, "install_failed", "api_error", err.Error())
+		return
+	}
+	if s.update.requestUpgrade != nil {
+		// The file stays installed when the handoff fails: the running version
+		// keeps serving and the console may retry.
+		if err := s.update.requestUpgrade(); err != nil {
+			log.Printf("[quick2api] update: installed %s over %s, but the handoff failed: %v", rel.Tag, from, err)
+			writeOpenAIError(w, http.StatusInternalServerError, "handoff_failed", "api_error", err.Error())
+			return
+		}
+		installed = true
+		log.Printf("[quick2api] update: installed %s over %s; handing over to the new version", rel.Tag, from)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "restarting", "from": from, "to": rel.Tag})
 		return
 	}
 	installed = true

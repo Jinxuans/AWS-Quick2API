@@ -30,9 +30,10 @@ func (s *Server) EnableUsageState(path string) (restored bool, err error) {
 }
 
 // SaveUsageState writes the statistics now when they changed since the last
-// save. It does nothing until EnableUsageState has named a file.
+// save. It does nothing until EnableUsageState has named a file, nor once a
+// successor has taken the file over.
 func (s *Server) SaveUsageState() error {
-	if s.usagePath == "" {
+	if s.usagePath == "" || s.handedOff() {
 		return nil
 	}
 	return s.metrics.Save(s.usagePath)

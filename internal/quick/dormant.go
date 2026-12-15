@@ -46,6 +46,21 @@ type dormantSession struct {
 	since    time.Time
 }
 
+// state is the record as the state file and the handoff tails carry it.
+func (rec *dormantSession) state() dormantState {
+	return dormantState{
+		Key:      rec.key,
+		StickKey: rec.stickKey,
+		Account:  rec.accountID,
+		Thread:   rec.thread,
+		Outpost:  rec.outpost,
+		Working:  rec.working,
+		Device:   rec.device,
+		UserMsgs: rec.userMsgs,
+		Since:    rec.since,
+	}
+}
+
 type pendingDelete struct {
 	thread string
 	since  time.Time
@@ -120,6 +135,13 @@ func (m *Manager) recordDormant(c *conversation, key, reason string) {
 	}
 	var dropped []*dormantSession
 	m.dormantMu.Lock()
+	if h := m.handoff.Load(); h != nil && h.sealed {
+		// The state the successor reads is written: a session that goes
+		// dormant now reaches it as a tail.
+		m.dormantMu.Unlock()
+		h.send(tailDormant, rec.state())
+		return
+	}
 	if previous := m.dormant[key]; previous != nil && previous.thread != rec.thread {
 		dropped = append(dropped, previous)
 	}
@@ -232,6 +254,13 @@ func (m *Manager) queueDeleteSince(accountID, thread string, since time.Time) bo
 		return false
 	}
 	m.dormantMu.Lock()
+	if h := m.handoff.Load(); h != nil {
+		// A handing-off process has no later state file: its successor,
+		// which holds the sockets that can delete, gets the delete.
+		m.dormantMu.Unlock()
+		h.send(tailDelete, deleteState{Account: accountID, Thread: thread, Since: since})
+		return true
+	}
 	list := m.pendingDeletes[accountID]
 	if len(list) >= maxPendingDeletes {
 		list = list[1:]

@@ -30,11 +30,20 @@ const (
 type accountSlots struct {
 	live    int // sockets this gateway holds for the account
 	closing int // of live, sockets already closing
+	// foreign is the sockets a predecessor process still holds for the
+	// account during a seamless update (handoff.go). They count against the
+	// cap like live ones. The tails that move it may arrive out of order, so
+	// it can dip below zero for a moment.
+	foreign int
 	// capped replaces the configured maximum until capUntil, after Quick
 	// reported more connections than this gateway holds.
 	capped   int
 	capUntil time.Time
 }
+
+// occupied is the account's connections in use, by this process or by the
+// predecessor still draining.
+func (s *accountSlots) occupied() int { return s.live + s.foreign }
 
 // slotToken is one reserved connection of an account. Its fields are guarded
 // by Manager.slotMu.
@@ -51,6 +60,13 @@ func (t *slotToken) release() {
 		return
 	}
 	m := t.mgr
+	// The successor learns of the freed connection after the lock is dropped.
+	var send func(kind string, v any)
+	defer func() {
+		if send != nil {
+			send(tailRelease, releaseTail{Account: t.accountID})
+		}
+	}()
 	m.slotMu.Lock()
 	defer m.slotMu.Unlock()
 	if t.released {
@@ -62,9 +78,16 @@ func (t *slotToken) release() {
 	if t.closing {
 		s.closing--
 	}
+	send = m.slotSend
+	m.freedLocked(t.accountID)
+}
+
+// freedLocked tells the dials waiting for a connection that one of the account
+// freed up, and offers it to the request that comes first for it.
+func (m *Manager) freedLocked(accountID string) {
 	close(m.slotFreed)
 	m.slotFreed = make(chan struct{})
-	m.wakeForLocked(t.accountID, time.Now())
+	m.wakeForLocked(accountID, time.Now())
 }
 
 // markClosing counts the slot as about to be freed, so callers waiting for a
@@ -157,7 +180,7 @@ func (m *Manager) QueueForConnection(requestID string, exclude map[string]bool) 
 	w.offered = time.Time{}
 	now := time.Now()
 	for accountID := range w.exclude {
-		if s := m.slotsLocked(accountID); s.live < m.capLocked(s, now) {
+		if s := m.slotsLocked(accountID); s.occupied() < m.capLocked(s, now) {
 			m.wakeForLocked(accountID, now)
 		}
 	}
@@ -283,7 +306,7 @@ func (m *Manager) passOn(accountID string, w *waiter, offered time.Time) {
 		return
 	}
 	now := time.Now()
-	if s := m.slotsLocked(accountID); s.live < m.capLocked(s, now) {
+	if s := m.slotsLocked(accountID); s.occupied() < m.capLocked(s, now) {
 		m.wakeForLocked(accountID, now)
 	}
 }
@@ -386,7 +409,7 @@ func (m *Manager) ConnectionLoad(accountID string) (free, capacity int) {
 	s := m.slotsLocked(accountID)
 	capacity = m.capLocked(s, time.Now())
 	// slotMu is taken before the pool's lock, never the other way round.
-	return capacity - s.live + s.closing + m.warm.spareFree(accountID), capacity
+	return capacity - s.occupied() + s.closing + m.warm.spareFree(accountID), capacity
 }
 
 // reserveSlot takes a connection slot of the account for the request. A full
@@ -404,13 +427,13 @@ func (m *Manager) reserveSlot(ctx context.Context, accountID, requestID string, 
 		now := time.Now()
 		limit := m.capLocked(s, now)
 		if m.queuedAheadLocked(requestID, accountID, now) {
-			if s.live < limit {
+			if s.occupied() < limit {
 				m.wakeForLocked(accountID, now)
 			}
 			m.slotMu.Unlock()
 			return nil, connectionLimit(fmt.Sprintf("requests waiting for a Quick connection of account %s come first", accountID))
 		}
-		if s.live < limit {
+		if s.occupied() < limit {
 			s.live++
 			if held != nil {
 				held()
@@ -446,7 +469,7 @@ func (m *Manager) reserveSlot(ctx context.Context, accountID, requestID string, 
 func (m *Manager) lowerCap(accountID string, refused *slotToken) {
 	m.slotMu.Lock()
 	s := m.slotsLocked(accountID)
-	held := s.live
+	held := s.occupied()
 	if refused != nil && !refused.released {
 		held--
 	}

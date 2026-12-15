@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +22,7 @@ import (
 	"quick2api/internal/auth"
 	"quick2api/internal/config"
 	"quick2api/internal/quick"
+	"quick2api/internal/seamless"
 	"quick2api/internal/server"
 )
 
@@ -298,5 +301,43 @@ func TestDrainOnSignalRefusesKeptAliveRequestsAndFinishesStreams(t *testing.T) {
 	case <-drained:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the drain did not return after the admitted stream finished")
+	}
+}
+
+// tailOwnerStub takes the tails of the kinds it lists and records every call.
+type tailOwnerStub struct {
+	kinds map[string]bool
+	calls *[]string
+	name  string
+}
+
+func (o tailOwnerStub) AdoptTail(kind string, _ json.RawMessage) (bool, error) {
+	*o.calls = append(*o.calls, o.name+":"+kind)
+	return o.kinds[kind], nil
+}
+
+// Each tail goes to the first owner that knows its kind, tails in arrival
+// order; a kind nobody knows (a newer version's) is reported once and skipped,
+// and the tails after it still apply.
+func TestTailDispatcherRoutesInOrderAndReportsUnknownKindsOnce(t *testing.T) {
+	var calls []string
+	d := &tailDispatcher{owners: []tailOwner{
+		tailOwnerStub{name: "quick", kinds: map[string]bool{"quick.held": true, "quick.release": true}, calls: &calls},
+		tailOwnerStub{name: "server", kinds: map[string]bool{"server.request": true}, calls: &calls},
+	}}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	for _, kind := range []string{"quick.held", "server.request", "future.thing", "quick.release", "future.thing"} {
+		d.apply(seamless.Tail{Kind: kind, Raw: json.RawMessage(`{}`)})
+	}
+	want := "quick:quick.held,quick:server.request,server:server.request," +
+		"quick:future.thing,server:future.thing,quick:quick.release,quick:future.thing,server:future.thing"
+	if got := strings.Join(calls, ","); got != want {
+		t.Fatalf("dispatch order:\n got %s\nwant %s", got, want)
+	}
+	if n := strings.Count(logged.String(), `unknown kind "future.thing"`); n != 1 {
+		t.Fatalf("the unknown kind was reported %d times, want once:\n%s", n, logged.String())
 	}
 }

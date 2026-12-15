@@ -70,6 +70,8 @@ type Server struct {
 	promptCachePath string
 	// update is the console's self-update state (update.go).
 	update updateState
+	// handoff is set once a successor process takes over (handoff.go).
+	handoff handoffState
 	// replies answers repeated short requests from memory (replycache.go).
 	replies *replycache.Cache
 	// counter counts the tokens of what a client sends, and promptCache
@@ -261,6 +263,13 @@ func (s *Server) ReloadAccounts() (auth.ReloadResult, error) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/admin") {
 		setConsoleSecurityHeaders(w)
+	}
+	// A console edit would write a file the successor has taken over (key
+	// policies, the configuration, accounts): the successor takes it instead.
+	if s.handedOff() && strings.HasPrefix(r.URL.Path, "/admin") &&
+		r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		writeRestarting(w, r)
+		return
 	}
 	if !strings.HasPrefix(r.URL.Path, "/admin") {
 		// Any browser origin may call the API: it is the API key that
@@ -858,18 +867,35 @@ func (m chatMetrics) modelLabel() string {
 	return "unknown"
 }
 
+// recordChatMetrics books a finished request, or after BeginHandoff hands it
+// to the successor, which books it there (applyChatMetrics).
 func (s *Server) recordChatMetrics(m chatMetrics) {
-	s.prom.observeTurn(m)
+	at := time.Now()
+	s.handoff.mu.RLock()
+	defer s.handoff.mu.RUnlock()
+	if send := s.handoff.send; send != nil {
+		tail := newChatTail(m, at)
+		send(requestTailKind, requestTail{Chat: &tail})
+		return
+	}
+	s.applyChatMetrics(m, at)
+}
+
+// applyChatMetrics books m as finished at at: the statistics, the Prometheus
+// counters, the health window, the key's usage.
+func (s *Server) applyChatMetrics(m chatMetrics, at time.Time) {
+	latency := at.Sub(m.started)
+	s.prom.observeTurn(m, latency)
 	rec := telemetry.RequestRecord{
 		ID:         m.id,
-		Timestamp:  time.Now().Unix(),
+		Timestamp:  at.Unix(),
 		Model:      m.modelLabel(),
 		AccountID:  m.account,
 		Stream:     m.stream,
 		ToolCalls:  m.toolCalls,
 		Status:     m.status,
 		HTTPStatus: m.httpStatus,
-		LatencyMs:  time.Since(m.started).Milliseconds(),
+		LatencyMs:  latency.Milliseconds(),
 		TTFTMs:     m.ttft.Milliseconds(),
 		SessionID:  m.sessionID,
 		SessionNew: m.sessionNew,
@@ -918,7 +944,7 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 	total := in + read + write + out
 	s.chargeKey(m.apiKey, total)
 	if m.apiKey != "" && (rec.ServedModel != "" || total > 0) {
-		s.keys.RecordUsage(m.apiKey, time.Now().UTC().Format("2006-01-02"), m.modelLabel(), in, read, write, out)
+		s.keys.RecordUsage(m.apiKey, at.UTC().Format("2006-01-02"), m.modelLabel(), in, read, write, out)
 	}
 }
 

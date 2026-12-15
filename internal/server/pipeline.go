@@ -655,6 +655,25 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply"})
 				return
 			}
+			if errors.Is(err, quick.ErrHandingOff) {
+				// This process is giving its accounts' connections to the
+				// successor. Nothing is wrong with the account, so it is
+				// neither rotated away from nor cooled down: the client
+				// retries and the successor serves it.
+				const raw = "quick2api is restarting; retry in a few seconds."
+				if !out.started {
+					out.w.Header().Set("Retry-After", "5")
+				}
+				log.Printf("[chat] request turned away req=%s: handing over to the successor", id)
+				s.recordChatMetrics(chatMetrics{
+					id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
+					status: "server_restarting", httpStatus: http.StatusServiceUnavailable,
+					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+				})
+				rl.end(r.Context(), turnOutcome{status: "server_restarting", httpStatus: http.StatusServiceUnavailable, errMsg: raw})
+				fail(http.StatusServiceUnavailable, "server_restarting", raw)
+				return
+			}
 			refusedAgain := rejectedTools && quick.IsToolsRejected(err)
 			rejectedTools = rejectedTools || quick.IsToolsRejected(err)
 			limited := quick.IsConnectionLimit(err)
@@ -747,7 +766,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl, bill)
 		cancel()
 		rl.attemptDone(directive)
-		s.served.record(acct.ID, opts.target.AgentMode, directive.usage)
+		s.recordServed(acct.ID, opts.target.AgentMode, directive.usage)
 		if accountFault(directive.status) {
 			s.store.NoteFailure(acct.ID)
 		}

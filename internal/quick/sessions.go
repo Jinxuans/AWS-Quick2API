@@ -587,6 +587,15 @@ func (c *conversation) publishSession(key string, wait *toolWait, oneShot bool) 
 	m := c.mgr
 	var superseded *conversation
 	m.sessionsMu.Lock()
+	if m.handoff.Load() != nil {
+		// A handing-off process pools nothing: its listeners are closed, so
+		// no request would find the session. Resumable ones go to the
+		// successor as dormant before this turn's reply can end for the
+		// client; the rest are closed and deleted.
+		m.sessionsMu.Unlock()
+		m.retire(&sessionEntry{conv: c, accountID: c.acct.ID, wait: wait, oneShot: oneShot, lastUsed: time.Now()}, key, reasonHandoff)
+		return
+	}
 	if previous, ok := m.sessions[key]; ok && previous.conv != c {
 		delete(m.sessions, key)
 		m.forgetPendingLocked(previous)

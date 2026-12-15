@@ -40,8 +40,17 @@ func (s *Server) CancelInflight() {
 
 // FlushState writes the state the server owns: usage statistics, the prompt
 // cache, key policies and console sessions. The caller runs it after the
-// drain, before exiting.
+// drain, before exiting. It writes nothing once BeginHandoff ran: the
+// successor owns the files.
 func (s *Server) FlushState() error {
+	err := s.saveBooks()
+	s.FlushAdminSessions()
+	return err
+}
+
+// saveBooks writes the usage statistics, the prompt cache and the key
+// policies.
+func (s *Server) saveBooks() error {
 	var errs []error
 	if err := s.SaveUsageState(); err != nil {
 		errs = append(errs, err)
@@ -52,7 +61,6 @@ func (s *Server) FlushState() error {
 	if err := s.FlushKeyPolicies(); err != nil {
 		errs = append(errs, err)
 	}
-	s.FlushAdminSessions()
 	return errors.Join(errs...)
 }
 

@@ -32,7 +32,7 @@ const (
 	stateVersion      = 1
 	stateSaveInterval = time.Second
 	// stickRestored marks a prefix routed to a session restored from the
-	// state file.
+	// state file or adopted from a predecessor (handoff.go).
 	stickRestored = "restored"
 )
 
@@ -135,7 +135,13 @@ func (m *Manager) saveState() error {
 	if m.statePath == "" {
 		return nil
 	}
-	data, err := m.stateEnc.encode(m.stateNext[:0], m.snapshotState())
+	return m.writeStateLocked(m.snapshotState())
+}
+
+// writeStateLocked writes state unless it is what the last write holds. The
+// caller holds stateMu.
+func (m *Manager) writeStateLocked(state savedState) error {
+	data, err := m.stateEnc.encode(m.stateNext[:0], state)
 	if err != nil {
 		return err
 	}
@@ -258,30 +264,24 @@ func (m *Manager) snapshotState() savedState {
 		})
 	}
 	m.sessionsMu.Unlock()
-	m.liveMu.Lock()
-	for c := range m.live {
-		if !kept[c] {
-			state.Deletes = append(state.Deletes, deleteState{Account: c.acct.ID, Thread: c.rootThread(), Since: now})
+	// A handing-off process keeps serving the turns it has, and Quick holds
+	// their sessions for them: they are not the successor's to delete.
+	if m.handoff.Load() == nil {
+		m.liveMu.Lock()
+		for c := range m.live {
+			if !kept[c] {
+				state.Deletes = append(state.Deletes, deleteState{Account: c.acct.ID, Thread: c.rootThread(), Since: now})
+			}
 		}
+		m.liveMu.Unlock()
 	}
-	m.liveMu.Unlock()
 	m.dormantMu.Lock()
 	for _, rec := range m.dormant {
 		if !keepDormant {
 			state.Deletes = append(state.Deletes, deleteState{Account: rec.accountID, Thread: rec.thread, Since: rec.since})
 			continue
 		}
-		state.Dormant = append(state.Dormant, dormantState{
-			Key:      rec.key,
-			StickKey: rec.stickKey,
-			Account:  rec.accountID,
-			Thread:   rec.thread,
-			Outpost:  rec.outpost,
-			Working:  rec.working,
-			Device:   rec.device,
-			UserMsgs: rec.userMsgs,
-			Since:    rec.since,
-		})
+		state.Dormant = append(state.Dormant, rec.state())
 	}
 	for accountID, list := range m.pendingDeletes {
 		for _, item := range list {
@@ -305,57 +305,68 @@ func (m *Manager) snapshotState() savedState {
 // dormant TTL, or on a disabled account, is deleted instead; one on an
 // account that is gone is forgotten, as no socket can reach it.
 func (m *Manager) restoreState(state savedState, now time.Time) (restored, deletes int) {
-	usable := func(accountID string) (exists, enabled bool) {
-		if m.store == nil {
-			return true, true
-		}
-		acct, ok := m.store.GetAccount(accountID)
-		return ok, ok && !acct.Disabled
-	}
-	ttl := m.dormancyTTL()
-	stickTTL := m.stickTTL()
 	for _, d := range state.Deletes {
-		if exists, _ := usable(d.Account); exists && m.queueDeleteSince(d.Account, d.Thread, d.Since) {
+		if exists, _ := m.accountUsable(d.Account); exists && m.queueDeleteSince(d.Account, d.Thread, d.Since) {
 			deletes++
 		}
 	}
 	for _, d := range state.Dormant {
-		exists, enabled := usable(d.Account)
-		if !exists || d.Key == "" || d.Thread == "" {
-			continue
+		filed, deleted := m.placeDormant(d, "restart", now)
+		if filed {
+			restored++
 		}
-		if !enabled || ttl <= 0 || now.Sub(d.Since) > ttl {
-			if m.queueDeleteSince(d.Account, d.Thread, d.Since) {
-				deletes++
-			}
-			continue
+		if deleted {
+			deletes++
 		}
-		device := d.Device
-		if device == "" {
-			device = outpostName(d.Thread)
-		}
-		m.dormantMu.Lock()
-		m.dormant[d.Key] = &dormantSession{
-			key:       d.Key,
-			stickKey:  d.StickKey,
-			accountID: d.Account,
-			thread:    d.Thread,
-			outpost:   d.Outpost,
-			working:   d.Working,
-			device:    device,
-			userMsgs:  d.UserMsgs,
-			reason:    "restart",
-			since:     d.Since,
-		}
-		m.dormantMu.Unlock()
-		if d.StickKey != "" {
-			m.stickMu.Lock()
-			m.stick[d.StickKey] = stickyAccount{accountID: d.Account, expires: now.Add(stickTTL), state: stickRestored}
-			m.stickMu.Unlock()
-		}
-		restored++
 	}
 	return restored, deletes
+}
+
+// accountUsable reports whether the account exists and is enabled.
+func (m *Manager) accountUsable(accountID string) (exists, enabled bool) {
+	if m.store == nil {
+		return true, true
+	}
+	acct, ok := m.store.GetAccount(accountID)
+	return ok, ok && !acct.Disabled
+}
+
+// placeDormant files a saved dormant session under reason and routes its
+// prefix back to its account. One past the dormant TTL, or on a disabled
+// account, is queued for deletion instead (deleted); one on an account that is
+// gone is forgotten, as no socket can reach it.
+func (m *Manager) placeDormant(d dormantState, reason string, now time.Time) (filed, deleted bool) {
+	exists, enabled := m.accountUsable(d.Account)
+	if !exists || d.Key == "" || d.Thread == "" {
+		return false, false
+	}
+	if ttl := m.dormancyTTL(); !enabled || ttl <= 0 || now.Sub(d.Since) > ttl {
+		return false, m.queueDeleteSince(d.Account, d.Thread, d.Since)
+	}
+	device := d.Device
+	if device == "" {
+		device = outpostName(d.Thread)
+	}
+	m.dormantMu.Lock()
+	m.dormant[d.Key] = &dormantSession{
+		key:       d.Key,
+		stickKey:  d.StickKey,
+		accountID: d.Account,
+		thread:    d.Thread,
+		outpost:   d.Outpost,
+		working:   d.Working,
+		device:    device,
+		userMsgs:  d.UserMsgs,
+		reason:    reason,
+		since:     d.Since,
+	}
+	m.dormantMu.Unlock()
+	if d.StickKey != "" {
+		m.stickMu.Lock()
+		m.stick[d.StickKey] = stickyAccount{accountID: d.Account, expires: now.Add(m.stickTTL()), state: stickRestored}
+		m.stickMu.Unlock()
+	}
+	return true, false
 }
 
 // trackLive records a conversation that holds a cloud session.

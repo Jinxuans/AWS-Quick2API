@@ -72,7 +72,19 @@ type Logger struct {
 	closed bool
 	jobs   chan job
 	done   chan struct{}
+
+	// handoffMu orders a link's choice between the index file and the
+	// successor against BeginHandoff: a link decided before the switch is
+	// queued before BeginHandoff's Flush, one decided after goes to send.
+	// handingOff mirrors send != nil for the writer, which never takes
+	// handoffMu.
+	handoffMu  sync.RWMutex
+	send       func(kind string, v any)
+	handingOff atomic.Bool
 }
+
+// linkKind is the tail that carries one index link to the successor.
+const linkKind = "convlog.link"
 
 // link maps a conversation key to the session file that reached it.
 type link struct {
@@ -374,11 +386,63 @@ func (t *Turn) writeContent(kind string, body any) {
 }
 
 func (l *Logger) persistLink(entry link) {
+	l.handoffMu.RLock()
+	defer l.handoffMu.RUnlock()
+	if l.send != nil {
+		l.send(linkKind, entry)
+		return
+	}
 	line, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
 	l.enqueue(job{file: sessionsDir + "/" + indexName, line: append(line, '\n')})
+}
+
+// BeginHandoff hands the shared index over to a successor process that has
+// the log directory open too. From now on this process rewrites no shared
+// file: the sweeper stops (no expiry, no index compaction) and every index
+// link goes out through send, for the successor to persist. Turns in flight
+// keep appending to their own session files, which the successor only reads.
+// Links queued before the call are written before it returns, so the
+// successor reads them when it takes over.
+func (l *Logger) BeginHandoff(send func(kind string, v any)) {
+	if l == nil || send == nil {
+		return
+	}
+	l.handoffMu.Lock()
+	l.send = send
+	l.handingOff.Store(true)
+	l.handoffMu.Unlock()
+	l.Flush()
+}
+
+// AdoptTail persists an index link a predecessor forwarded, as if this
+// process had made it. It reports false for kinds that are not convlog's.
+func (l *Logger) AdoptTail(kind string, raw json.RawMessage) (bool, error) {
+	if kind != linkKind {
+		return false, nil
+	}
+	if l == nil {
+		return true, nil
+	}
+	var entry link
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return true, err
+	}
+	if entry.Key == "" || entry.T < l.cutoff() {
+		return true, nil
+	}
+	l.mu.Lock()
+	// The index file is last-line-wins: an older link must not follow a newer one.
+	if cur, ok := l.index[entry.Key]; ok && cur.T > entry.T {
+		l.mu.Unlock()
+		return true, nil
+	}
+	l.index[entry.Key] = entry
+	l.mu.Unlock()
+	l.persistLink(entry)
+	return true, nil
 }
 
 // Reject records a request refused before it reached a conversation, such as
@@ -582,6 +646,9 @@ func (w *writer) closeAll() {
 // sweep deletes files idle past the retention and compacts the index.
 // Handles are closed first: Windows cannot delete or replace an open file.
 func (w *writer) sweep() {
+	if w.l.handingOff.Load() {
+		return
+	}
 	w.l.removeStaleTemps()
 	if w.l.retentionPeriod() <= 0 && w.l.contentPeriod() <= 0 {
 		return

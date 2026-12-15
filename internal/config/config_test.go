@@ -69,6 +69,39 @@ func TestAffinityWaitKeys(t *testing.T) {
 	}
 }
 
+// seamless_update is on unless the file or QUICK2API_SEAMLESS_UPDATE turns it
+// off, the variable overrides the file both ways, and the console describes it.
+func TestSeamlessUpdateKey(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	t.Setenv("QUICK2API_SEAMLESS_UPDATE", "")
+	if cfg, err := Parse(nil, "test"); err != nil || !cfg.SeamlessUpdate {
+		t.Fatalf("default: seamless_update %t, err %v", cfg.SeamlessUpdate, err)
+	}
+	if cfg, err := Parse([]byte("seamless_update: false\n"), "test"); err != nil || cfg.SeamlessUpdate {
+		t.Fatalf("file: seamless_update %t, err %v", cfg.SeamlessUpdate, err)
+	}
+	t.Setenv("QUICK2API_SEAMLESS_UPDATE", "0")
+	if cfg, err := Parse(nil, "test"); err != nil || cfg.SeamlessUpdate {
+		t.Fatalf("env off: seamless_update %t, err %v", cfg.SeamlessUpdate, err)
+	}
+	t.Setenv("QUICK2API_SEAMLESS_UPDATE", "true")
+	if cfg, err := Parse([]byte("seamless_update: false\n"), "test"); err != nil || !cfg.SeamlessUpdate {
+		t.Fatalf("env on over the file: seamless_update %t, err %v", cfg.SeamlessUpdate, err)
+	}
+	// A value the variable does not accept leaves the file's setting.
+	t.Setenv("QUICK2API_SEAMLESS_UPDATE", "maybe")
+	if cfg, err := Parse([]byte("seamless_update: false\n"), "test"); err != nil || cfg.SeamlessUpdate {
+		t.Fatalf("env unrecognised: seamless_update %t, err %v", cfg.SeamlessUpdate, err)
+	}
+	t.Setenv("QUICK2API_SEAMLESS_UPDATE", "1")
+	if EnvLocked()["seamless_update"] != "QUICK2API_SEAMLESS_UPDATE" {
+		t.Fatalf("env lock = %q", EnvLocked()["seamless_update"])
+	}
+	if DefaultComment("seamless_update") == "" {
+		t.Error("seamless_update has no console description")
+	}
+}
+
 func TestLoadYAMLWithComments(t *testing.T) {
 	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
 	path := writeConfig(t, `# gateway settings

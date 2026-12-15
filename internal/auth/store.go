@@ -416,6 +416,48 @@ type Store struct {
 	// authLostObserver is told when an account's sign-in is refused for good
 	// (SetAuthLostObserver).
 	authLostObserver atomic.Pointer[AuthLostObserver]
+	// readOnly is set by SetReadOnly once a successor process owns the
+	// account files: nothing may write them or rotate a refresh token after.
+	readOnly atomic.Bool
+}
+
+// ErrReadOnly is what a change to the account files, or a token refresh,
+// returns after SetReadOnly.
+var ErrReadOnly = errors.New("account store is read-only: another process has taken over the account files")
+
+// SetReadOnly stops every write to the account files and every token refresh
+// from now on, for a process handing the files over to its successor: a
+// refresh would rotate the refresh token behind the successor's back, and a
+// write would race its own. A refresh that would be needed returns
+// ErrReadOnly, except that a proactive one (the token is still valid) serves
+// the current token. There is no way back.
+//
+// The runtime state still unsaved is written first, under the same lock that
+// guards every change to it, so none is lost between a last flush and the
+// switch. It returns how many files it wrote.
+func (s *Store) SetReadOnly() (written int, err error) {
+	if s.readOnly.Load() {
+		return 0, nil
+	}
+	// Most of the writing in batches, so selection is not stalled meanwhile.
+	written, err = s.FlushState()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.accounts {
+		rt := s.runtime[a.ID]
+		if rt == nil || !rt.dirty || s.editedOutsideLocked(a) {
+			continue
+		}
+		if perr := s.persistLocked(a); perr != nil {
+			if err == nil {
+				err = fmt.Errorf("save runtime state of %s: %w", a.ID, perr)
+			}
+		} else {
+			written++
+		}
+	}
+	s.readOnly.Store(true)
+	return written, err
 }
 
 var regionInHostRe = regexp.MustCompile(`\.([a-z]{2}-[a-z]+-\d+)\.`)
@@ -738,6 +780,9 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 	idx := slices.IndexFunc(s.accounts, func(a *Account) bool { return a.ID == id })
 	if idx < 0 {
 		return false, fmt.Errorf("account %q not found", id)
+	}
+	if s.readOnly.Load() {
+		return false, ErrReadOnly
 	}
 	name := s.files[id]
 	if name == "" {
@@ -1320,6 +1365,12 @@ func (s *Store) ensureFresh(ctx context.Context, id string, force bool, rejected
 			return snap, nil
 		}
 		return Account{}, fmt.Errorf("account %s cannot refresh: missing client_id/client_secret/refresh_token", id)
+	}
+	if s.readOnly.Load() {
+		if !force && snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now().Add(30*time.Second)) {
+			return snap, nil
+		}
+		return Account{}, fmt.Errorf("refresh account %s: %w", id, ErrReadOnly)
 	}
 
 	// The refresh outlives the request that needed it: a client leaving must
@@ -1951,6 +2002,9 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 // persistLocked writes a's file with the account's runtime state (caller
 // holds s.mu for writing).
 func (s *Store) persistLocked(a *Account) error {
+	if s.readOnly.Load() {
+		return ErrReadOnly
+	}
 	rt := s.runtime[a.ID]
 	name, err := writeAccountFile(s.dir, a, rt.state(time.Now()), s.files[a.ID])
 	if err != nil {

@@ -99,7 +99,11 @@ type Config struct {
 	// AlertWebhookURL receives the owner's operational alerts; "" turns them
 	// off. The message format follows the URL's host (alerts.FormatFor).
 	AlertWebhookURL string `yaml:"alert_webhook_url"`
-	Debug           bool   `yaml:"debug"`
+	// SeamlessUpdate runs the gateway as a master process plus a worker so an
+	// update hands the listeners to the new version without refusing a request
+	// (Linux and macOS; other systems ignore it). On by default.
+	SeamlessUpdate bool `yaml:"seamless_update"`
+	Debug          bool `yaml:"debug"`
 
 	// The files and directories the gateway keeps in DataDir, set by Parse.
 	AccountsDir      string `yaml:"-"`
@@ -163,6 +167,7 @@ func Default() Config {
 		RequestLogContent:     ContentOff,
 		TrustedProxies:        []string{"127.0.0.1/32", "::1/128"},
 		ClientIPHeader:        DefaultClientIPHeader,
+		SeamlessUpdate:        true,
 	}
 }
 

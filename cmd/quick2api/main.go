@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,8 +13,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +29,7 @@ import (
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
 	"quick2api/internal/quick"
+	"quick2api/internal/seamless"
 	"quick2api/internal/server"
 	"quick2api/internal/telemetry"
 	"quick2api/internal/tokens"
@@ -123,6 +127,46 @@ func main() {
 		log.Printf("[quick2api] config: %s", path)
 	}
 	log.Printf("[quick2api] data dir: %s", cfg.DataDir)
+	// Under seamless_update the process that was started is the master: it
+	// holds the listeners and starts the workers, which are this program run
+	// again (seamless.Inherited). It never takes the data directory.
+	worker, isWorker := seamless.Inherited()
+	if cfg.SeamlessUpdate && !isWorker {
+		if !seamless.Supported() {
+			log.Printf("[quick2api] seamless_update is not supported on %s; an update restarts the process", runtime.GOOS)
+		} else {
+			exe, err := update.ExecutablePath()
+			if err != nil {
+				log.Fatalf("[quick2api] seamless_update: cannot find the program's own file: %v", err)
+			}
+			os.Exit(seamless.RunMaster(seamless.MasterConfig{Exe: exe, Args: os.Args, ListenAddrs: cfg.ListenAddrs, Logf: log.Printf}))
+		}
+	}
+	tlsConfig, err := cfg.TLSConfig()
+	if err != nil {
+		log.Fatalf("[quick2api] TLS: %v", err)
+	}
+	// A worker proves it can serve before it asks the old one to let go of the
+	// data directory: a start that would fail here must fail while the old
+	// worker still serves.
+	var inherited map[string]net.Listener
+	var carried []seamless.Tail
+	if isWorker {
+		inherited = make(map[string]net.Listener, len(cfg.ListenAddrs))
+		for _, addr := range cfg.ListenAddrs {
+			ln, ok := worker.Listener(addr)
+			if !ok {
+				log.Fatalf("[quick2api] listen %s: the master does not hold this address; changes to listen_addrs need a full restart (stop the master process and start it again)", addr)
+			}
+			inherited[addr] = ln
+		}
+		if err := worker.Ready(); err != nil {
+			log.Fatalf("[quick2api] seamless: %v", err)
+		}
+		if carried, err = worker.WaitTake(context.Background()); err != nil {
+			log.Fatalf("[quick2api] seamless: %v", err)
+		}
+	}
 	// One process per data directory: a second would run the same accounts.
 	dirLock, err := instancelock.Acquire(cfg.DataDir, dirLockWait)
 	if err != nil {
@@ -267,14 +311,15 @@ func main() {
 	if warning := cfg.ContentWarning(); warning != "" {
 		log.Printf("[quick2api] WARNING: %s", warning)
 	}
+	tails := &tailDispatcher{owners: []tailOwner{manager, handler}}
+	for _, t := range carried {
+		tails.apply(t)
+	}
 	httpServers := make([]*http.Server, 0, len(cfg.ListenAddrs))
+	conns := &connTracker{}
 	var listeners []net.Listener
 	watchReloadSignal(bgCtx, handler.ReloadAccounts)
 	var wg sync.WaitGroup
-	tlsConfig, err := cfg.TLSConfig()
-	if err != nil {
-		log.Fatalf("[quick2api] TLS: %v", err)
-	}
 	scheme := "http"
 	if tlsConfig != nil {
 		scheme = "https"
@@ -282,15 +327,19 @@ func main() {
 	}
 
 	for _, addr := range cfg.ListenAddrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			log.Fatalf("[quick2api] listen %s failed: %v", addr, err)
+		ln := inherited[addr]
+		if !isWorker {
+			var err error
+			if ln, err = net.Listen("tcp", addr); err != nil {
+				log.Fatalf("[quick2api] listen %s failed: %v", addr, err)
+			}
 		}
 		srv := &http.Server{
 			Handler:           handler,
 			ReadHeaderTimeout: 30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			TLSConfig:         tlsConfig,
+			ConnState:         conns.track,
 		}
 		httpServers = append(httpServers, srv)
 		listeners = append(listeners, ln)
@@ -312,6 +361,16 @@ func main() {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	// A nil channel never fires: only a worker is asked to hand off.
+	var handoff <-chan struct{}
+	if isWorker {
+		handler.SetSeamless(worker.RequestUpgrade)
+		if err := worker.Serving(); err != nil {
+			log.Printf("[quick2api] WARNING: seamless: %v", err)
+		}
+		handoff = worker.Handoff()
+		go adoptSuccessorTails(bgCtx, worker.Tails(), tails, manager)
+	}
 	restart := false
 	select {
 	case sig := <-sigCh:
@@ -332,6 +391,14 @@ func main() {
 	case <-handler.RestartRequested():
 		restart = true
 		log.Printf("[quick2api] update installed; shutting down to start the new version...")
+	case <-handoff:
+		log.Printf("[quick2api] the new version is ready; handing over...")
+		workerHandoff{
+			worker: worker, store: store, manager: manager, handler: handler, requestLog: requestLog,
+			dirLock: dirLock, servers: httpServers, listeners: listeners, conns: conns, serving: &wg,
+			stopBackground: bgCancel, signals: sigCh,
+		}.run()
+		return
 	}
 	// The drain is over (the signal path saved once before it): save what the
 	// requests that finished changed.
@@ -363,6 +430,197 @@ func main() {
 		_ = dirLock.Release()
 		restartProgram(handler.Executable())
 	}
+}
+
+// tailOwner is a subsystem that takes the tails of its own kinds.
+type tailOwner interface {
+	AdoptTail(kind string, raw json.RawMessage) (handled bool, err error)
+}
+
+// tailDispatcher gives each tail from the previous worker to the first owner
+// that knows its kind, in the order the tails arrive. It is for one goroutine
+// at a time: the tails relayed before the take, then the ones that follow.
+type tailDispatcher struct {
+	owners  []tailOwner
+	unknown map[string]bool
+}
+
+func (d *tailDispatcher) apply(t seamless.Tail) {
+	for _, owner := range d.owners {
+		handled, err := owner.AdoptTail(t.Kind, t.Raw)
+		if err != nil {
+			log.Printf("[quick2api] WARNING: seamless: tail %s: %v", t.Kind, err)
+		}
+		if handled {
+			return
+		}
+	}
+	// A newer version may send kinds this one does not know: say so once per
+	// kind, not once per tail.
+	if !d.unknown[t.Kind] {
+		if d.unknown == nil {
+			d.unknown = map[string]bool{}
+		}
+		d.unknown[t.Kind] = true
+		log.Printf("[quick2api] WARNING: seamless: ignoring tails of unknown kind %q", t.Kind)
+	}
+}
+
+// adoptSuccessorTails applies what the previous worker still reports while it
+// finishes its requests. When it exits, the sockets it held on the accounts
+// are gone, so the slots reserved for them are freed.
+func adoptSuccessorTails(ctx context.Context, tails <-chan seamless.Tail, d *tailDispatcher, manager *quick.Manager) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case t, ok := <-tails:
+			if !ok {
+				manager.ReleaseForeignAll()
+				return
+			}
+			d.apply(t)
+		}
+	}
+}
+
+// The limits of a worker's overlap with its successor.
+const (
+	// handoffGrace is how long the old worker lets its requests finish before
+	// it cancels them.
+	handoffGrace = 30 * time.Minute
+	// handoffUnwind is how long cancelled requests get to write their error
+	// frames before the process exits.
+	handoffUnwind = 10 * time.Second
+	// handoffConnDrain bounds the wait for the connections the old worker
+	// accepted once its requests are done: each closes after its next answer,
+	// so only a client that connected and sends nothing holds it this long.
+	handoffConnDrain = 10 * time.Second
+)
+
+// connTracker counts the HTTP connections not closed yet (http.Server.ConnState).
+type connTracker struct{ open atomic.Int64 }
+
+func (c *connTracker) track(_ net.Conn, state http.ConnState) {
+	switch state {
+	case http.StateNew:
+		c.open.Add(1)
+	case http.StateClosed, http.StateHijacked:
+		c.open.Add(-1)
+	}
+}
+
+// waitClosed waits until every connection is closed and reports whether that
+// happened within limit.
+func (c *connTracker) waitClosed(limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for c.open.Load() > 0 {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// workerHandoff is the old worker's side of a seamless update: it gives the
+// data directory and the state files to the new worker, keeps serving the
+// requests it already has, and exits when they are done.
+type workerHandoff struct {
+	worker         *seamless.Worker
+	store          *auth.Store
+	manager        *quick.Manager
+	handler        *server.Server
+	requestLog     *convlog.Logger
+	dirLock        *instancelock.Lock
+	servers        []*http.Server
+	listeners      []net.Listener
+	conns          *connTracker
+	serving        *sync.WaitGroup
+	stopBackground context.CancelFunc
+	signals        <-chan os.Signal
+}
+
+func (h workerHandoff) run() {
+	// Stop accepting: the new worker takes the connections still queued on
+	// the shared sockets. Not http.Server.Shutdown: it drops without an answer
+	// every request it reads after it began, which hits each connection this
+	// worker accepted just before its listener closed. With keep-alives off,
+	// idle connections close now, and every answer from here on (503
+	// server_restarting for a new API request) ends its connection, so the
+	// client's next request goes to the new worker.
+	started := time.Now()
+	for _, ln := range h.listeners {
+		_ = ln.Close()
+	}
+	for _, srv := range h.servers {
+		srv.SetKeepAlivesEnabled(false)
+	}
+	// Each BeginHandoff and SetReadOnly writes its state files for the last
+	// time as it switches, so the new worker, which reads them as it starts,
+	// finds everything up to the switch and gets the rest as tails. Nothing
+	// the old worker does from here on rewrites them.
+	var sendFailed sync.Once
+	send := func(kind string, v any) {
+		if err := h.worker.Send(kind, v); err != nil {
+			sendFailed.Do(func() {
+				log.Printf("[quick2api] WARNING: seamless: cannot pass %s to the new version (later failures are not logged): %v", kind, err)
+			})
+		}
+	}
+	if err := h.handler.BeginHandoff(send); err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
+	}
+	h.stopBackground()
+	if _, err := h.store.SetReadOnly(); err != nil {
+		log.Printf("[quick2api] WARNING: %v", err)
+	}
+	h.manager.BeginHandoff(send)
+	if err := h.dirLock.Release(); err != nil {
+		log.Printf("[quick2api] WARNING: release data directory: %v", err)
+	}
+	if err := h.worker.Released(); err != nil {
+		log.Printf("[quick2api] WARNING: seamless: %v", err)
+	}
+	// Between the listener closing and Released nobody accepts: new
+	// connections wait in the socket's queue for this long.
+	log.Printf("[quick2api] handed over in %s; finishing the requests already running for up to %s",
+		time.Since(started).Round(time.Millisecond), handoffGrace)
+
+	done := make(chan bool, 1)
+	go func() { done <- h.handler.WaitInflight(handoffGrace) }()
+	cancel := false
+	select {
+	case finished := <-done:
+		if !finished {
+			log.Printf("[quick2api] grace ended; cancelling the remaining requests")
+			cancel = true
+		}
+	case sig := <-h.signals:
+		// The operator wants this version gone now, not after its streams.
+		log.Printf("[quick2api] received signal %s during the handover; cancelling the remaining requests", sig)
+		watchSecondSignal(h.signals)
+		cancel = true
+	}
+	if cancel {
+		h.handler.CancelInflight()
+		h.handler.WaitInflight(handoffUnwind)
+	}
+	// Then the connections: one accepted just before the listener closed may
+	// still be sending its request, and must get its answer before the exit.
+	if !h.conns.waitClosed(handoffConnDrain) {
+		log.Printf("[quick2api] %d connections still open after %s; closing them", h.conns.open.Load(), handoffConnDrain)
+	}
+	for _, srv := range h.servers {
+		_ = srv.Close()
+	}
+	h.manager.Close()
+	h.requestLog.Close()
+	h.serving.Wait()
+	if err := h.worker.Close(); err != nil {
+		log.Printf("[quick2api] WARNING: seamless: %v", err)
+	}
+	log.Printf("[quick2api] handover complete")
 }
 
 // dirLockWait is how long a start waits for the data directory's previous

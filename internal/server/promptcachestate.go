@@ -38,9 +38,9 @@ func (s *Server) EnablePromptCacheState(path string) (restored bool, err error) 
 
 // SavePromptCacheState writes the prompt cache now when a request changed it
 // since the last save. It does nothing until EnablePromptCacheState has
-// named a file.
+// named a file, nor once a successor has taken the file over.
 func (s *Server) SavePromptCacheState() error {
-	if s.promptCachePath == "" {
+	if s.promptCachePath == "" || s.handedOff() {
 		return nil
 	}
 	if err := s.promptCache.Save(func(data []byte) error { return config.WriteFileAtomic(s.promptCachePath, data) }); err != nil {

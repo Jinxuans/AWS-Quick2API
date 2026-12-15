@@ -2,9 +2,7 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/csv"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,35 +34,44 @@ func requestKeyHash(ctx context.Context) string {
 	if key == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:16])
+	return keyDigest(key)
 }
 
 // SetKeyPolicies replaces the in-memory key policy store with one kept on
 // disk and saves its usage every interval until ctx ends, then once more.
 func (s *Server) SetKeyPolicies(ctx context.Context, store *apikeys.Store, interval time.Duration) {
 	s.keys = store
+	flush := func() {
+		if s.handedOff() {
+			return
+		}
+		if err := store.Flush(); err != nil {
+			log.Printf("[keys] WARNING: %v", err)
+		}
+	}
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				if err := store.Flush(); err != nil {
-					log.Printf("[keys] WARNING: %v", err)
-				}
+				flush()
 				return
 			case <-ticker.C:
-				if err := store.Flush(); err != nil {
-					log.Printf("[keys] WARNING: %v", err)
-				}
+				flush()
 			}
 		}
 	}()
 }
 
-// FlushKeyPolicies saves key usage not yet written.
-func (s *Server) FlushKeyPolicies() error { return s.keys.Flush() }
+// FlushKeyPolicies saves key usage not yet written, unless a successor has
+// taken the file over.
+func (s *Server) FlushKeyPolicies() error {
+	if s.handedOff() {
+		return nil
+	}
+	return s.keys.Flush()
+}
 
 // withKeyAuth requires an inference key its policy admits now. A turn is
 // counted toward the key's daily requests only when it starts

@@ -33,6 +33,17 @@ var envOverrides = []envOverride{
 		}
 		return false
 	}},
+	{"seamless_update", "QUICK2API_SEAMLESS_UPDATE", func(c *Config, v string) bool {
+		switch {
+		case strings.EqualFold(v, "true") || v == "1":
+			c.SeamlessUpdate = true
+		case strings.EqualFold(v, "false") || v == "0":
+			c.SeamlessUpdate = false
+		default:
+			return false
+		}
+		return true
+	}},
 	{"request_log_content", "QUICK2API_REQUEST_LOG_CONTENT", func(c *Config, v string) bool { c.RequestLogContent = v; return true }},
 }
 

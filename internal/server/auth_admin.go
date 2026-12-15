@@ -56,6 +56,8 @@ type adminAuthManager struct {
 	attempts map[string]*loginBucket
 	// path keeps the sessions across a restart; "" keeps them in memory.
 	path string
+	// frozen stops every write to path: a successor process owns the file.
+	frozen bool
 	// credentialSalt keys the fingerprint stored next to the sessions: a
 	// restart compares it with the admin credentials of that run, so a file
 	// issued under another password cannot sign anyone in.
@@ -194,10 +196,20 @@ func (a *adminAuthManager) flush() {
 	a.saveLocked()
 }
 
+// freeze writes the session file for the last time and stops it from being
+// written any more. Sign-ins and sign-outs after it live in memory until the
+// process exits.
+func (a *adminAuthManager) freeze() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.saveLocked()
+	a.frozen = true
+}
+
 // saveLocked writes the session file; a failure is logged and leaves the
 // in-memory sessions working.
 func (a *adminAuthManager) saveLocked() {
-	if a.path == "" {
+	if a.path == "" || a.frozen {
 		return
 	}
 	if len(a.credentialSalt) == 0 {

@@ -103,13 +103,13 @@ func promEscape(value string) string {
 // observeTurn records one finished turn: requests, both histograms and the
 // token counters. The label model is the served model when Quick reported one,
 // else the catalog tier, never the client's string (see chatMetrics.modelLabel).
-func (p *promMetrics) observeTurn(m chatMetrics) {
+func (p *promMetrics) observeTurn(m chatMetrics, took time.Duration) {
 	if m.id == "" {
 		return
 	}
 	protocol := protocolForID(m.id)
 	model := promLabel(m.modelLabel())
-	latency := time.Since(m.started).Seconds()
+	latency := took.Seconds()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.requests[promRequestKey{protocol: protocol, status: strconv.Itoa(m.httpStatus), code: promLabel(m.status), model: model}]++

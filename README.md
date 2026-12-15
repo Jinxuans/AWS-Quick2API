@@ -194,6 +194,22 @@ git push origin v1.0.0
 - 仓库固定为 `Jinxuans/AWS-Quick2API`。用自己的 fork 或镜像时，只能通过环境变量 `QUICK2API_UPDATE_REPO`（`owner/name`）和 `QUICK2API_UPDATE_API_URL` 设置，不能在控制台里改：谁能发布 Release，谁就能在所有部署上运行代码，所以这个来源不放进可以在网页上编辑的配置。
 - Release 里的 `SHA256SUMS` 与程序来自同一个地方，只能防下载损坏，防不了仓库或账号被盗。需要更强保证时不要点一键更新，手动下载并核对。
 
+### 无缝更新
+
+在 Linux 和 macOS 上，更新默认是新旧版本交接（`seamless_update: true`）：新版本先起来并接管监听端口，旧版本只把已经在流式输出的请求跑完，更新期间不拒绝新连接，新连接只在端口队列里等新版本接手的那几毫秒（交接那一瞬间已经连到旧进程、请求还没处理的少数连接会收到一次 `503 server_restarting`，响应带 `Connection: close` 和 `Retry-After`，客户端重试即走新进程）。设为 `false`（或环境变量 `QUICK2API_SEAMLESS_UPDATE=false`）则回到单进程方式：更新时新请求先收到 `503 server_restarting`，已经在处理的请求最多等 60 秒，再换进程。改动后需重启进程。
+
+- **只支持 Linux 和 macOS**。Windows 上这个设置被忽略，启动日志写一行 `seamless_update is not supported on windows; an update restarts the process`，更新走上面的单进程方式。
+- **`ps` 里有两个 `quick2api` 进程**：你启动的进程（保持原来的进程号，宝塔、systemd、supervisor、Docker 看到的就是它）是主进程，只持有监听端口、转发信号、协调更新，不处理请求，也不占数据目录；它启动的工作进程才是原来的网关，持有数据目录的锁并处理请求。更新交接期间还会有第三个：还在跑请求的旧工作进程。
+- **触发方式**：控制台一键更新装好新文件后自动交接；手动替换程序文件的话，给**主进程**发 `SIGUSR2`（`kill -USR2 <主进程号>`）。新工作进程在加载配置、检查 TLS 证书之后才请求接管，启动失败时旧版本继续服务，日志里写明原因；已经接管后才失败的，主进程把 `quick2api.prev` 换回来再起。同一时间只能有一次交接，旧工作进程还没跑完时再触发会报错 `a handoff is already running`。
+- **信号**：`SIGTERM`、`SIGINT`、`SIGHUP` 发给主进程，由它转给工作进程，行为和没开时一样（`SIGTERM` 先排空请求再退出）；旧工作进程在交接期间收到 `SIGTERM` 会立刻取消它还在跑的请求。主进程在更新成功且程序文件换了之后，会原地换成新版本，进程号不变，主进程和工作进程之后是同一个版本。
+- **要完整重启的改动**：`listen_addrs`（监听端口由主进程持有，工作进程找不到新地址会直接退出）、`tls_cert_file`、`tls_key_file`、证书内容、`data_dir`。无缝更新交接的是进程，不是这些设置：改了它们要停掉主进程再启动。
+- **不会带过去的东西**：
+  - 旧工作进程在交接期间记下的冷却和失败计数（它的请求还在使用账号，但新工作进程已经读了交接那一刻的账号文件，之后旧进程的账号文件不再写入）；
+  - 交接期间旧进程对虚拟提示缓存的更新（新进程用交接那一刻写下的 `prompt_cache.bin`，这期间旧进程服务的对话下一轮可能按缓存写入计）；
+  - 在旧工作进程上等工具结果的会话：旧进程退出时会删掉它们，客户端带着工具结果再来时，新工作进程按历史重新导入（和没开无缝更新时的重启一样，会写一次缓存）。工具结果请求不会转发给旧进程，一律由新工作进程处理。
+- **交接期间每个账号的连接数**：旧进程还没关的连接仍占着账号 5 条的名额，新工作进程把它们当作已占用，不会超过上限；旧进程退出后名额释放。
+- 旧工作进程最多再等 30 分钟：超时后取消仍在跑的请求，客户端收到和重启时一样的 `server_restarting` 错误。
+
 ### 快速启动
 
 ```bash
@@ -258,6 +274,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `log_retention_days` | `int` | `14` | 会话日志（请求元数据，不含正文）最后一次写入后保留的天数；设为 `< 0` 永久保留。保存即生效。 |
 | `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。正文保留 3 天，`log_retention_days` 更短时随它；见下文「对话正文记录」。 |
 | `alert_webhook_url` | `string` | `""` | 运维告警 Webhook 地址，留空关闭。事件：`pool_low`（可用账号少于 3 个）、`pool_exhausted`（请求因全部账号冷却被 429）、`account_auth_lost`（账号的登录被撤销或停用）、`error_rate`（5 分钟内成功率低于 50% 且至少 20 个请求）、`pool_runway_low`（按最近 6 小时的月度用量估算，剩余额度撑不过 24 小时；消息含剩余小时数与下次恢复时间/额度，最多每 6 小时一次）、`trial_ending`（有账号的免费试用 7 天内到期，最多每天一次）、`recovered`（`pool_low`、`error_rate` 恢复）；同一事件 15 分钟内不重复。飞书（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）的机器人地址按各自的消息格式发送，其他地址收到 `{"event","severity","message","time","details"}`。消息只发给所有者，可能包含账号邮箱；请求路径只做非阻塞入队，不会被拖慢或失败。修改后需重启生效。 |
+| `seamless_update` | `bool` | `true` | 无缝更新（仅 Linux / macOS，Windows 忽略并在日志里提示）：进程分成主进程和工作进程，更新时新版本先接管监听端口，旧版本把已有的请求跑完再退出，只有交接那一刻刚连上旧进程的少数连接收到可重试的 `503`；`false` 回到单进程方式。见上文「无缝更新」。改动后需重启进程。 |
 | `debug` | `bool` | `false` | 是否输出更详细的调试日志。 |
 
 ### 固定行为
@@ -412,6 +429,7 @@ data/logs/
 | `QUICK2API_TLS_KEY_FILE` | `tls_key_file` | 内置 HTTPS 私钥路径（与 `QUICK2API_TLS_CERT_FILE` 成对） |
 | `QUICK2API_TRUSTED_PROXIES` | `trusted_proxies` | 逗号分隔的可信代理 IP/CIDR，如 `127.0.0.1/32,192.168.250.1/32` |
 | `QUICK2API_PROXY_URL` | `proxy_url` | 全局默认出口代理 |
+| `QUICK2API_SEAMLESS_UPDATE` | `seamless_update` | `true` / `1` 开启、`false` / `0` 关闭无缝更新（仅 Linux / macOS） |
 | `QUICK2API_DEBUG` | `debug` | 设为 `true` 或 `1` 开启调试日志 |
 | `QUICK2API_REQUEST_LOG_CONTENT` | `request_log_content` | `off` / `errors` / `all` |
 
@@ -615,7 +633,7 @@ groups:
 - **设置**：在线编辑 `config.yaml`。保存时先按启动时的规则校验，不通过则不写盘；通过后只改写修改过的那几行（注释、空行和顺序保留），然后生效。每项的说明是当前版本内置的，不显示文件里的注释（旧版本写的注释可能还在讲已停用的配置项）。每项标出生效方式：
   - **保存即生效**：`proxy_url`（使用全局代理的账号断开旧连接后改走新代理）、`trusted_proxies`、`client_ip_header`、`max_concurrent_turns`、`orphan_grace_sec`、`affinity_wait_sec`、`affinity_wait_min_tokens`、`log_retention_days`、`request_log_content`（开启时二次确认并写一条 WARN 日志）、`debug`。
   - **新会话生效**：`user_locale`、`user_timezone`，已在池中的云端会话不受影响。
-  - **重启后生效**：`listen_addrs`、`data_dir`、`tls_cert_file`、`tls_key_file`、`alert_webhook_url`；保存后标记「待重启」，进程继续用原值。
+  - **重启后生效**：`listen_addrs`、`data_dir`、`tls_cert_file`、`tls_key_file`、`alert_webhook_url`、`seamless_update`；保存后标记「待重启」，进程继续用原值。
   - 被 `QUICK2API_*` 环境变量覆盖的项锁定并注明变量名；改文件不会生效。
   - 推理 Key 与管理 Key 只显示打码形式，可「生成新 Key」（完整 Key 只显示一次）和「吊销」（立即失效，最后一个推理 Key 不能吊销）；修改管理员密码需输入当前密码，改后其他控制台会话退出。Key 与密码只能通过登录会话修改，管理 API Key 不行。
   - 读取时带回文件哈希；期间文件被手工改过则拒绝保存（`409`），界面重新载入后再改。手工改过文件后可点「从文件重新加载」应用（Windows 没有 SIGHUP）。

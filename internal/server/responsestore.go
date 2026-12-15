@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"container/heap"
 	"encoding/json"
+	"fmt"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -111,16 +113,23 @@ func newResponseStore() *responseStore {
 	return store
 }
 
-// put stores one finished response under its key, chained to parent. An entry
-// larger than the share one key may hold is not stored: keeping it would
-// evict every other conversation for nothing.
-func (s *responseStore) put(id, keyHash, parent string, object map[string]any, input []json.RawMessage) {
+// put stores one finished response under its key, chained to parent, for one
+// TTL from now. It reports the deadline and whether the entry was kept.
+func (s *responseStore) put(id, keyHash, parent string, object map[string]any, input []json.RawMessage) (time.Time, bool) {
+	return s.insert(id, keyHash, parent, object, input, time.Time{})
+}
+
+// insert stores one response. A zero deadline means one TTL from now; an
+// entry whose deadline has passed is not stored. An entry larger than the
+// share one key may hold is not stored either: keeping it would evict every
+// other conversation for nothing.
+func (s *responseStore) insert(id, keyHash, parent string, object map[string]any, input []json.RawMessage, deadline time.Time) (time.Time, bool) {
 	if id == "" || object == nil {
-		return
+		return time.Time{}, false
 	}
 	encoded, err := json.Marshal(object)
 	if err != nil {
-		return
+		return time.Time{}, false
 	}
 	// The output items live inside the object's own JSON, so only this turn's
 	// new input is counted beside it: every item is counted exactly once.
@@ -134,15 +143,21 @@ func (s *responseStore) put(id, keyHash, parent string, object map[string]any, i
 		if s.debug.Load() {
 			log.Printf("[responses] response %s is %d bytes, over the %d-byte budget one key holds; not stored", id, size, limit)
 		}
-		return
+		return time.Time{}, false
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if deadline.IsZero() {
+		deadline = s.now().Add(s.ttl)
+	}
 	s.expireLocked()
+	if !s.now().Before(deadline) {
+		return time.Time{}, false
+	}
 	s.dropLocked([]string{id})
 	s.entries[id] = &storedResponse{
-		id: id, keyHash: keyHash, deadline: s.now().Add(s.ttl), parent: parent,
+		id: id, keyHash: keyHash, deadline: deadline, parent: parent,
 		object: object, input: input, size: size,
 	}
 	s.order = append(s.order, id)
@@ -156,6 +171,60 @@ func (s *responseStore) put(id, keyHash, parent string, object map[string]any, i
 	// prefix in one pass instead of rewriting the order slice per entry.
 	s.trimKeyLocked(keyHash)
 	s.trimGlobalLocked()
+	return deadline, true
+}
+
+// responseTail is one stored response as a successor process receives it
+// (handoff.go): everything put needs to rebuild the entry, with the deadline
+// it had, so a chain is neither shortened nor stretched by the move.
+type responseTail struct {
+	ID       string            `json:"id"`
+	KeyHash  string            `json:"key_hash"`
+	Parent   string            `json:"parent,omitempty"`
+	Object   json.RawMessage   `json:"object"`
+	Input    []json.RawMessage `json:"input,omitempty"`
+	Deadline int64             `json:"deadline_unix_nano"`
+}
+
+func newResponseTail(id, keyHash, parent string, object map[string]any, input []json.RawMessage, deadline time.Time) (responseTail, bool) {
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return responseTail{}, false
+	}
+	return responseTail{ID: id, KeyHash: keyHash, Parent: parent, Object: encoded, Input: input, Deadline: deadline.UnixNano()}, true
+}
+
+// export lists the live entries oldest first, so importing them in order
+// recreates the store's eviction order and every parent before its children.
+func (s *responseStore) export() []responseTail {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked()
+	out := make([]responseTail, 0, len(s.order))
+	for _, id := range s.order {
+		entry, ok := s.entries[id]
+		if !ok {
+			continue
+		}
+		if tail, ok := newResponseTail(entry.id, entry.keyHash, entry.parent, entry.object, entry.input, entry.deadline); ok {
+			out = append(out, tail)
+		}
+	}
+	return out
+}
+
+// importTail stores an exported entry under this store's own limits: one that
+// has expired, or that no longer fits a key's share, is dropped like any put.
+func (s *responseStore) importTail(t responseTail) error {
+	// Numbers stay as written, so an id or timestamp past 2^53 survives the move.
+	decoder := json.NewDecoder(bytes.NewReader(t.Object))
+	decoder.UseNumber()
+	var object map[string]any
+	if err := decoder.Decode(&object); err != nil {
+		return fmt.Errorf("response %s: %w", t.ID, err)
+	}
+	s.insert(t.ID, t.KeyHash, t.Parent, object, t.Input, time.Unix(0, t.Deadline))
+	return nil
 }
 
 // trimKeyLocked drops one key's oldest entries until it fits its own share.

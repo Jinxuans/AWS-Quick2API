@@ -329,6 +329,13 @@ type Manager struct {
 	maxConns  int
 	slotFreed chan struct{} // closed and replaced on every slot release
 	waiting   []*waiter
+	// slotSend reports each released slot to the successor once BeginHandoff
+	// counted the held ones (slotMu).
+	slotSend func(kind string, v any)
+
+	// handoff is set once BeginHandoff ran (handoff.go); its sealed flag is
+	// guarded by dormantMu.
+	handoff atomic.Pointer[handoffMode]
 
 	// actorMu guards actors, each account's user ARN (accountActor).
 	actorMu sync.Mutex

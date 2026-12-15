@@ -143,7 +143,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			if object, _, done := recorder.ResponseRecord(); done {
 				// Only this turn's new items are stored; the chain is rebuilt
 				// from parent ids, so a long conversation stays linear.
-				s.responses.put(sinkID, keyHash, parentID, object, ownInput)
+				s.putResponse(sinkID, keyHash, parentID, object, ownInput)
 			}
 		}
 	}

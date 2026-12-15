@@ -161,9 +161,13 @@ func (s *Store) editedOutsideLocked(a *Account) bool {
 }
 
 // FlushState writes the runtime state of every account that changed since
-// its file was last written. It returns how many files it wrote. An account
-// whose file was edited outside the store stays unwritten until a reload.
+// its file was last written (none once the store is read-only). It returns
+// how many files it wrote. An account whose file was edited outside the store
+// stays unwritten until a reload.
 func (s *Store) FlushState() (written int, err error) {
+	if s.readOnly.Load() {
+		return 0, nil
+	}
 	tried := make(map[string]bool)
 	for {
 		s.mu.Lock()

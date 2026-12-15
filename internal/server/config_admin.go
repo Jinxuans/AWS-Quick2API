@@ -34,6 +34,8 @@ var restartFields = map[string]bool{
 	// Built when the process starts: the TLS listeners and the webhook
 	// notifier.
 	"tls_cert_file": true, "tls_key_file": true, "alert_webhook_url": true,
+	// Read by the master before any worker starts.
+	"seamless_update": true,
 }
 
 var newSessionFields = map[string]bool{"user_locale": true, "user_timezone": true}

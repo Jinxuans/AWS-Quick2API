@@ -99,5 +99,12 @@ request_log_content: off
 # （event / severity / message / time / details）。只在服务端发出，消息里可能包含账号邮箱。
 alert_webhook_url: ""
 
+# 无缝更新（默认开启，仅 Linux / macOS；Windows 上忽略并在日志里提示）：开启后进程分成主进程（持有监听端口、不处理请求）
+# 和工作进程（真正提供服务）。控制台一键更新、或手动替换程序文件后给主进程发 SIGUSR2，会先启动新版本的工作进程，
+# 再让旧工作进程停止接收新连接、把已经在跑的请求跑完后退出：更新期间新连接不被拒绝，已经在跑的长流也不会被掐断。
+# ps 里会看到两个 quick2api 进程。listen_addrs 与证书路径的改动需要完整重启（停掉主进程再启动）。
+# 设为 false 回到单进程、更新时先排空再重启的方式；环境变量 QUICK2API_SEAMLESS_UPDATE=false 同样关闭。改动后需要重启进程。
+seamless_update: true
+
 # 输出调试日志（帧摘要、重试细节），排查问题时打开，保存即生效。
 debug: false
