@@ -26,8 +26,11 @@ const connectorName = "mcp__client_tools"
 // cleanup can remove them.
 const legacyConnectorName = "mcp__quick2api"
 
-// deviceDisplayName is the display name of a conversation's virtual device,
-// matching the generic name Quick's own desktop clients use.
+// deviceDisplayName is the neutral prefix for a conversation's virtual
+// device. Each conversation adds a hash of its thread: Quick keeps device
+// records after sessions end, and records that share one display name (and
+// therefore identical model tool names) make the client-tool skill preload
+// fail far more often on a busy account.
 const deviceDisplayName = "device"
 
 // preloadedSkills names the skill Quick groups this connector's tools under:
@@ -158,9 +161,12 @@ func toolAlias(name string) string {
 	return fmt.Sprintf("tool__%s_%s", hex.EncodeToString(digest[:])[:16], slug)
 }
 
-// outpostName is the display name of a conversation's virtual device.
-func outpostName(_ string) string {
-	return deviceDisplayName
+// outpostName is the display name of a conversation's virtual device. It is
+// derived from the thread so an imported history and the live session agree,
+// and stays unique among the account's recent device records.
+func outpostName(thread string) string {
+	digest := sha256.Sum256([]byte(thread))
+	return deviceDisplayName + " " + hex.EncodeToString(digest[:])[:16]
 }
 
 // modelToolName is the name the model sees: device prefix plus wire alias,
