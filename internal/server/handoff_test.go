@@ -283,6 +283,9 @@ func TestUpdateApplyWithSeamlessAsksTheMasterNotARestart(t *testing.T) {
 	srv, cookie, exe := updateServer(t, g, "v1.0.0")
 	calls := 0
 	srv.SetSeamless(func() error { calls++; return nil })
+	if info := checkUpdate(t, srv, cookie, ""); !info.Seamless {
+		t.Fatal("the console must be told the update hands over, so it does not warn of a restart")
+	}
 
 	w := updAdmin(srv, cookie, http.MethodPost, "/admin/update/apply", `{"tag":"v1.1.0"}`)
 	if w.Code != http.StatusOK {

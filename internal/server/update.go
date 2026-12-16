@@ -154,8 +154,11 @@ type updateInfo struct {
 	InstallError string `json:"install_error,omitempty"`
 	CheckedAt    int64  `json:"checked_at,omitempty"`
 	Applying     bool   `json:"applying"`
-	Error        string `json:"error,omitempty"`
-	ErrorCode    string `json:"error_code,omitempty"`
+	// Seamless reports that an update hands over to the new version
+	// (seamless_update under a master) instead of draining and restarting.
+	Seamless  bool   `json:"seamless"`
+	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // lookup is the latest release, from the cache unless it is stale or the
@@ -179,6 +182,7 @@ func (s *Server) updateInfo(ctx context.Context, force bool) updateInfo {
 		Current:  build.Version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Applying: s.update.applying.Load(),
+		Seamless: s.update.requestUpgrade != nil,
 	}
 	_, info.CurrentKnown = update.CompareVersions(build.Version, build.Version)
 	u, err := s.updater()

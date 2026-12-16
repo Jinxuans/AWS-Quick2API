@@ -50,7 +50,7 @@ interface RetiredKey { key: string; note: string; env?: boolean }
 interface ConfigResult { applied?: string[]; restart?: string[] }
 interface UpdateInfo {
   current?: string; current_known?: boolean; platform?: string; repo?: string; latest?: string; available?: boolean;
-  has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; error?: string; error_code?: string;
+  has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; seamless?: boolean; error?: string; error_code?: string;
   notes?: string; url?: string; published_at?: string; checked_at?: number;
 }
 
@@ -594,7 +594,9 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
 
   const apply = async () => {
     if (!u?.latest) return;
-    const ok = await confirm({ title: `更新到 ${u.latest}`, body: "更新后会重启：正在处理的请求最多等 60 秒，新请求会先返回 503；重启后需要重新登录控制台。", confirmLabel: "更新并重启" });
+    const ok = u.seamless
+      ? await confirm({ title: `更新到 ${u.latest}`, body: "无缝更新：新版本接管端口后，旧版本把正在处理的请求跑完再退出；更新期间照常接收新请求。", confirmLabel: "更新" })
+      : await confirm({ title: `更新到 ${u.latest}`, body: "更新后会重启：正在处理的请求最多等 60 秒，期间新请求返回 503。", confirmLabel: "更新并重启" });
     if (!ok) return;
     setProgress({ text: "正在下载并校验…", tone: "info" });
     try {
@@ -605,7 +607,7 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
       void check(true);
       return;
     }
-    setProgress({ text: "已安装，正在等待进行中的请求结束并重启…", tone: "info" });
+    setProgress({ text: u.seamless ? "已安装，正在交接给新版本…" : "已安装，正在等待进行中的请求结束并重启…", tone: "info" });
     const deadline = Date.now() + UPDATE_WAIT_MS;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 2000));
@@ -613,7 +615,7 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
         // /healthz needs no session, so it still answers after the restart dropped the sign-in.
         const data = await (await fetch("/healthz", { cache: "no-store" })).json();
         if (data?.version === u.latest) {
-          setProgress({ text: `已更新到 ${u.latest}，页面即将刷新，请重新登录。`, tone: "info" });
+          setProgress({ text: `已更新到 ${u.latest}，页面即将刷新。`, tone: "info" });
           setTimeout(() => location.reload(), 1200);
           return;
         }

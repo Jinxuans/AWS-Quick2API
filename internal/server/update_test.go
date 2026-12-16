@@ -160,7 +160,7 @@ func TestUpdateCheckReportsANewerRelease(t *testing.T) {
 		info.URL != "https://example.test/releases/v1.1.0" || info.Repo != "o/r" || info.Error != "" {
 		t.Fatalf("info = %+v", info)
 	}
-	if info.Platform == "" || info.PublishedAt != "2026-12-01T00:00:00Z" || info.CheckedAt == 0 {
+	if info.Platform == "" || info.PublishedAt != "2026-12-01T00:00:00Z" || info.CheckedAt == 0 || info.Seamless {
 		t.Fatalf("info = %+v", info)
 	}
 }
