@@ -260,7 +260,7 @@ func TestPoolAlertRules(t *testing.T) {
 	alertIDs := func(sts []auth.AccountStatus) string {
 		var ids []string
 		var levels []string
-		for _, a := range summarize(sts, now).Alerts {
+		for _, a := range summarize(sts, now, time.UTC).Alerts {
 			ids = append(ids, a.ID)
 			levels = append(levels, a.Level)
 		}

@@ -144,9 +144,7 @@ func (s *Server) alertRunway(capacity auth.Capacity) {
 	}
 	next := "no known reset"
 	if capacity.NextResetAt > 0 {
-		next = fmt.Sprintf("%s (+%d units)",
-			time.Unix(capacity.NextResetAt, 0).UTC().Format("2006-01-02 15:04 MST"),
-			capacity.NextResetUnits)
+		next = fmt.Sprintf("%s (+%d units)", formatIn(capacity.NextResetAt, s.conf().Location()), capacity.NextResetUnits)
 	}
 	message := fmt.Sprintf("Monthly quota runway is %.1f hours; next restore %s.", *capacity.RunwayHours, next)
 	s.alerts.NotifyKeyedEvery("pool_runway_low", "pool_runway_low", "warning", message, map[string]any{
@@ -168,7 +166,7 @@ func (s *Server) alertTrials(ending auth.TrialsEnding) {
 		return
 	}
 	message := fmt.Sprintf("%d accounts' free trials end within %d days, the first at %s; %d monthly units are left on them.",
-		ending.Accounts, alertTrialDays, time.Unix(ending.FirstEnds, 0).UTC().Format("2006-01-02 15:04 MST"), ending.UnitsLeft)
+		ending.Accounts, alertTrialDays, formatIn(ending.FirstEnds, s.conf().Location()), ending.UnitsLeft)
 	s.alerts.NotifyKeyedEvery("trial_ending", "trial_ending", "warning", message, map[string]any{
 		"accounts":    ending.Accounts,
 		"first_ends":  ending.FirstEnds,

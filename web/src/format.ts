@@ -62,6 +62,12 @@ export function fmtClock(unixSec: number | undefined): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/** "HH:MM" in the viewer's zone, for hour buckets. */
+export function fmtHourMinute(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function fmtDateTime(unixSec: number | undefined): string {
   if (!unixSec) return "--";
   const d = new Date(unixSec * 1000);

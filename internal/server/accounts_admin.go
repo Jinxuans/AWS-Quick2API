@@ -352,7 +352,8 @@ const refreshExpiringWindow = 72 * 3600
 // after a trial ends the account has no quota and no monthly reset.
 const trialEndingWindow = 7 * 24 * 3600
 
-func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
+// summarize counts the pool at now; loc is the zone of the times in alert texts.
+func summarize(statuses []auth.AccountStatus, now time.Time, loc *time.Location) accountsSummary {
 	sum := accountsSummary{
 		Total:       len(statuses),
 		States:      make(map[string]int, len(stateOrder)),
@@ -423,7 +424,7 @@ func summarize(statuses []auth.AccountStatus, now time.Time) accountsSummary {
 		sum.NextResetAt = quotaRetry
 	}
 	sum.NextRetryAt = nextRetry
-	sum.Alerts = poolAlerts(sum, preloadMisses)
+	sum.Alerts = poolAlerts(sum, preloadMisses, loc)
 	return sum
 }
 
@@ -431,7 +432,12 @@ func formatUTC(unix int64) string {
 	return time.Unix(unix, 0).UTC().Format("2006-01-02 15:04")
 }
 
-func poolAlerts(sum accountsSummary, preloadMisses int) []poolAlert {
+// formatIn writes unix in loc with its offset, e.g. "2026-12-18 03:42 UTC+08:00".
+func formatIn(unix int64, loc *time.Location) string {
+	return time.Unix(unix, 0).In(loc).Format("2006-01-02 15:04 UTC-07:00")
+}
+
+func poolAlerts(sum accountsSummary, preloadMisses int, loc *time.Location) []poolAlert {
 	// An empty slice, so a healthy pool encodes "alerts": [] and not null.
 	alerts := []poolAlert{}
 	add := func(a poolAlert) { alerts = append(alerts, a) }
@@ -469,7 +475,7 @@ func poolAlerts(sum accountsSummary, preloadMisses int) []poolAlert {
 		}
 		detail := ""
 		if sum.NextResetAt > 0 {
-			detail = "最早 " + formatUTC(sum.NextResetAt) + " UTC 恢复"
+			detail = "最早 " + formatIn(sum.NextResetAt, loc) + " 恢复"
 		}
 		add(poolAlert{ID: "quota_exhausted", Level: level, Title: strconv.Itoa(n) + " 个账号月度配额已用尽", Detail: detail, Count: n, State: stateMonthlyQuota})
 	}
@@ -484,7 +490,7 @@ func poolAlerts(sum accountsSummary, preloadMisses int) []poolAlert {
 	}
 	if n := sum.TrialEndingSoon; n > 0 {
 		add(poolAlert{ID: "trial_ending", Level: "info", Title: strconv.Itoa(n) + " 个账号的免费试用 7 天内到期",
-			Detail: "最早 " + formatUTC(sum.TrialEndsAt) + " UTC 到期，到期后不再有额度，月度重置也不恢复", Count: n})
+			Detail: "最早 " + formatIn(sum.TrialEndsAt, loc) + " 到期，到期后不再有额度，月度重置也不恢复", Count: n})
 	}
 	if preloadMisses > 0 {
 		add(poolAlert{ID: "preload_misses", Level: "info", Title: strconv.Itoa(preloadMisses) + " 个账号首轮技能装载经常落空", Count: preloadMisses})
@@ -558,7 +564,7 @@ func (s *Server) handleAdminAccountList(w http.ResponseWriter, r *http.Request) 
 		"page_size": size,
 		"pages":     pages,
 		"items":     items,
-		"summary":   summarize(statuses, time.Now()),
+		"summary":   summarize(statuses, time.Now(), s.conf().Location()),
 	})
 }
 
@@ -586,7 +592,7 @@ func (s *Server) handleAdminAccountSummary(w http.ResponseWriter, r *http.Reques
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET is allowed.")
 		return
 	}
-	sum := summarize(s.store.Statuses(), time.Now())
+	sum := summarize(s.store.Statuses(), time.Now(), s.conf().Location())
 	up := s.health.Report()
 	if up.Status == "degraded" {
 		sum.Alerts = sortAlerts(append(sum.Alerts, poolAlert{

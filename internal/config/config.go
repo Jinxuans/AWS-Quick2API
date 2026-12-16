@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	// Embedded zone data so user_timezone validates on hosts without a
@@ -322,6 +323,29 @@ func (c *Config) resolvePaths(configPath string) {
 // LogRetention is how long idle conversation logs are kept; <= 0 keeps them.
 func (c Config) LogRetention() time.Duration {
 	return time.Duration(c.LogRetentionDays) * 24 * time.Hour
+}
+
+// locations caches loaded zones by name: time.LoadLocation parses the zone
+// data on every call.
+var locations sync.Map
+
+// Location is the zone user_timezone names, in which the server writes the
+// times it formats itself (file names, alert texts); UTC when it is unset.
+func (c Config) Location() *time.Location {
+	name := c.UserTimezone
+	if name == "" || name == "UTC" {
+		return time.UTC
+	}
+	if loc, ok := locations.Load(name); ok {
+		return loc.(*time.Location)
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		// Validation refuses such a name; a hand-built Config may still hold one.
+		return time.UTC
+	}
+	locations.Store(name, loc)
+	return loc
 }
 
 // Request content logging modes.

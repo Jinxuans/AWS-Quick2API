@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { HourlyBucket } from "../types";
-import { fmtCompact, fmtNum } from "../format";
+import { fmtCompact, fmtHourMinute, fmtNum } from "../format";
 import { Segmented } from "./ui";
 
 type Mode = "requests" | "tokens";
@@ -73,7 +73,7 @@ export function HourlyChart({ data }: { data: HourlyBucket[] }) {
                     </>
                   )}
                   {(i % 4 === 0 || i === data.length - 1) && (
-                    <text x={slot + step / 2} y={H - 6} textAnchor="middle" className="chart-axis">{d.label}</text>
+                    <text x={slot + step / 2} y={H - 6} textAnchor="middle" className="chart-axis">{fmtHourMinute(d.hour_unix)}</text>
                   )}
                   <rect
                     x={slot} y={PT} width={step} height={plotH} fill="transparent"
@@ -90,7 +90,7 @@ export function HourlyChart({ data }: { data: HourlyBucket[] }) {
         )}
         {tip && hover && (
           <div className="chart-tip" style={{ left: Math.min(hover.x + 12, (wrap.current?.clientWidth ?? 400) - 200), top: Math.max(0, hover.y - 64) }}>
-            <strong>{tip.label}</strong>
+            <strong>{fmtHourMinute(tip.hour_unix)}</strong>
             <span>请求 {fmtNum(tip.requests)}{tip.errors > 0 ? ` · 失败 ${fmtNum(tip.errors)}` : ""}</span>
             <span>Token {fmtCompact(bucketTokens(tip))}（缓存读 {fmtCompact(tip.cache_read_tokens)}）</span>
           </div>

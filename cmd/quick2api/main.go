@@ -301,7 +301,8 @@ func main() {
 	handler.SetKeyPolicies(bgCtx, keyPolicies, 10*time.Second)
 	// Content retention applies even with content logging off, so text left
 	// by an earlier "errors"/"all" run still expires.
-	requestLog, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(), convlog.WithContentRetention(cfg.ContentRetention()))
+	requestLog, err := convlog.Open(cfg.RequestLogDir, cfg.LogRetention(),
+		convlog.WithContentRetention(cfg.ContentRetention()), convlog.WithLocation(cfg.Location()))
 	if err != nil {
 		log.Fatalf("[quick2api] open request log %s: %v", cfg.RequestLogDir, err)
 	}

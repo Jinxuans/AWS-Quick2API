@@ -56,6 +56,8 @@ type Logger struct {
 	retention        atomic.Int64
 	contentRetention atomic.Int64
 	now              func() time.Time
+	// loc is the zone of the dates in file and directory names; nil is UTC.
+	loc atomic.Pointer[time.Location]
 
 	mu    sync.Mutex
 	index map[string]link
@@ -102,6 +104,11 @@ type job struct {
 
 // Option tunes a Logger at Open.
 type Option func(*Logger)
+
+// WithLocation dates new session files and directories in loc instead of UTC.
+func WithLocation(loc *time.Location) Option {
+	return func(l *Logger) { l.loc.Store(loc) }
+}
 
 // WithContentRetention expires content files after d without writes; d <= 0
 // keeps them as long as the session file.
@@ -200,6 +207,23 @@ func (l *Logger) SetRetention(retention, contentRetention time.Duration) {
 	l.contentRetention.Store(int64(contentRetention))
 }
 
+// SetLocation changes the zone of the dates in new file names; existing files
+// keep theirs.
+func (l *Logger) SetLocation(loc *time.Location) {
+	if l == nil {
+		return
+	}
+	l.loc.Store(loc)
+}
+
+// local is t in the zone of file names.
+func (l *Logger) local(t time.Time) time.Time {
+	if loc := l.loc.Load(); loc != nil {
+		return t.In(loc)
+	}
+	return t.UTC()
+}
+
 func (l *Logger) retentionPeriod() time.Duration {
 	return time.Duration(l.retention.Load())
 }
@@ -248,9 +272,10 @@ func (l *Logger) Begin(parent, req string, session Session, start TurnStart) *Tu
 	}
 	if !found {
 		sid := newSID()
+		local := l.local(now)
 		entry = link{
 			SID:  sid,
-			File: now.Format("2006/01/02") + "/" + now.Format("2006-01-02T15-04-05") + "_" + sid + ".jsonl",
+			File: local.Format("2006/01/02") + "/" + local.Format("2006-01-02T15-04-05") + "_" + sid + ".jsonl",
 		}
 	}
 	if parent != "" {
@@ -452,7 +477,7 @@ func (l *Logger) Reject(r Rejected) {
 		return
 	}
 	now := l.now()
-	l.enqueue(job{file: "rejected-" + now.Format("2006-01-02") + ".jsonl", line: encode(now, "rejected", "", r)})
+	l.enqueue(job{file: "rejected-" + l.local(now).Format("2006-01-02") + ".jsonl", line: encode(now, "rejected", "", r)})
 }
 
 // encode writes {"t":…,"type":…,"req":…, <body fields>} so the header fields

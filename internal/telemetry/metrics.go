@@ -118,16 +118,16 @@ type AccountUsageStats struct {
 	LastUsedAt       int64  `json:"last_used_at"`
 }
 
-// HourlyBucket holds request and token aggregates for one clock hour.
+// HourlyBucket holds request and token aggregates for one clock hour. The
+// console labels it from HourUnix in the viewer's zone.
 type HourlyBucket struct {
-	HourUnix         int64  `json:"hour_unix"`
-	Label            string `json:"label"`
-	Requests         int64  `json:"requests"`
-	Errors           int64  `json:"errors"`
-	InputTokens      int64  `json:"input_tokens"`
-	CacheReadTokens  int64  `json:"cache_read_tokens"`
-	CacheWriteTokens int64  `json:"cache_write_tokens"`
-	OutputTokens     int64  `json:"output_tokens"`
+	HourUnix         int64 `json:"hour_unix"`
+	Requests         int64 `json:"requests"`
+	Errors           int64 `json:"errors"`
+	InputTokens      int64 `json:"input_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
 }
 
 // MetricsSnapshot is the JSON payload returned by GET /admin/metrics.
@@ -459,10 +459,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	for i := 0; i < 24; i++ {
 		t := curHour.Add(time.Duration(i-23) * time.Hour)
 		k := t.Unix()
-		b := HourlyBucket{
-			HourUnix: k,
-			Label:    t.Format("15:04"),
-		}
+		b := HourlyBucket{HourUnix: k}
 		if agg, ok := m.hourly[k]; ok {
 			b.Requests = agg.requests
 			b.Errors = agg.errors

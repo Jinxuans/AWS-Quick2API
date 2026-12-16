@@ -258,7 +258,6 @@ export interface AccountUsage {
 
 export interface HourlyBucket {
   hour_unix: number;
-  label: string;
   requests: number;
   errors: number;
   input_tokens: number;

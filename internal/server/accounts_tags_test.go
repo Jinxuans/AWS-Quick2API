@@ -85,7 +85,7 @@ func TestPoolSummaryCountsEndingTrials(t *testing.T) {
 	}
 	found := false
 	for _, alert := range sum.Alerts {
-		if alert.ID == "trial_ending" && alert.Count == 1 && strings.Contains(alert.Detail, formatUTC(soon)) {
+		if alert.ID == "trial_ending" && alert.Count == 1 && strings.Contains(alert.Detail, formatIn(soon, time.UTC)) {
 			found = true
 		}
 	}

@@ -81,7 +81,7 @@ func (s *Server) handleAdminAccountsExport(w http.ResponseWriter, r *http.Reques
 		writeBadRequest(w, err)
 		return
 	}
-	name := "quick2api-accounts-" + time.Now().Format("20060102-150405") + "." + format
+	name := "quick2api-accounts-" + time.Now().In(s.conf().Location()).Format("20060102-150405") + "." + format
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	if format == "json" {
 		if rows == nil {

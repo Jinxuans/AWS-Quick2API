@@ -20,7 +20,7 @@ var defaultComments = map[string]string{
 		"备份或迁移只需复制这一个目录。相对路径按配置文件所在目录解析；同一个数据目录同时只能有一个进程使用。",
 	"proxy_url":     "全局默认出口代理：http:// https:// socks5:// socks5h://，必须带端口；留空直连。在「账号池」里给单个账号设置的代理优先。",
 	"user_locale":   "上报给上游的用户语言（BCP 47，如 zh-CN、en-US）。没有用户亲自输入的消息可参照时，模型按它选择回复语言。",
-	"user_timezone": "上报给上游的用户时区（IANA 名称，如 Asia/Shanghai、Asia/Tokyo）。模型据此判断用户当地的日期和时间。",
+	"user_timezone": "上报给上游的用户时区（IANA 名称，如 Asia/Shanghai、Asia/Tokyo）。模型据此判断用户当地的日期和时间；请求日志的目录和文件名、导出文件名、告警里的时间也按它显示。",
 	"max_concurrent_turns": "同时在 Quick 上运行的对话数上限；满了的请求排队等待，最多 60 秒后返回 429。" +
 		"每个账号最多 5 条连接，实际并发还受可用账号数限制。",
 	"orphan_grace_sec": "等工具结果的会话，在同一个客户的另一条请求重发或替换了提出这些调用的那条消息（前面的历史相同）之后，还保留多少秒。" +

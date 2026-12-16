@@ -38,7 +38,7 @@ func (s *Server) handleAdminLogsExport(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="quick2api-logs-%s.zip"`, now.Format("20060102-150405")))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="quick2api-logs-%s.zip"`, now.In(s.conf().Location()).Format("20060102-150405")))
 	w.Header().Set("Cache-Control", "no-store")
 	zw := zip.NewWriter(w)
 	defer zw.Close()

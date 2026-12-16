@@ -192,6 +192,10 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.setAffinityWait(next)
 		case "log_retention_days":
 			s.convlog.SetRetention(next.LogRetention(), next.ContentRetention())
+		case "user_timezone":
+			// Quick sees it from the next new session; the log names new files
+			// in it now.
+			s.convlog.SetLocation(next.Location())
 		case "proxy_url":
 			s.applyGlobalProxy(next.ProxyURL)
 		case "request_log_content":
