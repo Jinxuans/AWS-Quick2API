@@ -306,10 +306,6 @@ func (m *Manager) dial(ctx context.Context, acct auth.Account, req TurnRequest, 
 // per-conversation socket is what lets Quick route structured tool_call and
 // permission_request frames back to this client.
 func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req TurnRequest, opts dialOptions) (*conversation, error) {
-	if m.handoff.Load() != nil {
-		// Every connection the successor can use must stay free for it.
-		return nil, ErrHandingOff
-	}
 	tenant, err := url.Parse(acct.TenantURL)
 	if err != nil || tenant.Host == "" {
 		return nil, fmt.Errorf("invalid tenant_url for %s", acct.ID)

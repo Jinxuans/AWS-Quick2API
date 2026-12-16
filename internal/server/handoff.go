@@ -120,9 +120,11 @@ func keyDigest(key string) string {
 }
 
 // BeginHandoff turns this process into the predecessor of one that serves
-// from now on. New requests are turned away, the stored responses are sent to
-// the successor, and from here on this process neither writes a state file
-// nor keeps its own books: send carries what its remaining requests produce.
+// from now on. The requests that still reach it, on connections accepted
+// before its listeners closed, are served like the ones in flight, each
+// closing its connection; the stored responses are sent to the successor, and
+// from here on this process neither writes a state file nor keeps its own
+// books: send carries what its remaining requests produce.
 // The state files are written for the last time under the same lock that
 // switches the books, so a request finishing meanwhile is either in the files
 // the successor reads or goes out as a tail; nothing falls between the two.
@@ -131,7 +133,6 @@ func (s *Server) BeginHandoff(send func(kind string, v any)) error {
 	if send == nil {
 		return nil
 	}
-	s.BeginShutdown()
 	s.handoff.mu.Lock()
 	err := s.saveBooks()
 	s.handoff.send = send

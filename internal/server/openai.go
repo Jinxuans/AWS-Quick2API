@@ -264,12 +264,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/admin") {
 		setConsoleSecurityHeaders(w)
 	}
-	// A console edit would write a file the successor has taken over (key
-	// policies, the configuration, accounts): the successor takes it instead.
-	if s.handedOff() && strings.HasPrefix(r.URL.Path, "/admin") &&
-		r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-		writeRestarting(w, r)
-		return
+	if s.handedOff() {
+		// The client's next request goes to the successor: HTTP/1 closes the
+		// connection after this response, HTTP/2 sends GOAWAY.
+		w.Header().Set("Connection", "close")
+		// A console edit would write a file the successor has taken over (key
+		// policies, the configuration, accounts): the successor takes it instead.
+		if strings.HasPrefix(r.URL.Path, "/admin") &&
+			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			writeRestarting(w, r)
+			return
+		}
 	}
 	if !strings.HasPrefix(r.URL.Path, "/admin") {
 		// Any browser origin may call the API: it is the API key that

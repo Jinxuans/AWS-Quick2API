@@ -64,7 +64,7 @@ func (t *slotToken) release() {
 	var send func(kind string, v any)
 	defer func() {
 		if send != nil {
-			send(tailRelease, releaseTail{Account: t.accountID})
+			send(tailRelease, accountTail{Account: t.accountID})
 		}
 	}()
 	m.slotMu.Lock()
@@ -440,7 +440,13 @@ func (m *Manager) reserveSlot(ctx context.Context, accountID, requestID string, 
 			}
 			// A request that waited for its connection leaves the queue.
 			m.leaveQueueLocked(requestID)
+			send := m.slotSend
 			m.slotMu.Unlock()
+			if send != nil {
+				// Handing off: the successor counts the connection against
+				// the account until its release.
+				send(tailAcquire, accountTail{Account: accountID})
+			}
 			return &slotToken{mgr: m, accountID: accountID}, nil
 		}
 		closing := s.closing

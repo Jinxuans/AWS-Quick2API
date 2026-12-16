@@ -329,7 +329,7 @@ type Manager struct {
 	maxConns  int
 	slotFreed chan struct{} // closed and replaced on every slot release
 	waiting   []*waiter
-	// slotSend reports each released slot to the successor once BeginHandoff
+	// slotSend reports each taken and released slot to the successor once BeginHandoff
 	// counted the held ones (slotMu).
 	slotSend func(kind string, v any)
 

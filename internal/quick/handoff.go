@@ -2,7 +2,6 @@ package quick
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -11,29 +10,32 @@ import (
 )
 
 // A seamless update runs two processes for a while: the successor serves every
-// new request, the predecessor finishes the turns it has. They share the
-// accounts' Quick connections, and the sessions the predecessor leaves behind
-// must reach the successor.
+// new request, the predecessor finishes the turns it has, and the few that
+// still reach it on connections it accepted before its listeners closed. They
+// share the accounts' Quick connections, and the sessions the predecessor
+// leaves behind must reach the successor.
 //
 // The predecessor calls BeginHandoff once its listeners are closed. Every
 // session idle in its pool goes dormant, and the state file the successor reads
 // at start lists them with the dormant and deleting ones the predecessor
 // already had. What happens afterwards travels as tails, which the successor
-// feeds to AdoptTail: the connections the predecessor still holds (tailHeld)
-// and each one it frees (tailRelease), a session whose turn ended idle
-// (tailDormant) and a delete it cannot send itself (tailDelete). A session
-// whose turn ends waiting for tool results is closed and deleted at once: the
-// client's results go to the successor, which cannot resume it.
-
-// ErrHandingOff is the failure of any dial once BeginHandoff ran: the process
-// no longer takes requests, so the server must answer them 503
-// server_restarting, without rotating accounts.
-var ErrHandingOff = errors.New("quick2api is handing over to a new version; retry in a few seconds")
+// feeds to AdoptTail: the connections the predecessor still holds (tailHeld),
+// each one it opens (tailAcquire) and each one it frees (tailRelease), a
+// session whose turn ended idle (tailDormant) and a delete it cannot send
+// itself (tailDelete). A session whose turn ends waiting for tool results is
+// closed and deleted at once: the client's results go to the successor, which
+// cannot resume it.
+//
+// The predecessor does not see the successor's connections, so both may take
+// an account's last free one at the same moment; Quick refuses one of the two
+// dials, which the gateway answers like any connection limit (a lowered cap
+// and another account).
 
 // Tail kinds of the handoff, each with the payload below it.
 const (
 	tailHeld    = "quick.held"    // heldTail
-	tailRelease = "quick.release" // releaseTail
+	tailAcquire = "quick.acquire" // accountTail
+	tailRelease = "quick.release" // accountTail
 	tailDormant = "quick.dormant" // dormantState
 	tailDelete  = "quick.delete"  // deleteState
 
@@ -49,8 +51,9 @@ type heldTail struct {
 	N       int    `json:"n"`
 }
 
-// releaseTail names the account a socket of the predecessor was freed on.
-type releaseTail struct {
+// accountTail names the account a socket of the predecessor was opened or
+// freed on.
+type accountTail struct {
 	Account string `json:"account"`
 }
 
@@ -64,9 +67,11 @@ type handoffMode struct {
 
 // BeginHandoff hands the manager's sessions and connections to the successor
 // that takes over: the warm spares stop, the pool's idle sessions go dormant
-// and are saved in the state file for the last time, and no dial succeeds
-// from now on (ErrHandingOff). The turns in flight run on, and their sessions
-// are not deletes in the file. send carries the tails, in order.
+// and are saved in the state file for the last time, and every connection
+// opened or closed from now on is reported. The turns in flight run on, and
+// their sessions are not deletes in the file; a turn that arrives later dials
+// a session of its own, which goes to the successor when it ends. send carries
+// the tails, in order.
 func (m *Manager) BeginHandoff(send func(kind string, v any)) {
 	h := &handoffMode{send: send}
 	m.dormantMu.Lock()
@@ -130,8 +135,8 @@ func (m *Manager) handOverState(h *handoffMode) {
 }
 
 // announceHeld tells the successor how many sockets each account still holds
-// here, and from then on reports every one that closes. Counting and the
-// switch happen under one lock, so a socket is either in the count or
+// here, and from then on reports every one that opens or closes. Counting and
+// the switch happen under one lock, so a socket is either in the count or
 // reported, never both.
 func (m *Manager) announceHeld(h *handoffMode) {
 	var held []heldTail
@@ -159,12 +164,16 @@ func (m *Manager) AdoptTail(kind string, raw json.RawMessage) (handled bool, err
 			return true, fmt.Errorf("tail %s: %q is not an account's held sockets", kind, raw)
 		}
 		m.adjustForeign(t.Account, t.N)
-	case tailRelease:
-		var t releaseTail
+	case tailAcquire, tailRelease:
+		var t accountTail
 		if err := json.Unmarshal(raw, &t); err != nil || t.Account == "" {
 			return true, fmt.Errorf("tail %s: %q is not an account", kind, raw)
 		}
-		m.adjustForeign(t.Account, -1)
+		delta := 1
+		if kind == tailRelease {
+			delta = -1
+		}
+		m.adjustForeign(t.Account, delta)
 	case tailDormant:
 		var d dormantState
 		if err := json.Unmarshal(raw, &d); err != nil {

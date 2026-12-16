@@ -546,9 +546,9 @@ func (h workerHandoff) run() {
 	// the shared sockets. Not http.Server.Shutdown: it drops without an answer
 	// every request it reads after it began, which hits each connection this
 	// worker accepted just before its listener closed. With keep-alives off,
-	// idle connections close now, and every answer from here on (503
-	// server_restarting for a new API request) ends its connection, so the
-	// client's next request goes to the new worker.
+	// idle connections close now, and every answer from here on ends its
+	// connection: a request still reaching this worker is served, and the
+	// client's next one goes to the new worker.
 	started := time.Now()
 	for _, ln := range h.listeners {
 		_ = ln.Close()
@@ -587,29 +587,44 @@ func (h workerHandoff) run() {
 	log.Printf("[quick2api] handed over in %s; finishing the requests already running for up to %s",
 		time.Since(started).Round(time.Millisecond), handoffGrace)
 
-	done := make(chan bool, 1)
-	go func() { done <- h.handler.WaitInflight(handoffGrace) }()
+	deadline := started.Add(handoffGrace)
 	cancel := false
-	select {
-	case finished := <-done:
-		if !finished {
-			log.Printf("[quick2api] grace ended; cancelling the remaining requests")
+	// waitRequests waits for the admitted requests until the grace ends, or a
+	// signal asks for this version to be gone now, not after its streams.
+	waitRequests := func() {
+		done := make(chan bool, 1)
+		go func() { done <- h.handler.WaitInflight(time.Until(deadline)) }()
+		select {
+		case finished := <-done:
+			if !finished {
+				log.Printf("[quick2api] grace ended; cancelling the remaining requests")
+				cancel = true
+			}
+		case sig := <-h.signals:
+			log.Printf("[quick2api] received signal %s during the handover; cancelling the remaining requests", sig)
+			watchSecondSignal(h.signals)
 			cancel = true
 		}
-	case sig := <-h.signals:
-		// The operator wants this version gone now, not after its streams.
-		log.Printf("[quick2api] received signal %s during the handover; cancelling the remaining requests", sig)
-		watchSecondSignal(h.signals)
-		cancel = true
+	}
+	waitRequests()
+	// Then the connections: one accepted just before the listener closed may
+	// still be sending its request, which is served like the others. Once a
+	// while passes with connections open and no request running, they send
+	// nothing.
+	for !cancel && !h.conns.waitClosed(handoffConnDrain) {
+		if h.handler.WaitInflight(0) {
+			log.Printf("[quick2api] %d connections still open after %s with no request; closing them", h.conns.open.Load(), handoffConnDrain)
+			break
+		}
+		waitRequests()
 	}
 	if cancel {
+		h.handler.BeginShutdown()
 		h.handler.CancelInflight()
 		h.handler.WaitInflight(handoffUnwind)
-	}
-	// Then the connections: one accepted just before the listener closed may
-	// still be sending its request, and must get its answer before the exit.
-	if !h.conns.waitClosed(handoffConnDrain) {
-		log.Printf("[quick2api] %d connections still open after %s; closing them", h.conns.open.Load(), handoffConnDrain)
+		if !h.conns.waitClosed(handoffConnDrain) {
+			log.Printf("[quick2api] %d connections still open after %s; closing them", h.conns.open.Load(), handoffConnDrain)
+		}
 	}
 	for _, srv := range h.servers {
 		_ = srv.Close()

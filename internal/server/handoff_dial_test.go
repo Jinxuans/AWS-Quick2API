@@ -6,16 +6,29 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// Once the manager hands over, a request is turned away at its first
-// account: the account is not at fault, so it is neither rotated away from
-// nor sent a dial, and the client is told to retry on the successor.
-func TestTurnAfterManagerHandoffIsTurnedAwayWithoutRotating(t *testing.T) {
+// A request that reaches this process after it handed over (on a connection
+// accepted before its listeners closed) is served, not turned away: it dials
+// its own session, the successor hears of the connection, and the response
+// closes the connection so the client's next request goes to the successor.
+func TestRequestAfterHandoffIsServedAndClosesItsConnection(t *testing.T) {
 	stub := newGatewayStub(t)
-	srv := newAccountsServer(t, stub.srv.URL, "a1", "a2")
-	srv.manager.BeginHandoff(func(string, any) {})
+	stub.onUser = quickReportsItsOwnPrompt
+	srv := newAccountsServer(t, stub.srv.URL, "a1")
+	var mu sync.Mutex
+	kinds := map[string]int{}
+	send := func(kind string, _ any) {
+		mu.Lock()
+		kinds[kind]++
+		mu.Unlock()
+	}
+	if err := srv.BeginHandoff(send); err != nil {
+		t.Fatal(err)
+	}
+	srv.manager.BeginHandoff(send)
 
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
@@ -26,22 +39,22 @@ func TestTurnAfterManagerHandoffIsTurnedAwayWithoutRotating(t *testing.T) {
 		{"/v1/messages", `{"model":"quick-opus-5.5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		w := postAPI(srv, route.path, route.body)
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" {
-			t.Fatalf("%s: %d retry=%q %s", route.path, w.Code, w.Header().Get("Retry-After"), w.Body.String())
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ok") {
+			t.Fatalf("%s after the handoff: %d %s", route.path, w.Code, w.Body.String())
 		}
-		if route.path == "/v1/chat/completions" && errorCode(w.Body.String()) != "server_restarting" {
-			t.Fatalf("%s: code %q in %s", route.path, errorCode(w.Body.String()), w.Body.String())
+		if w.Header().Get("Connection") != "close" {
+			t.Fatalf("%s: Connection %q, want close so the next request reaches the successor", route.path, w.Header().Get("Connection"))
 		}
 	}
 	if strings.Contains(logged.String(), "rotating away") {
-		t.Fatalf("a hand-over must not rotate accounts:\n%s", logged.String())
+		t.Fatalf("the requests rotated accounts:\n%s", logged.String())
 	}
-	if got := strings.Count(logged.String(), "request turned away"); got != 2 {
-		t.Fatalf("each request is turned away once, got %d:\n%s", got, logged.String())
+	mu.Lock()
+	defer mu.Unlock()
+	if kinds["quick.acquire"] != 2 {
+		t.Fatalf("connections reported opened = %d, want one per request: %v", kinds["quick.acquire"], kinds)
 	}
-	stub.mu.Lock()
-	defer stub.mu.Unlock()
-	if stub.dials != 0 {
-		t.Fatalf("no session may be dialed after the hand-over: %d dials", stub.dials)
+	if kinds[requestTailKind] < 2 {
+		t.Fatalf("the requests' books did not go to the successor: %v", kinds)
 	}
 }

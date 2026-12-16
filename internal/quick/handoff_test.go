@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,8 +53,8 @@ func (l *tailLog) of(kind string) []json.RawMessage {
 	return raws
 }
 
-// heldAndReleased sums the sockets the log reports held on the account and
-// the ones it reports released.
+// heldAndReleased sums the sockets the log reports held or opened on the
+// account and the ones it reports released.
 func (l *tailLog) heldAndReleased(t *testing.T, accountID string) (held, released int) {
 	t.Helper()
 	for _, raw := range l.of(tailHeld) {
@@ -67,8 +66,17 @@ func (l *tailLog) heldAndReleased(t *testing.T, accountID string) (held, release
 			held += tail.N
 		}
 	}
+	for _, raw := range l.of(tailAcquire) {
+		var tail accountTail
+		if err := json.Unmarshal(raw, &tail); err != nil {
+			t.Fatal(err)
+		}
+		if tail.Account == accountID {
+			held++
+		}
+	}
 	for _, raw := range l.of(tailRelease) {
-		var tail releaseTail
+		var tail accountTail
 		if err := json.Unmarshal(raw, &tail); err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +126,7 @@ func TestForeignSocketsOccupyConnectionsUntilReleased(t *testing.T) {
 	}
 
 	first := manager.QueueForConnection("r1", nil)
-	adoptTail(t, manager, tailRelease, releaseTail{Account: "a1"})
+	adoptTail(t, manager, tailRelease, accountTail{Account: "a1"})
 	if !woken(first, time.Second) {
 		t.Fatal("a connection the predecessor closed must wake the request waiting first")
 	}
@@ -165,10 +173,14 @@ func TestForeignReleaseBeforeHeldStillAddsUp(t *testing.T) {
 	gateway := newMockGateway(t)
 	manager := newTestManager(t, gateway.srv.URL)
 	manager.SetMaxConnectionsPerAccount(3)
-	adoptTail(t, manager, tailRelease, releaseTail{Account: "a1"})
+	adoptTail(t, manager, tailRelease, accountTail{Account: "a1"})
 	adoptTail(t, manager, tailHeld, heldTail{Account: "a1", N: 3})
 	if free, _ := manager.ConnectionLoad("a1"); free != 1 {
 		t.Fatalf("%d connections free, want 1 of the 3 held was released", free)
+	}
+	adoptTail(t, manager, tailAcquire, accountTail{Account: "a1"})
+	if free, _ := manager.ConnectionLoad("a1"); free != 0 {
+		t.Fatalf("%d connections free, want none once the predecessor opened another", free)
 	}
 	if handled, err := manager.AdoptTail("server.request", json.RawMessage(`{}`)); handled || err != nil {
 		t.Fatalf("a kind of another owner was handled: %v, %v", handled, err)
@@ -339,22 +351,50 @@ func TestAdoptedDormantSessionYieldsToOneAlreadyHeld(t *testing.T) {
 	}
 }
 
-// Once the handoff began, nothing may take a connection: a request fails with
-// the error the server answers 503 server_restarting, before any socket opens.
-func TestDialAfterBeginHandoffFailsFast(t *testing.T) {
+// A turn that reaches the predecessor after the handoff began (on a connection
+// it accepted before its listeners closed) runs on a session of its own: the
+// successor counts its socket from the open to the close, its session reaches
+// the successor as dormant before the reply ends, and no warm spare is dialed.
+func TestTurnAfterBeginHandoffRunsAndReportsItsConnection(t *testing.T) {
 	gateway := newMockGateway(t)
+	gateway.onUserMessage = replyOK
 	manager := newTestManager(t, gateway.srv.URL)
 	manager.SetWarmSpare(time.Minute)
-	manager.BeginHandoff(func(string, any) {})
+	var tails tailLog
+	manager.BeginHandoff(tails.send)
 
-	_, _, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn([]chat.Message{userText("hi")}, nil))
-	if !errors.Is(err, ErrHandingOff) {
-		t.Fatalf("turn error = %v, want ErrHandingOff", err)
+	// A conversation under way: a one-off first turn is never kept.
+	history := []chat.Message{userText("one"), assistantText("ok"), userText("two")}
+	events, route, err := manager.Turn(context.Background(), testAccount(gateway.srv.URL), toolTurn(history, nil))
+	if err != nil || route.Path != "import" {
+		t.Fatalf("turn after the handoff: route %+v, error %v", route, err)
+	}
+	if got := len(tails.of(tailAcquire)); got != 1 {
+		t.Fatalf("%d connections reported opened, want the turn's one", got)
+	}
+	timeout := time.After(5 * time.Second)
+	for complete := false; !complete; {
+		select {
+		case event := <-events:
+			if event.Kind == "error" {
+				t.Fatalf("unexpected error event: %+v", event)
+			}
+			if complete = event.Kind == "complete"; complete && len(tails.of(tailDormant)) != 1 {
+				t.Fatalf("the reply ended with %d dormant tails sent, want 1", len(tails.of(tailDormant)))
+			}
+		case <-timeout:
+			t.Fatal("the turn did not end")
+		}
 	}
 	manager.noteArrival()
+	manager.Close()
+	waitFor(t, "the turn's socket to be reported released", func() bool {
+		held, released := tails.heldAndReleased(t, "a1")
+		return held == 1 && released == 1
+	})
 	gateway.mu.Lock()
 	defer gateway.mu.Unlock()
-	if gateway.dials != 0 {
-		t.Fatalf("%d sockets were dialed after the handoff began", gateway.dials)
+	if gateway.dials != 1 {
+		t.Fatalf("%d sockets dialed, want only the turn's: no warm spare after the handoff", gateway.dials)
 	}
 }

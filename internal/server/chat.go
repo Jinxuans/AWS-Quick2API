@@ -307,8 +307,6 @@ func classifyStartError(err error) (int, string) {
 	var authErr *quick.AuthError
 	var upstream *quick.UpstreamError
 	switch {
-	case errors.Is(err, quick.ErrHandingOff):
-		return http.StatusServiceUnavailable, "server_restarting"
 	case errors.As(err, &overflow):
 		return http.StatusBadRequest, "context_length_exceeded"
 	case errors.As(err, &invalid), quick.IsToolsRejected(err):
