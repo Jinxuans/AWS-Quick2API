@@ -87,7 +87,7 @@ func (m *Manager) recapSession(ctx context.Context, acct auth.Account, req TurnR
 		}
 		fallback, fallbackDetail = "reattach_failed", stale.Error()
 	}
-	conv, route, err := m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail)
+	conv, route, err := m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail, false)
 	if err == nil {
 		route.Path = "recap"
 	}

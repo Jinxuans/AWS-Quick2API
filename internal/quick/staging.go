@@ -1,6 +1,7 @@
 package quick
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -20,9 +21,16 @@ const (
 	// user-role messages (which AWS Quick's built-in prompt-attack guardrail inspects).
 	MinFinalTextHeadroom = 128
 
-	// MaxStagedTurns caps automatic multi-turn context staging (~900 KB UTF-8,
-	// roughly Claude's 200K token context window) so pathological payloads fail
+	// MaxStagedTurns caps automatic multi-turn context staging (~1 MB of frames).
+	// Every part is a model call reading all parts before it, so a session
+	// that already holds history stages no more than this; a fresh session
+	// imports most of an oversized message as history instead (splitTurnText).
 	MaxStagedTurns = 16
+
+	// HistoryPartBytes bounds one part of an oversized user message imported
+	// as history (splitTurnText). Quick's history store took a 2.1 MB message
+	// in one event (production, 2026-12-17); parts of half that stay inside it.
+	HistoryPartBytes = 1 << 20
 )
 
 // ContextOverflowError indicates a prompt exceeds the gateway's safe multi-turn staging cap.
@@ -68,6 +76,9 @@ type stagedTurn struct {
 	ThinkingEffort string
 	Attachments    []Attachment
 	IsStaging      bool
+	// Kind is what the part carries: "conversation" (the user's text),
+	// "reference" (system prompt) or "attachments".
+	Kind string
 }
 
 func buildUserMessageFrame(threadID, surface, locale, agentMode, thinkingEffort, customPrompt, text string, attachments []Attachment) map[string]any {
@@ -246,7 +257,13 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			ThinkingEffort: req.ThinkingEffort,
 			Attachments:    req.Attachments,
 			IsStaging:      false,
+			Kind:           "conversation",
 		}}, singleSize, nil
+	}
+	if singleSize > stagedByteLimit {
+		// Every part holds at most one frame of it: more parts than staging
+		// allows, known without planning them.
+		return nil, singleSize, contextOverflow(fmt.Sprintf("prompt is too large (%d bytes; exceeds maximum %d staged context parts)", singleSize, MaxStagedTurns), singleSize, stagedByteLimit)
 	}
 
 	// Prefer keeping full CustomPrompt intact in the final turn's custom_prompt slot
@@ -527,6 +544,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				ThinkingEffort: "low",
 				Attachments:    turnAtts,
 				IsStaging:      true,
+				Kind:           p.kind,
 			})
 		} else {
 			txt := prompts.FinalPartHeader(partNum, total) + p.body
@@ -536,10 +554,91 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 				ThinkingEffort: req.ThinkingEffort,
 				Attachments:    turnAtts,
 				IsStaging:      false,
+				Kind:           p.kind,
 			})
 		}
 	}
 	return turns, singleSize, nil
+}
+
+// stagesText reports a plan that stages part of the user's text.
+func stagesText(turns []stagedTurn) bool {
+	for _, turn := range turns {
+		if turn.IsStaging && turn.Kind == "conversation" {
+			return true
+		}
+	}
+	return false
+}
+
+// splitTurnText divides the new user message of a fresh session that
+// PlanTurnFrames would stage into the leading parts imported as history
+// before the turn and the tail the turn sends, the largest that leaves the
+// plan staging none of the text. Staged, every part is a model call reading
+// all parts before it (a 900 KB message billed 2.6M prompt tokens over 15
+// parts), and the content filter may stop any of them; imported, the parts
+// cost nothing until the reply reads them once (production, 2026-12-17).
+// A message the plan does not stage is not split: parts is nil.
+func splitTurnText(req TurnRequest, surface string, maxInnerBytes int) (parts []string, tail string, err error) {
+	if maxInnerBytes <= 0 {
+		maxInnerBytes = MaxInnerUserMessageBytes
+	}
+	text := req.Text
+	var overflow *ContextOverflowError
+	if jsonEscapedLen(text) <= maxInnerBytes {
+		turns, _, err := PlanTurnFrames(req, surface, maxInnerBytes)
+		if err != nil && !errors.As(err, &overflow) {
+			return nil, "", err
+		}
+		if err == nil && !stagesText(turns) {
+			return nil, text, nil
+		}
+	}
+	// The tail is sent under the final part's header; "99 of 99" is as long
+	// as any real one.
+	header := prompts.FinalPartHeader(99, 99)
+	fits := func(start int) (bool, error) {
+		probe := req
+		probe.Text = header + text[start:]
+		turns, _, err := PlanTurnFrames(probe, surface, maxInnerBytes)
+		if errors.As(err, &overflow) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return !stagesText(turns), nil
+	}
+	start := len(text)
+	lo, hi := 1, min(len(text), maxInnerBytes)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cut := alignUTF8Ceil(text, len(text)-mid)
+		ok, err := fits(cut)
+		if err != nil {
+			return nil, "", err
+		}
+		if ok {
+			start = cut
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	// A tail that starts on a line of its own reads as one.
+	if nl := strings.IndexByte(text[start:], '\n'); nl >= 0 && nl <= 512 && start+nl+1 < len(text) {
+		start += nl + 1
+	}
+	head := text[:start]
+	for len(head) > HistoryPartBytes {
+		cut := preferNewlineCut(head, alignUTF8Floor(head, HistoryPartBytes))
+		parts = append(parts, head[:cut])
+		head = head[cut:]
+	}
+	if head != "" {
+		parts = append(parts, head)
+	}
+	return parts, text[start:], nil
 }
 
 // splitSuffixForInlineCP packs the largest UTF-8/newline-aligned suffix of body into

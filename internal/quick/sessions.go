@@ -16,7 +16,9 @@ import (
 
 	"quick2api/internal/auth"
 	"quick2api/internal/chat"
+	"quick2api/internal/models"
 	"quick2api/internal/prompts"
+	"quick2api/internal/tokens"
 )
 
 type sessionEntry struct {
@@ -182,7 +184,9 @@ type Route struct {
 	// reattach, otherwise "new", "unknown_parent", "account_changed",
 	// "in_use", "forked", "expired", "evicted", "invalidated", "missed",
 	// "closed", "reattach_failed", "directive" (a tool-result turn carrying
-	// per-turn options, which only a fresh session's prompt can deliver) or
+	// per-turn options, which only a fresh session's prompt can deliver),
+	// "oversized_turn" (a new message too large to stage on the session that
+	// held the history, Detail saying why) or
 	// "compacted" (a tool-result turn that changed the history its calls
 	// were made for, toolWait.compactedBy).
 	Reason string
@@ -197,6 +201,9 @@ type Route struct {
 	SpareAge time.Duration
 	// Imported is the number of history messages imported.
 	Imported int
+	// HistoryParts is the number of leading parts of the new user message
+	// imported as history instead of staged (splitTurnText).
+	HistoryParts int
 	// Thread is the cloud session the turn runs on; "" when none opened.
 	Thread string
 }
@@ -217,6 +224,9 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 		req.UserTimezone = DefaultUserTimezone
 	}
 	last := messages[len(messages)-1]
+	if err := checkTurnSize(last); err != nil {
+		return nil, Route{}, err
+	}
 	prefix := messages[:len(messages)-1]
 	identity := accountIdentity(acct)
 	key := chat.Key(identity, req.AgentMode, req.System, prefix)
@@ -236,6 +246,16 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 	conv, route, err := m.resumeConversation(ctx, acct, req, key, stickKey, messages, last)
 	if err != nil {
 		return nil, route, err
+	}
+	if route.Path == "reuse" || route.Path == "reattach" {
+		if overflow := conv.stagingOverflows(req, last); overflow != nil {
+			// Only a fresh session can take most of the message as history.
+			log.Printf("[quick-ws] %s cannot stage the new message (%s); importing the conversation into a fresh session", conv.logTag(), overflow.Msg)
+			conv.close("oversized_turn")
+			if conv, route, err = m.importConversation(ctx, acct, req, stickKey, messages, last, "oversized_turn", overflow.Msg, true); err != nil {
+				return nil, route, err
+			}
+		}
 	}
 
 	events := make(chan StreamEvent, 64)
@@ -260,7 +280,7 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 			m.endDormant(rec)
 		}
 		m.retireOrphans(req, messages)
-		return m.importConversation(ctx, acct, req, stickKey, messages, last, "directive", "")
+		return m.importConversation(ctx, acct, req, stickKey, messages, last, "directive", "", true)
 	}
 	var found *sessionEntry
 	var route Route
@@ -324,7 +344,24 @@ func (m *Manager) resumeConversation(ctx context.Context, acct auth.Account, req
 	if conv, route, ok, err := m.branchConversation(ctx, acct, req, stickKey, messages, last); ok {
 		return conv, route, err
 	}
-	return m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail)
+	return m.importConversation(ctx, acct, req, stickKey, messages, last, fallback, fallbackDetail, true)
+}
+
+// checkTurnSize refuses a new user message longer than the context window the
+// models report: Quick would take its parts as history but read only a
+// summary of them.
+func checkTurnSize(last chat.Message) error {
+	text := last.Text()
+	// No token is shorter than a byte.
+	if len(text) <= models.ContextWindow {
+		return nil
+	}
+	n := tokens.Builtin().Text(text)
+	if n <= models.ContextWindow {
+		return nil
+	}
+	return &ContextOverflowError{Msg: fmt.Sprintf("the new message is about %d tokens, over the %d-token context window", n, models.ContextWindow),
+		Tokens: n, Limit: models.ContextWindow}
 }
 
 // reuseSession resumes a pooled session for the turn found on route.
@@ -348,8 +385,10 @@ func (m *Manager) reuseSession(ctx context.Context, entry *sessionEntry, req Tur
 }
 
 // importConversation opens a fresh cloud session and imports the history that
-// precedes the new turn. reason overrides the miss reason when set.
-func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req TurnRequest, stickKey string, messages []chat.Message, last chat.Message, reason, detail string) (*conversation, Route, error) {
+// precedes the new turn. reason overrides the miss reason when set. When
+// runTurn sends the new message (sendsTurn), the leading parts of one it would
+// have to stage are imported too (splitTurnText).
+func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req TurnRequest, stickKey string, messages []chat.Message, last chat.Message, reason, detail string, sendsTurn bool) (*conversation, Route, error) {
 	imported := importableHistory(messages, last)
 	route := Route{Path: "import", Imported: len(imported)}
 	if len(imported) == 0 {
@@ -381,7 +420,23 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 	conv.stickKey.Store(stickKey)
 	m.claimStick(stickKey, conv, stickInUse)
 	importedResults := len(last.ResultBlocks()) > 0 && len(imported) == len(messages)
-	if err := conv.importHistory(ctx, imported); err != nil {
+	history := imported
+	if sendsTurn && len(last.ResultBlocks()) == 0 {
+		text, _ := turnText(req, last, false)
+		parts, tail, err := splitTurnText(conv.turnFrame(req, text, nil), surfaceType, MaxInnerUserMessageBytes)
+		if err != nil {
+			conv.close("import_failed")
+			return nil, route, err
+		}
+		if len(parts) > 0 {
+			history = append(imported[:len(imported):len(imported)], partMessages(parts)...)
+			conv.splitTail = prompts.FinalPartHeader(len(parts)+1, len(parts)+1) + tail
+			route.HistoryParts = len(parts)
+			log.Printf("[quick-ws] %s imports %d bytes of the new message as %d history parts and sends the last %d bytes",
+				conv.logTag(), len(text)-len(tail), len(parts), len(tail))
+		}
+	}
+	if err := conv.importHistory(ctx, history); err != nil {
 		conv.close("import_failed")
 		return nil, route, err
 	}
@@ -394,6 +449,20 @@ func (m *Manager) importConversation(ctx context.Context, acct auth.Account, req
 		return nil, route, err
 	}
 	return conv, route, nil
+}
+
+// partMessages is the history the leading parts of a split user message make:
+// each part, headed as staging heads it, and the acknowledgement staging
+// would have drawn from the model. The tail is the final part.
+func partMessages(parts []string) []chat.Message {
+	total := len(parts) + 1
+	out := make([]chat.Message, 0, 2*len(parts))
+	for i, part := range parts {
+		out = append(out,
+			chat.Message{Role: "user", Blocks: []chat.Block{{Type: "text", Text: prompts.StagedPartHeader(i+1, total, prompts.PartLabel("conversation")) + part}}},
+			chat.Message{Role: "assistant", Blocks: []chat.Block{{Type: "text", Text: prompts.StagedPartAck}}})
+	}
+	return out
 }
 
 // importableHistory is the part of the caller's history that must be replayed
@@ -782,6 +851,11 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			return
 		}
 		text, images := turnText(req, last, importedResults)
+		if c.splitTail != "" {
+			// The rest of the message went in as history parts: editing
+			// this one later would keep them.
+			text, c.splitTail, forkKey = c.splitTail, "", ""
+		}
 		attachments, failed, err := c.uploadImages(ctx, images)
 		if err != nil {
 			fail(err)
@@ -1171,8 +1245,29 @@ func turnText(req TurnRequest, last chat.Message, importedResults bool) (string,
 // planTurn splits the turn's user message into the parts that each fit in one
 // frame (PlanTurnFrames).
 func (c *conversation) planTurn(req TurnRequest, text string, attachments []Attachment) ([]stagedTurn, error) {
+	turns, _, err := PlanTurnFrames(c.turnFrame(req, text, attachments), surfaceType, MaxInnerUserMessageBytes)
+	return turns, err
+}
+
+// stagingOverflows reports the error planTurn would fail last's message with
+// for being too large to stage.
+func (c *conversation) stagingOverflows(req TurnRequest, last chat.Message) *ContextOverflowError {
+	if len(last.ResultBlocks()) > 0 {
+		return nil
+	}
+	text, _ := turnText(req, last, false)
+	var overflow *ContextOverflowError
+	if _, err := c.planTurn(req, text, nil); errors.As(err, &overflow) {
+		return overflow
+	}
+	return nil
+}
+
+// turnFrame is the frame request PlanTurnFrames plans the turn's user message
+// from.
+func (c *conversation) turnFrame(req TurnRequest, text string, attachments []Attachment) TurnRequest {
 	prompts := c.promptSet(req)
-	frame := TurnRequest{
+	return TurnRequest{
 		Text:                   text,
 		CustomPrompt:           prompts.custom,
 		CompactCustomPrompt:    prompts.compact,
@@ -1184,8 +1279,6 @@ func (c *conversation) planTurn(req TurnRequest, text string, attachments []Atta
 		UserLocale:             req.UserLocale,
 		Attachments:            attachments,
 	}
-	turns, _, err := PlanTurnFrames(frame, surfaceType, MaxInnerUserMessageBytes)
-	return turns, err
 }
 
 // sendTurn sends the new user turn, staging it across several frames only when

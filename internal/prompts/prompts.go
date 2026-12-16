@@ -107,6 +107,10 @@ func StagedPartHeader(part, total int, label string) string {
 	return fmt.Sprintf("Part %d of %d (%s). Please reply with 'OK' and wait for the next part.\n\n", part, total, label)
 }
 
+// StagedPartAck is the assistant reply to a staged part: what the model
+// answers one with, and the reply a part imported as history gets.
+const StagedPartAck = "OK"
+
 // FinalPartHeader heads the part the model answers.
 func FinalPartHeader(part, total int) string {
 	return fmt.Sprintf("Part %d of %d (final part). Please respond now based on all parts above.\n\n", part, total)

@@ -194,6 +194,9 @@ type conversation struct {
 	// importedResults marks a fresh session whose history already ended with
 	// tool results; the next turn only asks Quick to continue.
 	importedResults bool
+	// splitTail is the text the next turn sends when its user message was
+	// split, the parts before it imported as history (splitTurnText).
+	splitTail string
 	// stickKey is the account-free key of the history this conversation
 	// currently represents; close() reports its reason there.
 	stickKey atomic.Value // string

@@ -208,16 +208,17 @@ func (l *requestLog) attempt(account string, sticky bool, route quick.Route) {
 	l.frames = 0
 	l.usageFrames, l.usageRepeats, l.usageMode = 0, 0, ""
 	l.turn.Attempt(convlog.Attempt{
-		N:          l.attempts,
-		Account:    account,
-		Sticky:     sticky,
-		Path:       route.Path,
-		Reason:     route.Reason,
-		Detail:     route.Detail,
-		Imported:   route.Imported,
-		Thread:     route.Thread,
-		Warm:       route.Warm,
-		SpareAgeMs: route.SpareAge.Milliseconds(),
+		N:            l.attempts,
+		Account:      account,
+		Sticky:       sticky,
+		Path:         route.Path,
+		Reason:       route.Reason,
+		Detail:       route.Detail,
+		Imported:     route.Imported,
+		HistoryParts: route.HistoryParts,
+		Thread:       route.Thread,
+		Warm:         route.Warm,
+		SpareAgeMs:   route.SpareAge.Milliseconds(),
 	})
 }
 

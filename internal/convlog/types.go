@@ -112,7 +112,10 @@ type Attempt struct {
 	Reason   string `json:"reason,omitempty"`
 	Detail   string `json:"detail,omitempty"`
 	Imported int    `json:"imported,omitempty"`
-	Thread   string `json:"thread,omitempty"`
+	// HistoryParts counts the leading parts of the new user message imported
+	// as history instead of staged.
+	HistoryParts int    `json:"history_parts,omitempty"`
+	Thread       string `json:"thread,omitempty"`
 	// Warm marks an attempt that ran on a spare socket dialed ahead of time;
 	// SpareAgeMs is how long that socket had waited for it.
 	Warm       bool  `json:"warm,omitempty"`
