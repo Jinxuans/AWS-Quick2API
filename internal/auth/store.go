@@ -525,33 +525,50 @@ func (s *Store) httpClientForProxy(effectiveProxy string) (*http.Client, error) 
 func ParseAccountsJSONBytes(data []byte) ([]*Account, error) {
 	trimmed := bytes.TrimSpace(data)
 	var list []*Account
+	var entries []json.RawMessage
+	listErr := "parse accounts array"
 	explicitEmpty := false
 	switch {
 	case len(trimmed) == 0:
 		return nil, errors.New("accounts payload is empty")
 	case trimmed[0] == '[':
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, fmt.Errorf("parse accounts array: %w", err)
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, fmt.Errorf("%s: %w", listErr, err)
 		}
-		explicitEmpty = len(list) == 0
+		explicitEmpty = len(entries) == 0
 	default:
 		var rawMap map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawMap); err != nil {
 			return nil, fmt.Errorf("parse accounts JSON: %w", err)
 		}
-		if rawAccts, hasKey := rawMap["accounts"]; hasKey {
-			if err := json.Unmarshal(rawAccts, &list); err != nil {
-				return nil, fmt.Errorf("parse accounts list: %w", err)
+		rawAccts, hasKey := rawMap["accounts"]
+		if !hasKey {
+			// kuk-888/aws-quick2api exports {"credentials":[...]}.
+			rawAccts, hasKey = rawMap["credentials"]
+		}
+		if hasKey {
+			listErr = "parse accounts list"
+			if err := json.Unmarshal(rawAccts, &entries); err != nil {
+				return nil, fmt.Errorf("%s: %w", listErr, err)
 			}
-			explicitEmpty = len(list) == 0
+			explicitEmpty = len(entries) == 0
 		} else {
-			var single Account
-			if err := json.Unmarshal(trimmed, &single); err != nil {
+			single, err := decodeAccountEntry(trimmed)
+			if err != nil {
 				return nil, fmt.Errorf("parse account object: %w", err)
 			}
-			if single.TenantURL != "" || single.ClientID != "" {
-				list = []*Account{&single}
+			if single != nil && (single.TenantURL != "" || single.ClientID != "") {
+				list = []*Account{single}
 			}
+		}
+	}
+	for i, raw := range entries {
+		a, err := decodeAccountEntry(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: entry %d: %w", listErr, i+1, err)
+		}
+		if a != nil {
+			list = append(list, a)
 		}
 	}
 	if len(list) == 0 {
