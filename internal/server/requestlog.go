@@ -288,7 +288,7 @@ func (l *requestLog) attemptDone(d retryDirective) {
 	if l == nil {
 		return
 	}
-	end := convlog.AttemptEnd{N: l.attempts, Frames: l.frames, UsageFrames: l.usageFrames, UsageRepeats: l.usageRepeats, UsageMode: l.usageMode, Retry: d.kind}
+	end := convlog.AttemptEnd{N: l.attempts, Frames: l.frames, UsageFrames: l.usageFrames, UsageRepeats: l.usageRepeats, UsageMode: l.usageMode, Usage: logUsage(d.usage), Retry: d.kind}
 	end.OK = d.kind == "" && d.status == "ok"
 	if !end.OK {
 		end.Error = logError(d.status, d.errMsg)
@@ -409,7 +409,7 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 		end.TTFTMs = l.firstOut.Sub(l.started).Milliseconds()
 	}
 	if u := out.usage; u != nil {
-		end.Usage = &convlog.Usage{Input: u.InputTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheWriteTokens, Output: u.OutputTokens}
+		end.Usage = logUsage(u)
 		end.ServedModel = servedModelID(u)
 	}
 	if l := out.local; l != nil {
@@ -437,6 +437,15 @@ func (l *requestLog) end(ctx context.Context, out turnOutcome) {
 	}
 	l.pendingSystem, l.pending = nil, nil
 	l.turn.End(key, end)
+}
+
+// logUsage converts Quick's usage for the request log; nil when Quick
+// reported nothing.
+func logUsage(u *quick.TurnUsage) *convlog.Usage {
+	if u == nil {
+		return nil
+	}
+	return &convlog.Usage{Input: u.InputTokens, CacheRead: u.CacheReadTokens, CacheWrite: u.CacheWriteTokens, Output: u.OutputTokens}
 }
 
 // writeReply writes the reply message whenever the reply produced output: the

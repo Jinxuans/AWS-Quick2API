@@ -161,6 +161,7 @@ func (s *Server) pumpTurn(
 	limit := newReplyCap(maxTokens)
 	var lastUsage *quick.TurnUsage
 	tools := 0
+	syntheticUsage := false
 	emitted := false
 	textOut := false // reply text (not reasoning or tool calls) reached the sink
 	hitStop := false
@@ -261,12 +262,15 @@ func (s *Server) pumpTurn(
 				}
 				sink.Text(contentFilterNotice(clientErrorText("content_filter", req), textOut))
 				reason = "content_filter"
+				if bill != nil && !bill.local && bill.spent != nil && lastUsage == nil {
+					sink.Usage(bill.usage(nil))
+				}
 				sink.Finish(reason)
 				return retryDirective{status: "content_filter", httpStatus: http.StatusOK, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools, finish: reason}
 			case "usage_blocked", "rate_limited":
 				s.applyQuotaOrRateCooldown(acct, event.Kind, event.ErrorMsg, req)
 				if !sink.Emitted() && canRotate {
-					return retryDirective{kind: "rotate_account", status: event.Kind, errMsg: event.ErrorMsg}
+					return retryDirective{kind: "rotate_account", status: event.Kind, errMsg: event.ErrorMsg, usage: lastUsage}
 				}
 				sink.Fail(http.StatusTooManyRequests, "rate_limit_exceeded", clientErrorText("rate_limit_exceeded", req))
 				return retryDirective{status: "rate_limit_exceeded", httpStatus: http.StatusTooManyRequests, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
@@ -304,7 +308,7 @@ func (s *Server) pumpTurn(
 				if !sink.Emitted() {
 					if code == "auth_error" {
 						if canRetryAuth {
-							return retryDirective{kind: "auth_refresh", status: code, errMsg: event.ErrorMsg}
+							return retryDirective{kind: "auth_refresh", status: code, errMsg: event.ErrorMsg, usage: lastUsage}
 						}
 						// Quick refused a token refreshed moments ago.
 						s.store.NoteAuthRejected(acct.ID)
@@ -316,7 +320,7 @@ func (s *Server) pumpTurn(
 						// as its dead device records, makes its sessions miss
 						// the tools.
 						case canRotate && (strings.EqualFold(code, "service_overloaded") || code == "soft_refusal"):
-							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg, usage: lastUsage}
 						case canRetryStale:
 							// The failed conversation already closed itself, so the
 							// retry runs on a fresh session. A dropped socket or an
@@ -326,15 +330,16 @@ func (s *Server) pumpTurn(
 							if !immediateRetry(code) {
 								backoff = 400 * time.Millisecond
 							}
-							return retryDirective{kind: "stale_conn", status: code, errMsg: event.ErrorMsg, backoff: backoff}
+							return retryDirective{kind: "stale_conn", status: code, errMsg: event.ErrorMsg, backoff: backoff, usage: lastUsage}
 						case canRotate:
-							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+							return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg, usage: lastUsage}
 						}
 					}
 					if code == "stream_idle_timeout" && canRetryStall && tools == 0 {
 						// The stalled turn was stopped and its session closed;
-						// the client saw nothing of it.
-						return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg}
+						// the client saw nothing of it. Quick's reported usage
+						// stays billed to the request.
+						return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg, usage: lastUsage}
 					}
 				}
 				status := http.StatusBadGateway
@@ -413,7 +418,12 @@ finalize:
 		// makes a gateway in front of this one (new-api and similar) count
 		// the whole request with its own tokenizer. The log and the key's
 		// charge keep "no usage".
-		sink.Usage(queuedToolCallUsage())
+		usage := queuedToolCallUsage()
+		if bill != nil && !bill.local {
+			usage = bill.usage(usage)
+		}
+		sink.Usage(usage)
+		syntheticUsage = true
 		rl.queuedToolCall()
 	}
 	if !cut && errors.Is(ctx.Err(), context.Canceled) {
@@ -429,6 +439,9 @@ finalize:
 		// client_gone 499, never an ok 200 for a reply nobody read whole.
 		return retryDirective{status: "client_gone", httpStatus: 499, errMsg: ctx.Err().Error(),
 			usage: stoppedUsage(request, lastUsage, unreported), toolCalls: tools}
+	}
+	if bill != nil && !bill.local && bill.spent != nil && lastUsage == nil && !syntheticUsage {
+		sink.Usage(bill.usage(nil))
 	}
 	sink.Finish(reason)
 	s.store.NoteSuccess(acct.ID)
@@ -633,6 +646,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// Quick ignores the output limit the request set, so the reply is cut
 	// there by an estimate of its tokens.
 	maxTokens := opts.request.MaxTokens
+	lastAccount := ""
 
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
 		attemptDeadline := time.Now().Add(requestTimeout)
@@ -647,12 +661,14 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if reqCtx.Err() != nil {
 				// The client left, so the failure says nothing about the
 				// account: no rotation, no failure counted against it.
+				total := bill.total(nil)
 				s.recordChatMetrics(chatMetrics{
 					id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 					status: "client_gone", httpStatus: 499,
+					usage: total, billedLocal: bill.local,
 					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 				})
-				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply"})
+				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply", usage: total})
 				return
 			}
 			refusedAgain := rejectedTools && quick.IsToolsRejected(err)
@@ -719,18 +735,21 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				message = s.announceRetryAfter(out, message)
 			}
 			log.Printf("[chat] request failed req=%s account=%s code=%s: %s", id, acct.ID, errCode, raw)
+			total := bill.total(nil)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: errCode, httpStatus: status,
+				usage: total, billedLocal: bill.local,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
-			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: raw})
+			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: raw, usage: total})
 			fail(status, errCode, message)
 			return
 		}
 
 		// The request has its session; nobody waits behind it any longer.
 		s.manager.LeaveConnectionQueue(id)
+		lastAccount = acct.ID
 		canRetryStale := !retriedStale
 		canRetryAuth := !retriedAuth
 		canRotate := len(tried)+1 < maxRotate
@@ -747,6 +766,11 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl, bill)
 		cancel()
 		rl.attemptDone(directive)
+		if directive.kind != "" {
+			// Quick already billed what this failed attempt reported; the
+			// retry takes its place, so its usage is added to the request's.
+			bill.addSpent(directive.usage)
+		}
 		s.recordServed(acct.ID, opts.target.AgentMode, directive.usage)
 		if accountFault(directive.status) {
 			s.store.NoteFailure(acct.ID)
@@ -794,11 +818,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				ttft = directive.firstOut.Sub(started)
 			}
 			local := bill.count(directive.usage)
+			total := bill.total(directive.usage)
 			bill.charged(directive.usage)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
-				usage: directive.usage, local: local, billedLocal: bill.local, toolCalls: directive.toolCalls, ttft: ttft,
+				usage: total, local: local, billedLocal: bill.local, toolCalls: directive.toolCalls, ttft: ttft,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),
 			})
 			if recorder != nil {
@@ -806,14 +831,22 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			}
 			rl.end(r.Context(), turnOutcome{
 				status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, errMsg: directive.errMsg,
-				usage: directive.usage, local: local, billedLocal: bill.local,
+				usage: total, local: local, billedLocal: bill.local,
 			})
 			return
 		}
 	}
 	// Every retry budget is spent without a final answer.
 	const raw = "Quick cloud did not complete the request after retries."
-	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw})
+	total := bill.total(nil)
+	local := bill.count(nil)
+	s.recordChatMetrics(chatMetrics{
+		id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: lastAccount, stream: opts.stream, started: started,
+		status: "retries_exhausted", httpStatus: http.StatusBadGateway,
+		usage: total, local: local, billedLocal: bill.local,
+		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
+	})
+	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw, usage: total, local: local, billedLocal: bill.local})
 	fail(http.StatusBadGateway, "upstream_error", clientErrorText("upstream_error", id))
 }
 

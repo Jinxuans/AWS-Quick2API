@@ -37,6 +37,11 @@ type billing struct {
 	local  bool
 	bill   tokens.Bill
 	commit func()
+	// spent is what Quick reported on earlier attempts of this request that
+	// failed before the current one. It is added to the upstream usage the
+	// client is told and the key charged; a locally billed key's count still
+	// prices only the client's one request.
+	spent *quick.TurnUsage
 }
 
 // newBilling prices the request in the key's prompt cache, which changes
@@ -48,12 +53,72 @@ func (s *Server) newBilling(key string, opts completionOptions) *billing {
 	return &billing{local: s.billingMode(key) == config.BillingLocal, bill: bill, commit: commit}
 }
 
-// usage is what the client is told and its key charged for a reply Quick
-// reported u for: the gateway's count when the key is billed locally, u
-// otherwise and for a nil *billing (pumpTurn without a count).
-func (b *billing) usage(u *quick.TurnUsage) *quick.TurnUsage {
-	if b == nil || !b.local {
+// combineUsage adds two Quick usage reports of the same request: earlier
+// from attempts that failed, later from the attempt that answered. Model
+// metadata comes from the later report when it carries it.
+func combineUsage(earlier, later *quick.TurnUsage) *quick.TurnUsage {
+	switch {
+	case earlier == nil && later == nil:
+		return nil
+	case earlier == nil:
+		copied := *later
+		return &copied
+	case later == nil:
+		copied := *earlier
+		return &copied
+	}
+	out := *later
+	out.InputTokens += earlier.InputTokens
+	out.OutputTokens += earlier.OutputTokens
+	out.CacheReadTokens += earlier.CacheReadTokens
+	out.CacheWriteTokens += earlier.CacheWriteTokens
+	out.TotalTokens += earlier.TotalTokens
+	out.CostUSD += earlier.CostUSD
+	out.StagedOutputTokens += earlier.StagedOutputTokens
+	out.CacheWrite1hTokens += earlier.CacheWrite1hTokens
+	if out.Model == "" {
+		out.Model = earlier.Model
+	}
+	if out.ResolvedModelID == "" {
+		out.ResolvedModelID = earlier.ResolvedModelID
+	}
+	if out.ServedModelID == "" {
+		out.ServedModelID = earlier.ServedModelID
+	}
+	if out.ContextWindow == 0 {
+		out.ContextWindow = earlier.ContextWindow
+	}
+	return &out
+}
+
+// addSpent records the upstream usage of an attempt that failed and will be
+// retried, so the request's total includes what Quick already billed.
+func (b *billing) addSpent(u *quick.TurnUsage) {
+	if b == nil || u == nil {
+		return
+	}
+	b.spent = combineUsage(b.spent, u)
+}
+
+// total is the request's upstream usage: what failed attempts reported plus
+// this reply's report, nil when Quick reported nothing.
+func (b *billing) total(u *quick.TurnUsage) *quick.TurnUsage {
+	if b == nil {
 		return u
+	}
+	return combineUsage(b.spent, u)
+}
+
+// usage is what the client is told and its key charged for a reply Quick
+// reported u for: the gateway's count when the key is billed locally, and
+// otherwise Quick's reports including those of earlier failed attempts. u is
+// returned unchanged for a nil *billing (pumpTurn without a count).
+func (b *billing) usage(u *quick.TurnUsage) *quick.TurnUsage {
+	if b == nil {
+		return u
+	}
+	if !b.local {
+		return combineUsage(b.spent, u)
 	}
 	return b.count(u)
 }

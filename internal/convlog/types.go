@@ -137,8 +137,11 @@ type AttemptEnd struct {
 	UsageFrames  int    `json:"usage_frames,omitempty"`
 	UsageRepeats int    `json:"usage_repeats,omitempty"`
 	UsageMode    string `json:"usage_mode,omitempty"`
-	Retry        string `json:"retry,omitempty"`
-	Error        *Error `json:"error,omitempty"`
+	// Usage is what Quick reported for this attempt, also when the attempt
+	// failed and was retried; the request's turn_end usage adds all of them.
+	Usage *Usage `json:"usage,omitempty"`
+	Retry string `json:"retry,omitempty"`
+	Error *Error `json:"error,omitempty"`
 }
 
 // Error is an error code with its upstream message.
