@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -54,6 +56,10 @@ type updateState struct {
 	restart     chan struct{}
 	restartOnce sync.Once
 
+	// failure is why the last update did not take place (guarded by mu): the
+	// successor could not start, so this process kept serving.
+	failure string
+
 	exe string
 	// requestUpgrade, set by SetSeamless under a master, replaces the drain
 	// and restart: it asks the master to start a successor that serves at once
@@ -62,6 +68,9 @@ type updateState struct {
 	// Overridable in tests.
 	newUpdater func() (*update.Updater, error)
 	drain      time.Duration
+	// preflight runs the downloaded program against the current configuration
+	// before it replaces the running one; nil means checkStagedConfig.
+	preflight func(ctx context.Context, staged string) error
 }
 
 // SetExecutable tells the server which file is the running program. It must
@@ -76,6 +85,62 @@ func (s *Server) Executable() string { return s.update.exe }
 // instead of draining and restarting: once the new file is installed,
 // requestUpgrade asks the master to start it. Call before serving.
 func (s *Server) SetSeamless(requestUpgrade func() error) { s.update.requestUpgrade = requestUpgrade }
+
+// UpdateAborted tells the server that the update it handed over to never took
+// place: the new version could not start and this process keeps serving. It
+// ends the "updating" state and keeps the reason for the console. Safe to call
+// from any goroutine.
+func (s *Server) UpdateAborted(reason string) {
+	s.update.mu.Lock()
+	s.update.failure = reason
+	s.update.mu.Unlock()
+	s.update.applying.Store(false)
+	log.Printf("[quick2api] update: the new version could not take over (%s); still running %s", reason, buildinfo.Get().Version)
+}
+
+// checkStagedConfig runs the downloaded program's -check-config against the
+// configuration this process runs on (same working directory, environment and
+// config file), so a version that would refuse to start is caught while this
+// one still serves and nothing has been replaced.
+func (s *Server) checkStagedConfig(ctx context.Context, staged string) error {
+	args := []string{"-check-config"}
+	if s.configPath != "" {
+		if _, err := os.Stat(s.configPath); err == nil {
+			args = append(args, "-config", s.configPath)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, staged, args...)
+	// Killing the program at the deadline is not enough when it left a child
+	// holding the output pipe: Wait would block until that child exits.
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	text := strings.TrimSpace(string(out))
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return errors.New("the new program did not answer the configuration check in time; try again")
+	case strings.Contains(text, "flag provided but not defined"):
+		// A program from before -check-config cannot be asked.
+		log.Printf("[quick2api] update: the new program has no -check-config; installing without a preflight")
+		return nil
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return fmt.Errorf("the new program did not run: %w", err)
+	}
+	line := text
+	if i := strings.LastIndex(text, "\n"); i >= 0 {
+		line = strings.TrimSpace(text[i+1:])
+	}
+	if line == "" {
+		line = exit.Error()
+	}
+	return errors.New(line)
+}
 
 // RestartRequested is closed when an update has been installed and the
 // requests in flight are done (or out of time): the program should shut down
@@ -154,6 +219,9 @@ type updateInfo struct {
 	InstallError string `json:"install_error,omitempty"`
 	CheckedAt    int64  `json:"checked_at,omitempty"`
 	Applying     bool   `json:"applying"`
+	// ApplyFailure is why the last update did not take place: the new version
+	// could not start and this one kept serving.
+	ApplyFailure string `json:"apply_failure,omitempty"`
 	// Seamless reports that an update hands over to the new version
 	// (seamless_update under a master) instead of draining and restarting.
 	Seamless  bool   `json:"seamless"`
@@ -184,6 +252,9 @@ func (s *Server) updateInfo(ctx context.Context, force bool) updateInfo {
 		Applying: s.update.applying.Load(),
 		Seamless: s.update.requestUpgrade != nil,
 	}
+	s.update.mu.Lock()
+	info.ApplyFailure = s.update.failure
+	s.update.mu.Unlock()
 	_, info.CurrentKnown = update.CompareVersions(build.Version, build.Version)
 	u, err := s.updater()
 	if err != nil {
@@ -284,6 +355,9 @@ func (s *Server) handleAdminUpdateApply(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusConflict, "update_in_progress", "invalid_request_error", "An update is already running.")
 		return
 	}
+	s.update.mu.Lock()
+	s.update.failure = ""
+	s.update.mu.Unlock()
 	installed := false
 	defer func() {
 		if !installed {
@@ -317,6 +391,17 @@ func (s *Server) handleAdminUpdateApply(w http.ResponseWriter, r *http.Request) 
 	staged, err := u.Stage(ctx, rel, s.update.exe)
 	if err != nil {
 		writeUpdateError(w, err)
+		return
+	}
+	preflight := s.update.preflight
+	if preflight == nil {
+		preflight = s.checkStagedConfig
+	}
+	if err := preflight(ctx, staged); err != nil {
+		_ = os.Remove(staged)
+		log.Printf("[quick2api] update: %s refuses the current configuration, nothing installed: %v", rel.Tag, err)
+		writeOpenAIError(w, http.StatusUnprocessableEntity, "config_rejected", "invalid_request_error",
+			rel.Tag+" refuses the current configuration, so nothing was installed and "+from+" keeps running: "+err.Error())
 		return
 	}
 	if err := update.Install(s.update.exe, staged); err != nil {

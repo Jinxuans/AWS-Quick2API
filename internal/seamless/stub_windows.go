@@ -25,6 +25,7 @@ func (w *Worker) Send(string, any) error                   { return errUnsupport
 func (w *Worker) Released() error                          { return errUnsupported }
 func (w *Worker) Tails() <-chan Tail                       { return nil }
 func (w *Worker) RequestUpgrade() error                    { return errUnsupported }
+func (w *Worker) OnUpgradeFailed(func(string))             {}
 func (w *Worker) Close() error                             { return nil }
 
 // Supported reports whether this platform can run a master.

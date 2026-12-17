@@ -736,7 +736,16 @@ func (m *master) failNext(reason string) {
 	m.logf("new worker %d failed: %s", n.pid, reason)
 	if !h.handoffSent && !h.oldGone {
 		m.logf("the update did not start; worker %d keeps serving", h.old.pid)
+		// An update replaced the program file before asking for this handoff.
+		// Put the old one back, or the next start of the gateway runs the
+		// program that just failed.
+		if m.exeChanged() && m.rollBackExe() {
+			reason += "; the previous program is back in place"
+		}
 		m.abortHandoff()
+		// The worker that asked for the handoff cannot see why it never
+		// happened: without this it would go on reporting an update in progress.
+		_ = m.send(h.old, message{Type: msgUpgradeFailed, Err: reason})
 		return
 	}
 	h.failures++
@@ -746,13 +755,7 @@ func (m *master) failNext(reason string) {
 	}
 	if !h.rolledBack && m.exeChanged() {
 		h.rolledBack = true
-		if _, err := os.Stat(update.Previous(m.cfg.Exe)); err == nil {
-			if err := update.Rollback(m.cfg.Exe); err != nil {
-				m.logf("rolling back to the previous program failed: %v", err)
-			} else {
-				m.logf("rolled back to the previous program")
-			}
-		}
+		m.rollBackExe()
 	}
 	next, err := m.spawn()
 	if err != nil {
@@ -764,6 +767,20 @@ func (m *master) failNext(reason string) {
 	h.nextReady, h.takeSent, h.endSent, h.sent = false, false, false, 0
 	h.timer = m.readyTimer(h, next)
 	m.logf("replacement worker %d started", next.pid)
+}
+
+// rollBackExe puts the program an update kept as <name>.prev back in place and
+// reports whether it did. Without a kept program there is nothing to restore.
+func (m *master) rollBackExe() bool {
+	if _, err := os.Stat(update.Previous(m.cfg.Exe)); err != nil {
+		return false
+	}
+	if err := update.Rollback(m.cfg.Exe); err != nil {
+		m.logf("rolling back to the previous program failed: %v", err)
+		return false
+	}
+	m.logf("rolled back to the previous program")
+	return true
 }
 
 // giveUp stops everything: no worker can take over, so a supervisor must

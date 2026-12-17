@@ -36,6 +36,7 @@ const (
 	msgUpgrade    = "upgrade"     // worker -> master: start a handoff
 	msgUpgradeOK  = "upgrade_ok"  // master -> worker: the handoff started
 	msgUpgradeErr = "upgrade_err" // master -> worker: it did not, see Err
+	msgUpgradeFailed = "upgrade_failed" // master -> worker: the successor an upgrade started could not take over, see Err
 	msgBye        = "bye"         // worker -> master: the worker closes the control connection on purpose
 )
 

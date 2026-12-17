@@ -92,6 +92,7 @@ func fakeWorker() int {
 		return 2
 	}
 	ev("start")
+	w.OnUpgradeFailed(func(reason string) { ev("upgrade-failed %s", reason) })
 	switch mode {
 	case "exit-before-ready":
 		return 3
@@ -433,6 +434,75 @@ func TestNewWorkerFailingBeforeReadyLeavesOldServing(t *testing.T) {
 	h.dial().send("exit 5")
 	if code := h.waitExit(); code != 5 {
 		t.Fatalf("master exit code %d, want 5", code)
+	}
+}
+
+// The worker that asked for an upgrade must learn that its successor never
+// took over; otherwise it reports an update in progress for ever.
+func TestUpgradeFailureIsReportedToTheWorkerThatAsked(t *testing.T) {
+	h := startMaster(t, map[int]string{2: "exit-before-ready"})
+	h.waitEvent("g1 serving")
+	old := h.dial()
+	old.send("upgrade")
+	if l, err := old.readLine(10 * time.Second); err != nil || l != "ok" {
+		t.Fatalf("upgrade reply %q, %v", l, err)
+	}
+	// The program file was not replaced, so there is nothing to put back.
+	h.waitEvent("g1 upgrade-failed it exited with code 3")
+	if g := h.dial().gen(t); g != "g1" {
+		t.Fatalf("connection served by %s, want the old worker still serving", g)
+	}
+	// The failed attempt left the master ready for another one.
+	old.send("upgrade")
+	if l, err := old.readLine(10 * time.Second); err != nil || l != "ok" {
+		t.Fatalf("second upgrade reply %q, %v", l, err)
+	}
+	h.waitEvent("g3 serving")
+	h.dial().send("exit 0")
+	old.send("exit 0")
+	if code := h.waitExit(); code != 0 {
+		t.Fatalf("master exit code %d", code)
+	}
+}
+
+// An update puts the new program in place before it asks for the handoff. If
+// that program cannot start, the old file comes back, so a later restart of
+// the gateway does not run the program that just failed.
+func TestFailedUpgradeRestoresThePreviousProgram(t *testing.T) {
+	h := startMaster(t, map[int]string{2: "exit-before-ready"})
+	h.waitEvent("g1 serving")
+	orig, err := os.ReadFile(h.exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What update.Install leaves behind: the old program as <name>.prev and
+	// another file under the program's name. The trailing byte is ignored by
+	// the loader, so the new worker still starts, and exits as g2 is told to.
+	copyFile(t, h.exe, update.Previous(h.exe))
+	next := h.exe + ".new"
+	if err := os.WriteFile(next, append(append([]byte{}, orig...), 0), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, h.exe); err != nil {
+		t.Fatal(err)
+	}
+
+	old := h.dial()
+	old.send("upgrade")
+	if l, err := old.readLine(10 * time.Second); err != nil || l != "ok" {
+		t.Fatalf("upgrade reply %q, %v", l, err)
+	}
+	h.waitEvent("g1 upgrade-failed it exited with code 3; the previous program is back in place")
+	got, err := os.ReadFile(h.exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(orig) {
+		t.Fatalf("the program file is %d bytes, want the previous program's %d", len(got), len(orig))
+	}
+	old.send("exit 0")
+	if code := h.waitExit(); code != 0 {
+		t.Fatalf("master exit code %d", code)
 	}
 }
 

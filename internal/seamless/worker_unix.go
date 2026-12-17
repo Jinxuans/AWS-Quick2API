@@ -32,6 +32,9 @@ type Worker struct {
 
 	upgradeMu sync.Mutex // one RequestUpgrade at a time
 	upgrade   chan error // reply slot of the RequestUpgrade in flight
+	// onUpgradeFailed is told why a handoff this worker asked for never took
+	// place. Guarded by mu.
+	onUpgradeFailed func(reason string)
 
 	closeOnce sync.Once
 	closed    bool
@@ -185,6 +188,19 @@ func (w *Worker) RequestUpgrade() error {
 	}
 }
 
+// OnUpgradeFailed registers fn to run when the master reports that the
+// successor an upgrade started could not take over, so this worker, which
+// keeps serving, can stop reporting an update in progress. fn runs on the
+// control connection's reader and must not block.
+func (w *Worker) OnUpgradeFailed(fn func(reason string)) {
+	if w.initErr != nil {
+		return
+	}
+	w.mu.Lock()
+	w.onUpgradeFailed = fn
+	w.mu.Unlock()
+}
+
 // Close ends the control connection. It does not close the listeners: the
 // server owns them.
 func (w *Worker) Close() error {
@@ -245,6 +261,13 @@ func (w *Worker) dispatch(m message) {
 		w.mu.Unlock()
 	case msgTailsEnd:
 		w.tails.close()
+	case msgUpgradeFailed:
+		w.mu.Lock()
+		fn := w.onUpgradeFailed
+		w.mu.Unlock()
+		if fn != nil {
+			fn(m.Err)
+		}
 	case msgUpgradeOK, msgUpgradeErr:
 		w.mu.Lock()
 		reply := w.upgrade

@@ -103,6 +103,9 @@ func updateServer(t *testing.T, g *fakeGitHub, current string) (*Server, *http.C
 		t.Fatal(err)
 	}
 	srv.SetExecutable(exe)
+	// The fake program is text, not something to run: a test of the preflight
+	// installs its own.
+	srv.update.preflight = func(context.Context, string) error { return nil }
 	srv.update.newUpdater = func() (*update.Updater, error) {
 		return &update.Updater{
 			Repo: "o/r", APIBase: g.srv.URL, Client: g.srv.Client(), UserAgent: "test", GOOS: "linux", GOARCH: "amd64",

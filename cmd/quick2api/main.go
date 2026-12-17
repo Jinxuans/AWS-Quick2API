@@ -55,6 +55,33 @@ func watchSecondSignal(sigCh <-chan os.Signal) {
 	}()
 }
 
+// configFile is the config file a start reads: the -config value, or none when
+// the default file is simply absent (defaults and environment then apply).
+// An explicitly named file that is missing stays an error for Load to report.
+func configFile(path string, explicit bool) string {
+	if !explicit {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+	}
+	return path
+}
+
+// checkStartConfig does what a start does before it touches any data: load the
+// configuration and build the TLS settings. An update runs the downloaded
+// program with -check-config against the live configuration, so a version that
+// would refuse to start is found while the running one still serves.
+func checkStartConfig(path string, explicit bool) error {
+	cfg, err := config.Load(configFile(path, explicit))
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if _, err := cfg.TLSConfig(); err != nil {
+		return fmt.Errorf("TLS: %w", err)
+	}
+	return nil
+}
+
 func flagSet(name string) bool {
 	set := false
 	flag.Visit(func(f *flag.Flag) {
@@ -98,9 +125,10 @@ func main() {
 
 	configPath := flag.String("config", defaultConfigPath, "Path to YAML config file")
 	showVersion := flag.Bool("version", false, "Print the version and exit")
+	checkOnly := flag.Bool("check-config", false, "Load the configuration as a start would, print the first problem and exit (status 1 when this version would refuse it)")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n  quick2api smoke -base url -key key [-model quick-fast]\n  quick2api calibrate -key key [-base url] [-config path] [-samples paths]\n\nServer flags:\n"))
+		_, _ = out.Write([]byte("Usage:\n  quick2api [-config path]\n  quick2api -version\n  quick2api -check-config [-config path]\n  quick2api login [flags]\n  quick2api import-desktop [flags]\n  quick2api doctor [-config path] [-online]\n  quick2api smoke -base url -key key [-model quick-fast]\n  quick2api calibrate -key key [-base url] [-config path] [-samples paths]\n\nServer flags:\n"))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -108,16 +136,19 @@ func main() {
 		fmt.Println(buildinfo.Get())
 		return
 	}
+	if *checkOnly {
+		if err := checkStartConfig(*configPath, flagSet("config")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("config ok")
+		return
+	}
 	logBuf := telemetry.NewLogBuffer(1000)
 	log.SetOutput(io.MultiWriter(os.Stderr, logBuf))
 	log.Printf("[quick2api] %s", buildinfo.Get())
 
-	path := *configPath
-	if !flagSet("config") {
-		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
-			path = ""
-		}
-	}
+	path := configFile(*configPath, flagSet("config"))
 	cfg, err := config.Load(path)
 	if err != nil {
 		log.Fatalf("[quick2api] load config: %v", err)
@@ -390,6 +421,7 @@ func main() {
 	var handoff <-chan struct{}
 	if isWorker {
 		handler.SetSeamless(worker.RequestUpgrade)
+		worker.OnUpgradeFailed(handler.UpdateAborted)
 		if err := worker.Serving(); err != nil {
 			log.Printf("[quick2api] WARNING: seamless: %v", err)
 		}

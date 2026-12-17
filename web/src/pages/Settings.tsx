@@ -33,7 +33,7 @@ interface RetiredKey { key: string; note: string; env?: boolean }
 interface ConfigResult { applied?: string[]; restart?: string[] }
 interface UpdateInfo {
   current?: string; current_known?: boolean; platform?: string; repo?: string; latest?: string; available?: boolean;
-  has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; seamless?: boolean; error?: string; error_code?: string;
+  has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; apply_failure?: string; seamless?: boolean; error?: string; error_code?: string;
   notes?: string; url?: string; published_at?: string; checked_at?: number;
 }
 
@@ -434,6 +434,22 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
       } catch {
         /* the program is between versions; keep waiting */
       }
+      if (u.seamless) {
+        // The old version keeps serving while the new one starts. If the new one
+        // cannot, the old one is told and says why: waiting out the three
+        // minutes would only hide that.
+        try {
+          const info = await api<UpdateInfo>("/admin/update/check", { quiet: true });
+          if (info.apply_failure) {
+            setU(info);
+            setProgress(null);
+            toast(t("更新失败：{error}", { error: info.apply_failure }), "err");
+            return;
+          }
+        } catch {
+          /* the sign-in may not carry over to the new version; /healthz decides */
+        }
+      }
     }
     setProgress({ text: t("等了 3 分钟还没看到新版本。程序可能没有自动重启：请到服务器上确认进程是否在运行，必要时手动启动。"), tone: "warn" });
     onApplied();
@@ -464,6 +480,7 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
               </dd></>
             ) : null}
             {blocker && <><dt /><dd className="field-hint">{blocker}</dd></>}
+            {u.apply_failure && <><dt>{t("上次更新")}</dt><dd><Pill tone="warn">{t("没有成功")}</Pill> <span className="t-caption">{t("新版本没能启动，旧版本仍在服务：{reason}。详情见服务日志。", { reason: u.apply_failure })}</span></dd></>}
             {u.available && u.notes && <><dt>{t("更新内容")}</dt><dd><details><summary className="t-caption">{t("展开")}</summary><pre className="cb-text">{u.notes}</pre></details></dd></>}
             {progress && <><dt>{t("进度")}</dt><dd><Pill tone={progress.tone === "warn" ? "warn" : "info"}>{progress.text}</Pill></dd></>}
           </dl>
