@@ -147,14 +147,14 @@ func TestDataPathsSitInDataDir(t *testing.T) {
 	}
 	data := filepath.Join(filepath.Dir(path), "state")
 	for name, got := range map[string][2]string{
-		"data_dir":      {cfg.DataDir, data},
-		"accounts":      {cfg.AccountsDir, filepath.Join(data, "accounts")},
-		"request log":   {cfg.RequestLogDir, filepath.Join(data, "logs")},
+		"data_dir":        {cfg.DataDir, data},
+		"accounts":        {cfg.AccountsDir, filepath.Join(data, "accounts")},
+		"request log":     {cfg.RequestLogDir, filepath.Join(data, "logs")},
 		"request history": {cfg.RequestHistoryDir, filepath.Join(data, "requests")},
-		"key policies":  {cfg.APIKeyPolicyFile, filepath.Join(data, "api_key_policies.json")},
-		"generated key": {cfg.APIKeyFile, filepath.Join(data, "api_key.txt")},
-		"session state": {cfg.SessionStatePath(), filepath.Join(data, "session_state_127.0.0.1_18082.json")},
-		"usage state":   {cfg.UsageStatePath(), filepath.Join(data, "usage_state_127.0.0.1_18082.json")},
+		"key policies":    {cfg.APIKeyPolicyFile, filepath.Join(data, "api_key_policies.json")},
+		"generated key":   {cfg.APIKeyFile, filepath.Join(data, "api_key.txt")},
+		"session state":   {cfg.SessionStatePath(), filepath.Join(data, "session_state_127.0.0.1_18082.json")},
+		"usage state":     {cfg.UsageStatePath(), filepath.Join(data, "usage_state_127.0.0.1_18082.json")},
 	} {
 		if got[0] != got[1] {
 			t.Errorf("%s = %q, want %q", name, got[0], got[1])

@@ -110,10 +110,10 @@ type Config struct {
 	Debug          bool `yaml:"debug"`
 
 	// The files and directories the gateway keeps in DataDir, set by Parse.
-	AccountsDir      string `yaml:"-"`
-	APIKeyFile       string `yaml:"-"`
-	APIKeyPolicyFile string `yaml:"-"`
-	RequestLogDir    string `yaml:"-"`
+	AccountsDir       string `yaml:"-"`
+	APIKeyFile        string `yaml:"-"`
+	APIKeyPolicyFile  string `yaml:"-"`
+	RequestLogDir     string `yaml:"-"`
 	RequestHistoryDir string `yaml:"-"`
 
 	// Retired names the retired keys config.yaml still sets and the retired

@@ -284,6 +284,16 @@ export interface ServedModels {
   accounts: ServedAccountModel[];
 }
 
+/** One page of GET /admin/requests: the persistent request history, newest first. */
+export interface RequestsPage {
+  entries: RequestRecord[];
+  /** Pass back as `cursor` for the next older page; "" when there is nothing older. */
+  next_cursor: string;
+  retention_days: number;
+  /** The scan stopped at its per-request cap before the page filled; next_cursor continues from there. */
+  scan_limited: boolean;
+}
+
 export interface Metrics {
   started_at: number;
   /** When the statistics began: first start or last reset; they survive restarts. */

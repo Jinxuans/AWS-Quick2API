@@ -25,6 +25,7 @@ import (
 	"quick2api/internal/netproxy"
 	"quick2api/internal/quick"
 	"quick2api/internal/replycache"
+	"quick2api/internal/reqhistory"
 	"quick2api/internal/telemetry"
 	"quick2api/internal/tokens"
 	"quick2api/internal/webui"
@@ -47,9 +48,9 @@ type Server struct {
 	webLogins *webLogins                    // console sign-ins (oauth_admin.go)
 	sem       atomic.Pointer[chan struct{}] // max_concurrent_turns
 	mux       *http.ServeMux
-	convlog   *convlog.Logger // nil when conversation logging is off
+	convlog   *convlog.Logger   // nil when conversation logging is off
 	history   *reqhistory.Store // nil when the request history is off
-	probeURL  string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
+	probeURL  string            // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	// oauthBaseURL and oauthTenantBase point sign-in calls at mocks in tests.
 	oauthBaseURL    string
 	oauthTenantBase string

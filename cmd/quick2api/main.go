@@ -415,7 +415,7 @@ func main() {
 		workerHandoff{
 			worker: worker, store: store, manager: manager, handler: handler, requestLog: requestLog,
 			requestHistory: requestHistory,
-			dirLock: dirLock, servers: httpServers, listeners: listeners, conns: conns, serving: &wg,
+			dirLock:        dirLock, servers: httpServers, listeners: listeners, conns: conns, serving: &wg,
 			stopBackground: bgCancel, signals: sigCh,
 		}.run()
 		return

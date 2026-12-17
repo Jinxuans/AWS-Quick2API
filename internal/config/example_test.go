@@ -23,10 +23,10 @@ func TestExampleConfigParsesWithDefaults(t *testing.T) {
 	// The example deliberately differs here: the data paths are resolved
 	// against data_dir on load.
 	allowed := map[string]string{
-		"APIKeyFile":       "resolved into the data directory",
-		"APIKeyPolicyFile": "resolved into the data directory",
-		"AccountsDir":      "resolved into the data directory",
-		"RequestLogDir":    "resolved into the data directory",
+		"APIKeyFile":        "resolved into the data directory",
+		"APIKeyPolicyFile":  "resolved into the data directory",
+		"AccountsDir":       "resolved into the data directory",
+		"RequestLogDir":     "resolved into the data directory",
 		"RequestHistoryDir": "resolved into the data directory",
 	}
 

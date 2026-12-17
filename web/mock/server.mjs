@@ -390,6 +390,78 @@ function keyList() {
     return { id: k.id, masked: maskKey(k.full), limits: { ...(k.policy ? { policy: k.policy } : {}), usage: k.usage, ...(blocked ? { blocked } : {}) } };
   });
 }
+// GET /admin/requests: the persistent request history, ~400 records over ~10 days,
+// newest first, own seeded generator so the other mock data does not move. A new
+// record lands every 20 s so the newest page visibly grows. The cursor names the
+// last record returned ("<timestamp>:<id>"), so a page boundary stays exact when
+// records are added. A page scans at most HISTORY_SCAN records, then reports
+// scan_limited, like the gateway's per-request scan cap.
+const HISTORY_DAYS = 14;
+const HISTORY_SCAN = 150;
+const history = (() => {
+  let s = 20261218;
+  const r = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 2 ** 32;
+  };
+  const models = ["quick-smart(high)", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
+  const live = accounts.filter((a) => a.state === "available");
+  const out = [];
+  let ts = now() - 30;
+  for (let i = 0; i < 400; i++) {
+    const ok = r() > 0.12;
+    const lat = Math.floor(2000 + r() * 9000);
+    const sess = Math.floor(r() * 12);
+    out.push({
+      id: `chatcmpl-h${(1e12 + i * 104729).toString(36)}`, timestamp: ts, model: models[Math.floor(r() * models.length)], served_model: "claude-sonnet-4-5",
+      account_id: live[Math.floor(r() * Math.max(1, live.length))]?.id, stream: r() < 0.8, tool_calls: r() < 0.4 ? 2 : 0,
+      status: ok ? "ok" : "upstream_error", http_status: ok ? 200 : 502, latency_ms: lat, ttft_ms: Math.floor(lat * 0.3),
+      input_tokens: 2000 + Math.floor(r() * 3000), output_tokens: 300 + Math.floor(r() * 900), cache_read_tokens: 15000 + Math.floor(r() * 20000), cache_write_tokens: 800, total_tokens: 20000 + Math.floor(r() * 20000),
+      session_id: "sess-" + sess.toString(16).repeat(6), session_new: r() < 0.08, cached: r() < 0.03, warm: r() < 0.2,
+    });
+    ts -= Math.floor((10 * 86400 / 400) * (0.2 + r() * 1.6));
+  }
+  return out;
+})();
+let historySeq = 0;
+setInterval(() => {
+  const base = history[0];
+  history.unshift({ ...base, id: `chatcmpl-live${(historySeq++).toString(36)}`, timestamp: now(), status: "ok", http_status: 200, cached: false });
+}, 20000).unref();
+
+function historyPage(sp) {
+  const limit = Math.min(200, Math.max(1, Number(sp.get("limit")) || 50));
+  const model = sp.get("model") || "";
+  const status = sp.get("status") || "";
+  const session = sp.get("session") || "";
+  const text = (sp.get("q") || "").toLowerCase();
+  let at = 0;
+  const cursor = sp.get("cursor") || "";
+  if (cursor) {
+    const id = Buffer.from(cursor, "base64url").toString().split(":").slice(1).join(":");
+    const i = history.findIndex((x) => x.id === id);
+    if (i < 0) return null;
+    at = i + 1;
+  }
+  const entries = [];
+  let scanned = 0;
+  let last = null;
+  for (; at < history.length && entries.length < limit && scanned < HISTORY_SCAN; at++, scanned++) {
+    const x = history[at];
+    last = x;
+    const isOk = x.status === "ok" && (x.http_status === 0 || (x.http_status >= 200 && x.http_status < 300));
+    if (model && x.model !== model) continue;
+    if (status && (status === "ok") !== isOk) continue;
+    if (session && x.session_id !== session) continue;
+    if (text && ![x.id, x.account_id, x.session_id, x.model, x.served_model].some((f) => (f ?? "").toLowerCase().includes(text))) continue;
+    entries.push(x);
+  }
+  const more = at < history.length;
+  const scanLimited = more && entries.length < limit;
+  const next = more && last ? Buffer.from(`${last.timestamp}:${last.id}`).toString("base64url") : "";
+  return { entries, next_cursor: next, retention_days: HISTORY_DAYS, scan_limited: scanLimited };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
@@ -575,6 +647,13 @@ const server = http.createServer(async (req, res) => {
   if (p === "/admin/update/check") return json(res, 200, { current: "v1.10.3", current_known: true, latest: "v1.10.3", available: false, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
   if (p === "/admin/config/retired") return json(res, 200, { hash: "h2", applied: [], restart: [] });
   if (p === "/admin/playground/models") return json(res, 200, { data: [{ id: "quick-fast", max_reasoning_effort: "high" }, { id: "quick-balanced", max_reasoning_effort: "high" }, { id: "quick-smart", max_reasoning_effort: "max" }] });
+  if (p === "/admin/requests") {
+    if (req.method !== "GET") return fail(res, 405, "method_not_allowed", "GET only.");
+    const page = historyPage(url.searchParams);
+    if (!page) return fail(res, 400, "invalid_cursor", "Invalid cursor.");
+    await new Promise((r) => setTimeout(r, 120));
+    return json(res, 200, page);
+  }
   if (p === "/admin/requests/detail") {
     const id = url.searchParams.get("id") || "";
     const t = Date.now();

@@ -1,8 +1,8 @@
 // English for the Chinese keys used in this area. Keys are written as double-quoted
 // strings at the start of a line: src/lib/i18n.test.mjs reads them that way.
 const dict: Record<string, string> = {
-  "最新 {n} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。": "Latest requests: {n} (kept across restarts, cleared when statistics are reset). Click a row to see its timeline and session; click a session tag to show only that session's requests.",
-  "最新 {n} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。": "Latest requests: {n} (kept across restarts, cleared when statistics are reset). The request log is unavailable, so timelines and session history can't be shown.",
+  "已加载 {n} 条请求，历史保留 {days} 天（重置统计不影响）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。": "{n} requests loaded; history is kept for {days} days (resetting statistics does not affect it). Click a row to see its timeline and session; click a session tag to show only that session's requests.",
+  "已加载 {n} 条请求，历史保留 {days} 天（重置统计不影响）。请求日志不可用，所以无法查看处理过程和会话记录。": "{n} requests loaded; history is kept for {days} days (resetting statistics does not affect it). The request log is unavailable, so timelines and session history can't be shown.",
   "请求记录": "Requests",
   "搜索请求 ID、账号、会话、模型": "Search request ID, account, session, model",
   "搜索请求": "Search requests",
@@ -14,7 +14,10 @@ const dict: Record<string, string> = {
   "尝试成功": "OK",
   "会话": "Session",
   "取消会话筛选": "Clear session filter",
-  "{shown} / {total} 条": "{shown} / {total}",
+  "加载更早的请求": "Load older requests",
+  "继续搜索": "Keep searching",
+  "本次扫描已到上限，更早的记录里可能还有匹配项。": "This scan hit its limit; older records may still match.",
+  "已到最早的记录": "No older requests",
   "无匹配的请求记录": "No matching requests",
   "还没有请求": "No requests yet",
   "新": "new",
