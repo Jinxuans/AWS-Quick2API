@@ -188,6 +188,11 @@ type conversation struct {
 	clientNamesOf *toolRegistry
 	// registered is read by close() from any goroutine.
 	registered atomic.Bool
+	// deviceCreated is set once the Quick connection came up: Quick creates
+	// a device record for this conversation's outpost even when the client
+	// sent no tools and putOutpost was never called, so shutdown removes it
+	// too.
+	deviceCreated atomic.Bool
 	// registeredTools fingerprints the capability last accepted by putOutpost.
 	registeredTools string
 	current         string
@@ -438,6 +443,9 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		conv.closeKeep("handshake_failed")
 		return nil, err
 	}
+	// The connected conversation now has a device record in Quick even when
+	// this client has no tools to register.
+	conv.deviceCreated.Store(true)
 	if err := conv.register(ctx); err != nil {
 		conv.closeKeep("register_failed")
 		return nil, err
@@ -993,7 +1001,7 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 			return
 		}
 		c.mgr.cleanup.Go(drop)
-		if c.registered.Load() {
+		if c.registered.Load() || c.deviceCreated.Load() {
 			c.mgr.cleanup.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -1116,15 +1124,23 @@ func operationStatus(raw json.RawMessage) int {
 // brief gateway hiccup does not fail both attempts.
 const unregisterRetryDelay = 250 * time.Millisecond
 
-// unregister removes the temporary device. Removal is idempotent and touches
-// only this conversation's own outpost ID, so one retry is safe; ctx bounds
-// both attempts and the wait between them.
+// unregister removes the conversation's device record, including the one
+// Quick creates by itself for a toolless conversation. Removal is idempotent
+// (an already removed record answers 404) and touches only this
+// conversation's own outpost ID, so one retry is safe; ctx bounds both
+// attempts and the wait between them.
 func (c *conversation) unregister(ctx context.Context) {
-	if !c.registered.Load() {
+	if !c.registered.Load() && !c.deviceCreated.Load() {
 		return
 	}
 	remove := func() error {
 		_, err := c.api(ctx, "unregisterOutpost", map[string]any{"outpostId": c.outpost})
+		if err != nil {
+			var refused *refusedError
+			if errors.As(err, &refused) && refused.status == http.StatusNotFound {
+				return nil
+			}
+		}
 		return err
 	}
 	err := remove()

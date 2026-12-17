@@ -503,3 +503,20 @@
 3. **已做：** 按账号统计首轮落空率并降权（`preload_demote_sec`，默认半衰期 1 小时，`< 0` 关闭），代码在 `internal/auth/store.go`（`NotePreload`、`preloadFactor`）。账号的权重乘以「没落空比例」的平方（先验 4 次已确认），下限 5%：1 次落空约降到 64%，连续 10 次约降到 8%。没在线上跑过，也没量过它对整体失败率的影响，只验证了权重的计算、衰减和按账号计数。它只能少往坏账号派新对话，不能让坏账号变好。
 4. 在更多账号上做同样的清理对照，包括 social 类，并按每小时观察清理后的失败率是否回升。
 5. 如果清理后仍有账号失败，装技能是在 Quick 一侧发生的，网关无法修，只能换账号。
+
+## 20. 2026-12-18 注销验证（E17）与代码修复
+
+在一个 0 条设备记录、月额度 0/600、会话额度 0/100 的清洁账号（jaunt）上用私有 `Manager` 和 `Turn` 做了最小验证（只用账号副本里的访问令牌，不刷新、不写回）：
+
+| 场景 | 结果 |
+| :--- | :--- |
+| 只 `dialConversation`（连上、不发 turn） | 连接即出现 1 条空记录（名字等于 outpostId，无能力，`ONLINE`） |
+| 无工具 turn，在线调 `unregisterOutpost`，关闭 socket 后再查 | 在线注销返回 ok、记录立即消失，关闭后不再出现 |
+| 无工具 turn，先 `Manager.Close` 关闭 socket | 记录仍存在（`OFFLINE`）；随后离线注销成功，3 秒后仍未出现 |
+| 带 1 个工具 turn，等 `Manager.Close` 走网关原有 shutdown 注销 | 关闭后记录已消失，无残留 |
+
+结论：
+
+- §18 的假设（注销时 socket 还连着，断开后 Quick 又把记录写回离线）在这个账号上没有复现：在线注销、关闭后注销、网关 shutdown 注销都生效且不复活。注销时机不需要改。
+- 无工具会话在连接建立时 Quick 就会自动建空记录；网关原来只对 `registered`（调用过 `putOutpost`）的会话注销，因此无工具会话的空记录不会删。
+- 修复：`conversation.deviceCreated` 在 `waitConnected` 后置位，`shutdown`/`unregister` 对 `registered || deviceCreated` 的会话都注销；`unregisterOutpost` 返回 404 视为已删除（幂等），不再重试或记失败日志。测试在 `internal/quick/outposts_close_test.go`。

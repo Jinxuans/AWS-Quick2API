@@ -67,6 +67,9 @@ type mockGateway struct {
 	// operation status inside.
 	putStatus       int
 	refuseInnerPuts int
+	// unregisterStatus answers the next unregisterOutpost with that HTTP
+	// status instead of removing the record.
+	unregisterStatus int
 
 	// devices are the account's device records as listOutposts answers
 	// them; unregisterOutpost removes one and notes its id in
@@ -304,6 +307,8 @@ func newMockGateway(t *testing.T) *mockGateway {
 			removal, _ := envelope.EventBody["unregisterOutpost"].(map[string]any)
 			id, _ := removal["outpostId"].(string)
 			switch {
+			case g.unregisterStatus != 0:
+				refused, g.unregisterStatus = g.unregisterStatus, 0
 			case g.failUnregisters > 0:
 				g.failUnregisters--
 				lost = true
