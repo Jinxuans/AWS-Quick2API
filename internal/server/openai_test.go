@@ -70,11 +70,25 @@ func newAccountsDir(t *testing.T, envelope string) string {
 func TestServerAuthModelsAndHealth(t *testing.T) {
 	srv := newTestServer(t)
 
-	// /healthz requires no auth and returns no secrets.
+	// /healthz requires no auth; a remote anonymous caller learns only the status.
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if w.Code != http.StatusOK || w.Header().Get("X-Service") != "quick2api" || !strings.Contains(w.Body.String(), `"enabled_accounts":1`) {
-		t.Fatalf("unexpected /healthz: %d hdr=%q %s", w.Code, w.Header().Get("X-Service"), w.Body.String())
+	if w.Code != http.StatusOK || w.Header().Get("X-Service") != "quick2api" || w.Body.String() != `{"service":"quick2api","status":"ok"}`+"\n" {
+		t.Fatalf("unexpected anonymous /healthz: %d hdr=%q %s", w.Code, w.Header().Get("X-Service"), w.Body.String())
+	}
+	// A health check on this machine gets the detail; one a local proxy forwarded does not.
+	local := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	local.RemoteAddr = "127.0.0.1:40000"
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, local)
+	if !strings.Contains(w.Body.String(), `"enabled_accounts":1`) {
+		t.Fatalf("loopback /healthz lacks detail: %s", w.Body.String())
+	}
+	local.Header.Set("X-Forwarded-For", "203.0.113.9")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, local)
+	if strings.Contains(w.Body.String(), "enabled_accounts") || strings.Contains(w.Body.String(), "version") {
+		t.Fatalf("forwarded /healthz leaks detail: %s", w.Body.String())
 	}
 
 	// /v1/models without key -> 401.

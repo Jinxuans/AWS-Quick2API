@@ -137,22 +137,18 @@ func TestSetFieldsOnTheExampleConfigTouchesNothingElse(t *testing.T) {
 	}
 	before := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
 	after := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
-	// api_keys shrinks from two lines to one; nothing else moves.
-	if len(after) != len(before)-1 {
+	// The example already ships api_keys: [], so setting it empty moves
+	// nothing, and no line may be added or removed.
+	if len(after) != len(before) {
 		t.Fatalf("line count %d -> %d", len(before), len(after))
 	}
 	var changed []string
-	for i, j := 0, 0; i < len(before); i, j = i+1, j+1 {
-		if before[i] == "api_keys:" {
-			changed = append(changed, after[j])
-			i++ // the list item the flow form replaced
-			continue
-		}
-		if before[i] != after[j] {
-			changed = append(changed, after[j])
+	for i := range before {
+		if before[i] != after[i] {
+			changed = append(changed, after[i])
 		}
 	}
-	want := []string{"api_keys: []", `proxy_url: socks5h://127.0.0.1:1080`, "log_retention_days: 7"}
+	want := []string{`proxy_url: socks5h://127.0.0.1:1080`, "log_retention_days: 7"}
 	if strings.Join(changed, "|") != strings.Join(want, "|") {
 		t.Fatalf("changed lines = %q, want %q", changed, want)
 	}

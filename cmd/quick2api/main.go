@@ -200,6 +200,16 @@ func main() {
 	default:
 		log.Printf("[quick2api] /v1 auth: %d configured API key(s)", len(cfg.APIKeys))
 	}
+	for _, list := range []struct {
+		name string
+		keys []string
+	}{{"api_keys", cfg.APIKeys}, {"admin_api_keys", cfg.AdminAPIKeys}} {
+		for i, k := range list.keys {
+			if len(k) < config.MinKeyLength {
+				log.Printf("[quick2api] WARNING: %s[%d] is only %d characters; anyone who can reach the port can guess it. Use a long random key (e.g. openssl rand -hex 24)", list.name, i, len(k))
+			}
+		}
+	}
 	if len(cfg.AdminAPIKeys) > 0 {
 		log.Printf("[quick2api] /admin auth: console session or %d admin API key(s)", len(cfg.AdminAPIKeys))
 	} else {

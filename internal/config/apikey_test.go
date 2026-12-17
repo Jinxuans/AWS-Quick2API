@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -65,6 +66,27 @@ func TestEnsureAPIKeyConfiguredKeysWin(t *testing.T) {
 	blank.APIKeys = []string{""}
 	if _, generated, err := blank.EnsureAPIKey(); err != nil || !generated {
 		t.Fatalf("blank api_keys must fall back to the key file: generated=%v err=%v", generated, err)
+	}
+}
+
+// A template's stand-in key is refused; a real one, however odd, is not.
+func TestParseRefusesPlaceholderKeys(t *testing.T) {
+	for _, k := range []string{"sk-replace-with-your-key", "sk-REPLACE-me", "change-me", "changeme", "your-api-key", "YOUR_KEY", "<your-key>", "xxxx", "sk-xxxxxxxx", "****"} {
+		for _, field := range []string{"api_keys", "admin_api_keys"} {
+			_, err := Parse([]byte(field+": ["+strconv.Quote(k)+"]\n"), "test")
+			if err == nil || !strings.Contains(err.Error(), field) {
+				t.Errorf("%s %q: err = %v", field, k, err)
+			}
+		}
+	}
+	for _, k := range []string{"sk-q2a-0123456789abcdef0123456789abcdef0123456789abcdef", "123456", "sk-a", "s3cret-team-key-9f2a"} {
+		if _, err := Parse([]byte("api_keys: ["+strconv.Quote(k)+"]\n"), "test"); err != nil {
+			t.Errorf("%q refused: %v", k, err)
+		}
+	}
+	t.Setenv("QUICK2API_API_KEYS", "sk-replace-with-your-key")
+	if _, err := Parse(nil, "env"); err == nil {
+		t.Error("placeholder from the environment accepted")
 	}
 }
 

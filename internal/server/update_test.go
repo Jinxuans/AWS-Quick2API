@@ -447,9 +447,8 @@ func TestUpdateWaitsForRequestsInFlightAndTurnsNewOnesAway(t *testing.T) {
 			t.Errorf("%s while draining: %d %s", path, w.Code, w.Body.String())
 		}
 	}
-	// What is not the API keeps answering: the console polls it to see the new version.
-	if w := httptest.NewRecorder(); true {
-		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	// What is not the API keeps answering: the signed-in console polls it to see the new version.
+	if w := updAdmin(srv, cookie, http.MethodGet, "/healthz", ""); true {
 		if w.Code == http.StatusServiceUnavailable && errorCode(w.Body.String()) == "server_restarting" {
 			t.Fatal("/healthz must keep answering while draining")
 		}
@@ -539,7 +538,9 @@ func TestHealthAndStatusReportTheVersion(t *testing.T) {
 	srv := newTestServer(t)
 
 	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	probe := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	probe.RemoteAddr = "127.0.0.1:40000" // the container's own health check
+	srv.ServeHTTP(w, probe)
 	var health map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &health)
 	if health["version"] != "v3.2.1" {

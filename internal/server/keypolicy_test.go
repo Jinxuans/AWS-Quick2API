@@ -155,7 +155,7 @@ func TestLogExportAndHealth(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"upstream"`
 	}
-	h := serve(t, srv, http.MethodGet, "/healthz", "", "", nil)
+	h := serve(t, srv, http.MethodGet, "/healthz", "sk-test-admin", "", nil)
 	if err := json.Unmarshal(h.Body.Bytes(), &health); err != nil || health.Upstream.Status != "idle" {
 		t.Fatalf("healthz: %s", h.Body.String())
 	}

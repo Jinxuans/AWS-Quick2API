@@ -78,8 +78,27 @@ func (s *Server) FlushKeyPolicies() error {
 // (serveCompletion), so a request refused as invalid or for its model is not.
 func (s *Server) withKeyAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		addr := s.clientIP(r)
+		now := time.Now()
+		if locked, secs := s.keyFails.blocked(addr, now); locked {
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			const message = "Too many requests with an invalid API key from this address; try again later."
+			if anthropicRoute(r) {
+				writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", message)
+				return
+			}
+			writeOpenAIError(w, http.StatusTooManyRequests, "too_many_auth_failures", "rate_limit_error", message)
+			return
+		}
 		key := requestAPIKey(r)
 		if !keyListed(key, s.conf().APIKeys) {
+			if s.keyFails.fail(addr, now) {
+				hint := ""
+				if ip, ok := remoteAddrIP(addr); ok && (ip.IsLoopback() || ip.IsPrivate()) {
+					hint = "; if this is your reverse proxy, list it in trusted_proxies so each client is counted on its own"
+				}
+				log.Printf("[auth] %s locked out of /v1 for %s after %d invalid API keys%s", addr, keyAuthWindow, keyAuthMaxFailures, hint)
+			}
 			if anthropicRoute(r) {
 				writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "Invalid or missing API key.")
 				return

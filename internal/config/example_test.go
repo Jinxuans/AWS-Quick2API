@@ -20,10 +20,9 @@ func TestExampleConfigParsesWithDefaults(t *testing.T) {
 		t.Fatalf("config.example.yaml does not parse: %v", err)
 	}
 
-	// The example deliberately differs here: a placeholder key shows where to
-	// put one, and the data paths are resolved against data_dir on load.
+	// The example deliberately differs here: the data paths are resolved
+	// against data_dir on load.
 	allowed := map[string]string{
-		"APIKeys":          "the example carries an sk-replace-with-your-key placeholder",
 		"APIKeyFile":       "resolved into the data directory",
 		"APIKeyPolicyFile": "resolved into the data directory",
 		"AccountsDir":      "resolved into the data directory",

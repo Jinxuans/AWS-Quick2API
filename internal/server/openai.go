@@ -42,6 +42,8 @@ type Server struct {
 	keys      *apikeys.Store          // inference key limits and usage
 	logs      *telemetry.LogBuffer
 	adminAuth *adminAuthManager
+	// keyFails locks out addresses that keep presenting invalid /v1 keys.
+	keyFails  *keyAuthThrottle
 	webLogins *webLogins                    // console sign-ins (oauth_admin.go)
 	sem       atomic.Pointer[chan struct{}] // max_concurrent_turns
 	mux       *http.ServeMux
@@ -117,6 +119,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		keys:        apikeys.NewMemory(),
 		logs:        telemetry.NewLogBuffer(1000),
 		adminAuth:   newAdminAuthManager(config.AdminUsername, adminPass),
+		keyFails:    newKeyAuthThrottle(),
 		webLogins:   newWebLogins(),
 		mux:         http.NewServeMux(),
 		probeURL:    "https://api.ipify.org?format=json",
@@ -359,6 +362,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		label = "degraded"
 	}
 	w.Header().Set("X-Service", serviceName)
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.healthDetailAllowed(r) {
+		// Anyone can reach /healthz; the version, the pool size and the
+		// upstream error rate are for the operator.
+		writeJSON(w, status, map[string]any{"status": label, "service": serviceName})
+		return
+	}
 	writeJSON(w, status, map[string]any{
 		"status":             label,
 		"version":            buildinfo.Get().Version,
@@ -368,6 +378,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"active_sessions":    s.manager.Sessions(),
 		"upstream":           upstream,
 	})
+}
+
+// healthDetailAllowed admits the operator to the full /healthz answer: a
+// console session, an admin API key, or a caller on this machine that came
+// straight in (a container health check). A request a local reverse proxy
+// forwarded carries a forwarding header and is not taken for local.
+func (s *Server) healthDetailAllowed(r *http.Request) bool {
+	if s.isAdminSession(r) || s.hasAdminAPIKey(r) {
+		return true
+	}
+	peer, ok := remoteAddrIP(r.RemoteAddr)
+	if !ok || !peer.IsLoopback() {
+		return false
+	}
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", s.conf().ClientIPHeader} {
+		if h != "" && r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"quick2api/internal/tempfiles"
@@ -60,6 +61,22 @@ func (c *Config) EnsureAPIKey() (key string, generated bool, err error) {
 	c.APIKeys = []string{key}
 	return key, generated, nil
 }
+
+// placeholderKeyRe matches the stand-ins documentation and templates use for
+// a key. Such a key is public; a gateway guarded by one is open.
+var placeholderKeyRe = regexp.MustCompile(`(?i)replace|change-?me|your[-_ ]?(api[-_ ]?)?key|^<.*>$|^[x*]+$|^sk-[x*]+$`)
+
+// PlaceholderKey reports whether k looks like a template's stand-in rather
+// than a secret.
+func PlaceholderKey(k string) bool {
+	k = strings.TrimSpace(k)
+	return k != "" && placeholderKeyRe.MatchString(k)
+}
+
+// MinKeyLength is the length below which a configured key is reported as
+// weak at startup. Such keys still work: a short key is the operator's
+// choice, a placeholder is a mistake.
+const MinKeyLength = 16
 
 // NewAPIKey generates a random key with the gateway's prefix.
 func NewAPIKey() (string, error) {
