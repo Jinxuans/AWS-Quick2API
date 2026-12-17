@@ -6,13 +6,14 @@ colors:
   prussian-blue-hover: "#15507f"
   prussian-blue-night: "#5fa8de"
   prussian-fill-night: "#1d5f8f"
-  parchment-page: "#efece5"
-  parchment-card: "#fbfaf6"
-  parchment-sidebar: "#e8e5dd"
+  page: "#fafaf9"
+  card: "#ffffff"
+  sidebar: "#ffffff"
   ink: "#16161a"
   ink-secondary: "#4d4c52"
   ink-tertiary: "#5f5e66"
-  rule: "#e0dcd2"
+  rule: "#e7e5e4"
+  rule-strong: "#d6d3d1"
   night-page: "#151412"
   night-card: "#16171b"
   night-sidebar: "#0a0b0d"
@@ -71,17 +72,17 @@ components:
   button-primary-hover:
     backgroundColor: "{colors.prussian-blue-hover}"
   button-secondary:
-    backgroundColor: "{colors.parchment-card}"
+    backgroundColor: "{colors.card}"
     textColor: "{colors.ink}"
     rounded: "{rounded.control}"
     height: "34px"
     padding: "0 14px"
   card:
-    backgroundColor: "{colors.parchment-card}"
+    backgroundColor: "{colors.card}"
     rounded: "{rounded.card}"
     padding: "16px"
   input:
-    backgroundColor: "{colors.parchment-card}"
+    backgroundColor: "{colors.card}"
     textColor: "{colors.ink}"
     rounded: "{rounded.control}"
     height: "34px"
@@ -94,13 +95,13 @@ components:
 
 **Creative North Star: "The Ledger Desk"**
 
-The console is a working surface for one operator looking after hundreds of accounts. It borrows the look of the Cli-Proxy-API Management Center the owner pinned: a parchment page, Prussian-blue ink, a left rail, white-paper cards with a hairline border. Nothing on it exists to be admired; everything is a place to read a number, find the account that is wrong, and act on it. The one distinctive object is the pool bar: a single strip in which every account is counted by state, each segment as wide as its real count, each one a filter.
+The console is a working surface for one operator looking after hundreds of accounts. It borrows the look of the Cli-Proxy-API Management Center the owner pinned: a near-white page, Prussian-blue ink, a white left rail, white cards with a hairline border. Nothing on it exists to be admired; everything is a place to read a number, find the account that is wrong, and act on it. The one distinctive object is the pool bar: a single strip in which every account is counted by state, each segment as wide as its real count, each one a filter.
 
 Density is high but ordered. Tables carry the pool, cards group the rest, and fixed spacing rhythm (4 / 8 / 16 / 24) keeps hundreds of rows legible. Colour is spent only where it means something: the accent marks selection and the primary action, and the state palette marks account state. Everything else is paper and ink.
 
 **Key Characteristics:**
 - Operate-mode product UI: standard navigation, tables, forms; familiar before inventive.
-- Two themes, equal citizens: parchment light and ink dark, same structure, same tokens.
+- Two themes, equal citizens: neutral light and ink dark, same structure, same tokens.
 - One accent (Prussian blue) for action and selection; semantic colours only for state.
 - Every state carries a text label as well as a colour.
 - Chinese-first copy; CJK-capable system font stack, no webfonts (the CSP is `default-src 'self'`).
@@ -113,9 +114,9 @@ A restrained palette: tinted neutrals, one accent, a fixed set of account-state 
 - **Prussian Blue** (#0e3f66): primary buttons, the active nav item, focus rings, links, selection tint, meters at normal usage. In the dark theme text and rings lift to **Night Prussian** (#5fa8de) while fills stay a deep **#1d5f8f** with near-white text.
 
 ### Neutral
-- **Parchment Page** (#efece5): the page ground. **Parchment Card** (#fbfaf6): cards, inputs, table bodies. **Parchment Sidebar** (#e8e5dd): the rail, one step darker than the page.
+- **Page** (#fafaf9): the page ground, a barely warm off-white. **Card** (#ffffff): cards, inputs, table bodies. **Sidebar** (#ffffff): the rail, separated from the page by a right-hand rule rather than a darker fill; its active item takes an 8% tint of Prussian Blue. **Wash** (#f6f6f4 secondary card, #f1f1ef hover, #eeeeec muted fill): quiet fills for hover, tags and segmented controls.
 - **Ink** (#16161a), **Ink Secondary** (#4d4c52), **Ink Tertiary** (#5f5e66): text in three weights; tertiary is the quietest colour allowed for readable text (4.5:1 on every surface).
-- **Rule** (#e0dcd2): the hairline between and around surfaces.
+- **Rule** (#e7e5e4): the hairline between and around surfaces; **Rule Strong** (#d6d3d1) outlines inputs and floating panels.
 - Dark theme: **Night Page** (#151412), **Night Card** (#16171b), **Night Sidebar** (#0a0b0d), **Night Ink** (#eeeef2).
 
 ### Account states
@@ -167,7 +168,7 @@ Flat by default: surfaces are separated by a 1px border and tonal steps (sidebar
 ### Buttons
 - **Shape:** 34px tall (28px small), 8px radius, 13px / 500 label.
 - **Primary:** Prussian-blue fill, white text; one per view.
-- **Secondary:** parchment card fill, 1px border, ink text. **Ghost:** transparent, hover tint. **Danger / danger-ghost:** red fill / red text, used for deletions.
+- **Secondary:** white card fill, 1px border, ink text. **Ghost:** transparent, hover tint. **Danger / danger-ghost:** red fill / red text, used for deletions.
 - **States:** hover shifts fill; pressed scales to 0.98; disabled drops to 50% and the not-allowed cursor; loading swaps the icon for a spinner and disables the button.
 
 ### Pool bar

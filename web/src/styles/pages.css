@@ -67,7 +67,7 @@ button.legend-item:hover { background: var(--hover); }
 /* chart */
 .chart-wrap { position: relative; padding: 0 12px 12px; min-height: 120px; }
 .chart { width: 100%; height: auto; display: block; }
-.chart-axis { font-size: 10px; fill: var(--text-3); font-family: var(--mono); }
+.chart-axis { font-size: 11px; fill: var(--text-3); font-family: var(--mono); }
 .chart-tip {
   position: absolute; z-index: 5; pointer-events: none; display: flex; flex-direction: column; gap: 2px;
   padding: 8px 10px; border-radius: var(--radius); background: var(--floating); border: 1px solid var(--border-2);

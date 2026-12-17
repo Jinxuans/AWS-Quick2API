@@ -20,7 +20,7 @@
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .nav-link:hover { background: var(--hover); color: var(--text); }
-.nav-link.active { background: var(--card); color: var(--primary); box-shadow: 0 0 0 1px var(--border); }
+.nav-link.active { background: var(--primary-8); color: var(--primary); font-weight: 600; }
 .nav-label { flex: 1; min-width: 0; }
 .nav-badge {
   font-family: var(--mono); font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 999px;

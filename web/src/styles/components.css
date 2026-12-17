@@ -58,7 +58,7 @@
 
 .tag {
   display: inline-block; padding: 0 6px; border-radius: 4px;
-  font-size: 11px; line-height: 18px; color: var(--text-2); background: var(--muted-bg);
+  font-size: 12px; line-height: 18px; color: var(--text-2); background: var(--muted-bg);
   font-family: var(--mono);
 }
 
@@ -66,9 +66,9 @@
 .tag-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
 .tag-chip {
   padding: 0 6px; border: 0; border-radius: 4px; cursor: pointer;
-  font: inherit; font-size: 11px; line-height: 18px; color: var(--text-2); background: var(--muted-bg);
+  font: inherit; font-size: 12px; line-height: 18px; color: var(--text-2); background: var(--muted-bg);
 }
-.tag-chip:hover { color: var(--text-1); }
+.tag-chip:hover { color: var(--text); }
 .tag-chip:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 
 /* ───── meters ───── */
@@ -254,5 +254,27 @@ dialog.drawer[open] { animation: drawer-in 240ms var(--ease); }
 .alert-detail { opacity: 0.9; margin-left: 8px; }
 .alert .btn-ghost { color: inherit; }
 .alert .btn-ghost:hover:not(:disabled) { background: color-mix(in srgb, currentColor 12%, transparent); color: inherit; }
-.alerts-more { appearance: none; align-self: flex-start; border: 0; background: none; padding: 5px 8px; margin-left: -8px; font-size: 12px; color: var(--text-2); text-decoration: underline; text-underline-offset: 3px; }
-.alerts-more:hover { color: var(--text); }
+/* several alerts fold into one summary row; the list opens beneath it */
+.alerts-folded { gap: 0; border: 1px solid transparent; border-radius: var(--radius); }
+.alerts-folded.alert-critical { background: var(--danger-bg); border-color: color-mix(in srgb, var(--danger) 28%, transparent); color: var(--danger-text); }
+.alerts-folded.alert-warning { background: var(--warning-bg); border-color: color-mix(in srgb, var(--warning) 28%, transparent); color: var(--warning-text); }
+.alerts-folded.alert-info { background: var(--info-bg); border-color: var(--border); color: var(--text-2); }
+.alerts-summary {
+  appearance: none; border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; text-align: left;
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 8px 14px; border-radius: var(--radius); cursor: pointer;
+}
+.alerts-summary:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+.alerts-summary:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.alerts-summary svg { flex: none; }
+.alerts-count { font-weight: 600; flex: none; }
+.alerts-lead { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.9; }
+.alerts-folded.open .alerts-count { flex: 1; }
+.alerts-chev { margin-left: auto; transition: transform var(--dur-fast) var(--ease); }
+.alerts-folded.open .alerts-chev { transform: rotate(180deg); }
+.alerts-list { display: flex; flex-direction: column; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
+.alerts-list .alert { border: 0; border-radius: 0; background: transparent; }
+.alerts-list .alert + .alert { border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.alerts-list .alert-info { color: var(--text-2); }
+.alerts-list .alert-critical { color: var(--danger-text); }
+.alerts-list .alert-warning { color: var(--warning-text); }
+.alerts-list .alert:last-child { border-radius: 0 0 var(--radius) var(--radius); }

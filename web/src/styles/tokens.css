@@ -1,16 +1,15 @@
-/* Design tokens. Palette follows the Cli-Proxy-API Management Center the owner
-   pinned: paper ground, Prussian-blue accent, ink dark theme. */
+/* Design tokens. Palette: neutral stone surfaces, Prussian-blue accent, ink dark theme. */
 
 :root {
   color-scheme: light;
 
-  /* Surfaces, darkest to lightest: sidebar < page < card < floating */
-  --bg: #efece5;
-  --card: #fbfaf6;
-  --card-2: #f5f3ee;
-  --sidebar: #e8e5dd;
-  --hover: #e3dfd6;
-  --muted-bg: #e9e6de;
+  /* Surfaces: page ground, white cards and sidebar divided by hairlines; floating is the lightest */
+  --bg: #fafaf9;
+  --card: #ffffff;
+  --card-2: #f6f6f4;
+  --sidebar: #ffffff;
+  --hover: #f1f1ef;
+  --muted-bg: #eeeeec;
   --floating: #ffffff;
   --scrim: rgb(22 22 26 / 0.38);
 
@@ -19,9 +18,9 @@
   --text-3: #5f5e66;
   --text-4: #a09ea4;
 
-  --border: #e0dcd2;
-  --border-2: #cdc8bc;
-  --border-3: #bdb7aa;
+  --border: #e7e5e4;
+  --border-2: #d6d3d1;
+  --border-3: #b8b4b0;
 
   /* Accent: --primary for text, rings and selection, --solid for fills */
   --primary: #0e3f66;

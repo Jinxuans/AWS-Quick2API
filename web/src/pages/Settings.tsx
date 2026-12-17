@@ -613,8 +613,10 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
       await new Promise((r) => setTimeout(r, 2000));
       try {
         // /healthz needs no session, so it still answers after the restart dropped the sign-in.
+        // It names the version only to a signed-in caller: an answer without one means the
+        // session did not survive, which only the new process can tell us.
         const data = await (await fetch("/healthz", { cache: "no-store" })).json();
-        if (data?.version === u.latest) {
+        if (data?.version === u.latest || (data?.status && data.version === undefined)) {
           setProgress({ text: `已更新到 ${u.latest}，页面即将刷新。`, tone: "info" });
           setTimeout(() => location.reload(), 1200);
           return;
