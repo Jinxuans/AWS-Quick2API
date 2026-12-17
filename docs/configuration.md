@@ -34,7 +34,7 @@
 | `affinity_wait_min_tokens` | `int` | `50000` | 估算的历史长度（token，按字节除以 4 估算，图片每张按 1600）不少于这个数，才值得为休眠会话等连接，见 `affinity_wait_sec`。50000 token 的导入按上面的实测折算约 3 角钱、6–8 秒；再短的历史，导入比等待划算。保存即生效。 |
 | `billing_mode` | `string` | `"upstream"` | 计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：`upstream` 用 Quick 上游报的用量；`local` 用网关自己数的客户端请求，见 [计费、网关与指标](billing-and-gateways.md#建议设置与计量) 里的「计费方式」。单个 Key 可在「Key 限制」里另设，覆盖这里的值。统计页的上游用量和成本两种方式下都不变。保存即生效。 |
 | `log_retention_days` | `int` | `14` | 会话日志（请求元数据，不含正文）最后一次写入后保留的天数；设为 `< 0` 永久保留。保存即生效。 |
-| `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。正文保留 3 天，`log_retention_days` 更短时随它；见下文[「对话正文记录」](#对话正文记录)。 |
+| `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。正文保留 3 天，`log_retention_days` 更短时随它；**只能在 `config.yaml` 或环境变量里改，控制台设置页不显示也不能改**；见下文[「对话正文记录」](#对话正文记录)。 |
 | `alert_webhook_url` | `string` | `""` | 运维告警 Webhook 地址，留空关闭。事件：`pool_low`（可用账号少于 3 个）、`pool_exhausted`（请求因全部账号冷却被 429）、`account_auth_lost`（账号的登录被撤销或停用）、`error_rate`（5 分钟内成功率低于 50% 且至少 20 个请求）、`pool_runway_low`（按最近 6 小时的月度用量估算，剩余额度撑不过 24 小时；消息含剩余小时数与下次恢复时间/额度，最多每 6 小时一次）、`trial_ending`（有账号的免费试用 7 天内到期，最多每天一次）、`recovered`（`pool_low`、`error_rate` 恢复）；同一事件 15 分钟内不重复。飞书（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）的机器人地址按各自的消息格式发送，其他地址收到 `{"event","severity","message","time","details"}`。消息只发给所有者，可能包含账号邮箱；请求路径只做非阻塞入队，不会被拖慢或失败。修改后需重启生效。 |
 | `seamless_update` | `bool` | `true` | 无缝更新（仅 Linux / macOS，Windows 忽略并在日志里提示）：进程分成主进程和工作进程，更新时新版本先接管监听端口，旧版本把已有的请求跑完再退出，只有交接那一刻刚连上旧进程的少数连接收到可重试的 `503`；`false` 回到单进程方式。见上文[「无缝更新」](deployment.md#无缝更新)。改动后需重启进程。 |
 | `debug` | `bool` | `false` | 是否输出更详细的调试日志。 |
@@ -145,7 +145,7 @@ rg -o '"reason":"[a-z_]+"' data/logs/sessions -N | sort | uniq -c
 
 ### 对话正文记录
 
-排查问题时可以打开 `request_log_content` 记录对话正文。正文写进会话日志旁的同名文件 `<会话文件名>.content.jsonl`（同样 `0600`），与元数据一一对应：每个 `message` 元数据行对应一行正文、块与块顺序一致；系统提示词按哈希每个会话文件只写一次。请求带的图片、文件和工具返回的图片也一并保存，见下文[「图片与文件」](#图片与文件)。
+排查问题时可以打开 `request_log_content` 记录对话正文。这个开关只能在 `config.yaml`（或环境变量 `QUICK2API_REQUEST_LOG_CONTENT`）里改：控制台设置页不显示它，通过控制台或管理 Key 保存配置时改它会返回 `403 config_file_only`。改完文件后在设置页点「从文件重新加载」或重启即可生效。正文写进会话日志旁的同名文件 `<会话文件名>.content.jsonl`（同样 `0600`），与元数据一一对应：每个 `message` 元数据行对应一行正文、块与块顺序一致；系统提示词按哈希每个会话文件只写一次。请求带的图片、文件和工具返回的图片也一并保存，见下文[「图片与文件」](#图片与文件)。
 
 ```
 data/logs/sessions/2026/11/23/
@@ -154,13 +154,13 @@ data/logs/sessions/2026/11/23/
 ```
 
 - **模式**：`errors` 先把请求正文暂存在内存，只有最终状态不是 `ok` 时才写盘；`all` 每个请求都写；`off`（默认）完全不记。
-- **原样记录**：正文不截断、不脱敏，对话里的密钥、`.env` 内容、源码等会原样写盘；只有已登录的管理员和持 `admin_api_keys` 管理 Key 的脚本能读取，适合团队内部使用。
-- **查看**：控制台请求详情中展示，对应接口 `GET /admin/requests/content?id=<请求 ID>` 接受已登录的管理员会话或 `admin_api_keys` 中的管理 Key（`Authorization: Bearer` 或 `x-api-key`）；`api_keys` 中的推理 Key 返回 `401`。
+- **原样记录**：正文不截断、不脱敏，对话里的密钥、`.env` 内容、源码等会原样写盘；只有持 `admin_api_keys` 管理 Key 的脚本和已登录的管理员会话能通过接口读取，适合团队内部使用。
+- **查看**：控制台不展示对话正文，请求详情只有处理过程和用量。需要看正文时，直接读 `data/logs/` 下的 `.content.jsonl`，或让脚本、智能体调用 `GET /admin/requests/content?id=<请求 ID>` 和 `GET /admin/requests/search?q=`，它们接受已登录的管理员会话或 `admin_api_keys` 中的管理 Key（`Authorization: Bearer` 或 `x-api-key`）；`api_keys` 中的推理 Key 返回 `401`。
 - **保留**：独立于元数据，保留 3 天（`log_retention_days` 更短时随它）；关闭正文记录后，之前留下的正文仍会按期清理。
 
 #### 图片与文件
 
-开启 `request_log_content`（`all`，或 `errors` 下失败的请求）后，请求里的图片、文件（PDF、文本等）和工具结果里的图片会连同正文一起保存，并在控制台请求详情里直接显示：
+开启 `request_log_content`（`all`，或 `errors` 下失败的请求）后，请求里的图片、文件（PDF、文本等）和工具结果里的图片会连同正文一起保存：
 
 ```
 data/logs/
@@ -173,7 +173,7 @@ data/logs/
 - **链接附件**：用 URL 引用的文件网关没有下载过，只保留链接。
 - **历史里的附件**：后续请求重发历史时只带摘要。如果之前的请求保存过它，就能显示，并刷新它的保留时间；没有保存过的显示为“没有拿到原始内容”。
 - **保留**：与正文一致，保留 3 天（`log_retention_days` 更短时随它）。一个会话反复重发的附件不会过期。
-- **查看**：接口 `GET /admin/requests/media?digest=<sha256>` 同样**只接受已登录的管理员会话**，API Key 返回 `403`。PNG、JPEG、GIF、WebP 在控制台里直接显示；其他文件（PDF、HTML、SVG 等）一律作为下载返回（`application/octet-stream` + `attachment`），并带 `nosniff` 和 `sandbox` 头，调用方发来的页面或矢量图不会以控制台的身份运行。是不是图片看文件内容，不看声明的类型和文件名：声明成图片、实际是音频之类的附件按实际类型保存、作为下载返回，下载的文件名也换成实际的扩展名（例如 `image-1.png` 下载为 `image-1.wav`）。
+- **读取**：接口 `GET /admin/requests/media?digest=<sha256>` 同样**只接受已登录的管理员会话**，API Key 返回 `403`；控制台不再展示附件。其他文件（PDF、HTML、SVG 等）一律作为下载返回（`application/octet-stream` + `attachment`），并带 `nosniff` 和 `sandbox` 头，调用方发来的页面或矢量图不会以控制台的身份运行。是不是图片看文件内容，不看声明的类型和文件名：声明成图片、实际是音频之类的附件按实际类型保存、作为下载返回，下载的文件名也换成实际的扩展名（例如 `image-1.png` 下载为 `image-1.wav`）。
 
 > 开启后启动日志会打印提醒。团队内部使用时建议告知成员对话会被记录、保留多久以及谁能查看。
 

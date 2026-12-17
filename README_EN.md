@@ -30,7 +30,7 @@
 - **Long conversations are not replayed.** A matching history reuses the cloud session and only the new turn is sent. `/v1/responses` supports `previous_response_id`. When the history diverges at a user message, the gateway branches from that message instead of re-importing the whole conversation (a re-import of a long one takes one to several minutes and rewrites the prompt cache).
 - **The account pool schedules itself.** New conversations are weighted by remaining session quota × remaining monthly quota × free connections. Rate-limited or exhausted accounts cool down automatically, and when nothing is available the gateway answers `429` with `Retry-After`. Tokens are refreshed ahead of time, each account can have its own egress proxy, and accounts can be added or removed with a hot reload.
 - **A key for every person or client.** Each inference key can limit models, expiry, daily requests, total tokens, concurrency, requests per minute and source IPs. Two metering modes (`upstream` / `local`), a 31-day usage CSV per key, Prometheus metrics, and a recipe for connecting as a new-api channel.
-- **Every request is traceable.** One JSONL log per conversation records routing, session reuse path, usage and latency. Optionally the conversation text and images are recorded and searchable in the console, and the request drawer shows which account served a request and how long each stage took.
+- **Every request is traceable.** One JSONL log per conversation records routing, session reuse path, usage and latency. The request drawer shows which account served a request and how long each stage took. For debugging you can switch on conversation recording in the config file; the console never shows it, so it is read from the files or through the admin API.
 - **Updates without downtime.** One-click update from GitHub Releases with `SHA256SUMS` verification. On Linux / macOS the new process takes over from the old one, requests are not rejected, and the process ID stays the same.
 - **One file to run.** Static binaries for 6 platforms (Linux / macOS / Windows × amd64 / arm64) and Docker images for `linux/amd64` and `linux/arm64`. The console is compiled in; the first start needs no config file, and the admin password and API key are generated for you.
 - **A console included.** Pool status bar, first-run guide, a dedicated API Key page, a request drawer, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
@@ -55,7 +55,7 @@ Model IDs are three tiers: `quick-fast`, `quick-balanced`, `quick-smart`; reason
     <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key page: base URL, per-key limits and usage"><br><sub><b>API keys</b>: one key per client, each with its own model, quota and IP limits, revocable at any time.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/requests.png" alt="Requests: list and request detail drawer"><br><sub><b>Requests</b>: upstream and local token counts side by side; open a row for the processing steps, or search conversation text.</sub></td>
+    <td width="50%"><img src="docs/screenshots/requests.png" alt="Requests: list and request detail drawer"><br><sub><b>Requests</b>: upstream and local token counts side by side; open a row for the processing steps and the session it belongs to.</sub></td>
     <td width="50%"><img src="docs/screenshots/login-en.png" alt="English login page of the console"><br><sub><b>Chinese / English</b>: a language switch on the login page and in the sidebar, plus light and dark themes.</sub></td>
   </tr>
 </table>
@@ -145,7 +145,7 @@ The detailed documentation is in Chinese; the [docs index](docs/README.md) lists
 
 **An account got cooled down. What now?** A transient rate limit (`rate_limited`) backs off exponentially from 1 to 15 minutes; an exhausted quota (`usage_blocked`) queries `profile/usage` and sets a cooldown from the session or monthly quota. Cooldown state is stored in the account file and survives restarts. The Accounts page shows a live countdown and can clear a cooldown by hand. When every account is unavailable, requests get `429` with `Retry-After`.
 
-**Where are the logs?** Request logs are in `data/logs/`, one JSONL per conversation, metadata only by default. The console's Requests and Logs pages show them. Conversation text is not recorded unless you enable `request_log_content`; see [request log](docs/configuration.md#请求日志).
+**Where are the logs?** Request logs are in `data/logs/`, one JSONL per conversation, metadata only by default. The console's Requests and Logs pages show them. Conversation text is not recorded unless you enable `request_log_content` in `config.yaml` (it can't be changed from the console, and the console doesn't display it); see [request log](docs/configuration.md#请求日志).
 
 **How do I update?** Click "one-click update" in the Version and updates card on the console's Settings page; with Docker run `docker compose pull && docker compose up -d`. See [updating from the console](docs/deployment.md#在控制台更新) and [seamless update](docs/deployment.md#无缝更新).
 
