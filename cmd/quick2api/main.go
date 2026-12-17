@@ -29,6 +29,7 @@ import (
 	"quick2api/internal/config"
 	"quick2api/internal/convlog"
 	"quick2api/internal/quick"
+	"quick2api/internal/reqhistory"
 	"quick2api/internal/seamless"
 	"quick2api/internal/server"
 	"quick2api/internal/telemetry"
@@ -319,6 +320,13 @@ func main() {
 	defer requestLog.Close()
 	handler.SetConversationLog(requestLog)
 	log.Printf("[quick2api] request log: %s (retention %d days)", cfg.RequestLogDir, cfg.LogRetentionDays)
+	requestHistory, err := reqhistory.Open(cfg.RequestHistoryDir, cfg.RequestHistoryDays, reqhistory.WithLocation(cfg.Location))
+	if err != nil {
+		log.Fatalf("[quick2api] open request history %s: %v", cfg.RequestHistoryDir, err)
+	}
+	defer requestHistory.Close()
+	handler.SetRequestHistory(requestHistory)
+	log.Printf("[quick2api] request history: %s (retention %d days)", cfg.RequestHistoryDir, requestHistory.RetentionDays())
 	if warning := cfg.ContentWarning(); warning != "" {
 		log.Printf("[quick2api] WARNING: %s", warning)
 	}
@@ -406,6 +414,7 @@ func main() {
 		log.Printf("[quick2api] the new version is ready; handing over...")
 		workerHandoff{
 			worker: worker, store: store, manager: manager, handler: handler, requestLog: requestLog,
+			requestHistory: requestHistory,
 			dirLock: dirLock, servers: httpServers, listeners: listeners, conns: conns, serving: &wg,
 			stopBackground: bgCancel, signals: sigCh,
 		}.run()
@@ -438,6 +447,7 @@ func main() {
 		// calls: close what they would. The new program locks the data
 		// directory as it starts, while this process may still be ending.
 		requestLog.Close()
+		requestHistory.Close()
 		_ = dirLock.Release()
 		restartProgram(handler.Executable())
 	}
@@ -543,6 +553,7 @@ type workerHandoff struct {
 	manager        *quick.Manager
 	handler        *server.Server
 	requestLog     *convlog.Logger
+	requestHistory *reqhistory.Store
 	dirLock        *instancelock.Lock
 	servers        []*http.Server
 	listeners      []net.Listener
@@ -642,6 +653,7 @@ func (h workerHandoff) run() {
 	}
 	h.manager.Close()
 	h.requestLog.Close()
+	h.requestHistory.Close()
 	h.serving.Wait()
 	if err := h.worker.Close(); err != nil {
 		log.Printf("[quick2api] WARNING: seamless: %v", err)

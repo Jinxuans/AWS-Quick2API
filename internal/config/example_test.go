@@ -27,6 +27,7 @@ func TestExampleConfigParsesWithDefaults(t *testing.T) {
 		"APIKeyPolicyFile": "resolved into the data directory",
 		"AccountsDir":      "resolved into the data directory",
 		"RequestLogDir":    "resolved into the data directory",
+		"RequestHistoryDir": "resolved into the data directory",
 	}
 
 	want := Default()

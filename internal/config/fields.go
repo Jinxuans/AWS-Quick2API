@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -45,6 +46,14 @@ var envOverrides = []envOverride{
 		return true
 	}},
 	{"request_log_content", "QUICK2API_REQUEST_LOG_CONTENT", func(c *Config, v string) bool { c.RequestLogContent = v; return true }},
+	{"request_history_days", "QUICK2API_REQUEST_HISTORY_DAYS", func(c *Config, v string) bool {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return false
+		}
+		c.RequestHistoryDays = n
+		return true
+	}},
 }
 
 // EnvLocked maps each config key an environment variable overrides to that

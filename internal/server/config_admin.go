@@ -36,6 +36,8 @@ var restartFields = map[string]bool{
 	"tls_cert_file": true, "tls_key_file": true, "alert_webhook_url": true,
 	// Read by the master before any worker starts.
 	"seamless_update": true,
+	// The request history opens once, with its retention, when the process starts.
+	"request_history_days": true,
 }
 
 var newSessionFields = map[string]bool{"user_locale": true, "user_timezone": true}
@@ -172,6 +174,7 @@ func (s *Server) commitConfig(data []byte, write bool) (configChange, error) {
 	}
 	// The data directory waits for a restart, and the files in it with it.
 	next.AccountsDir, next.APIKeyFile, next.APIKeyPolicyFile, next.RequestLogDir = cur.AccountsDir, cur.APIKeyFile, cur.APIKeyPolicyFile, cur.RequestLogDir
+	next.RequestHistoryDir = cur.RequestHistoryDir
 	slices.Sort(restart)
 	if _, _, err := next.EnsureAPIKey(); err != nil {
 		return configChange{}, badConfig("%v", err)

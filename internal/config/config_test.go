@@ -150,6 +150,7 @@ func TestDataPathsSitInDataDir(t *testing.T) {
 		"data_dir":      {cfg.DataDir, data},
 		"accounts":      {cfg.AccountsDir, filepath.Join(data, "accounts")},
 		"request log":   {cfg.RequestLogDir, filepath.Join(data, "logs")},
+		"request history": {cfg.RequestHistoryDir, filepath.Join(data, "requests")},
 		"key policies":  {cfg.APIKeyPolicyFile, filepath.Join(data, "api_key_policies.json")},
 		"generated key": {cfg.APIKeyFile, filepath.Join(data, "api_key.txt")},
 		"session state": {cfg.SessionStatePath(), filepath.Join(data, "session_state_127.0.0.1_18082.json")},
@@ -464,5 +465,52 @@ func TestClientIPHeaderInConfigFile(t *testing.T) {
 	}
 	if _, err := Load(writeConfig(t, "client_ip_header: \"X Forwarded For\"\n")); err == nil || !strings.Contains(err.Error(), "client_ip_header") {
 		t.Fatalf("Load accepted a bad client_ip_header: %v", err)
+	}
+}
+
+// request_history_days defaults to 14, 0 and unset mean 14, a negative one is
+// refused, QUICK2API_REQUEST_HISTORY_DAYS overrides the file (a value that is
+// not a number leaves it), and the history sits in data_dir/requests.
+func TestRequestHistoryDaysKey(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	t.Setenv("QUICK2API_REQUEST_HISTORY_DAYS", "")
+	clearRetiredEnv(t)
+	for body, want := range map[string]int{"": 14, "request_history_days: 0\n": 14, "request_history_days: 3\n": 3, "request_history_days: 90\n": 90} {
+		cfg, err := Parse([]byte(body), "test")
+		if err != nil || cfg.RequestHistoryDays != want {
+			t.Errorf("%q: request_history_days = %d, err %v, want %d", body, cfg.RequestHistoryDays, err, want)
+		}
+	}
+	if _, err := Parse([]byte("request_history_days: -1\n"), "test"); err == nil || !strings.Contains(err.Error(), "request_history_days") {
+		t.Errorf("a negative request_history_days must be refused, got %v", err)
+	}
+
+	t.Setenv("QUICK2API_REQUEST_HISTORY_DAYS", "30")
+	if cfg, err := Parse([]byte("request_history_days: 3\n"), "test"); err != nil || cfg.RequestHistoryDays != 30 {
+		t.Fatalf("env over the file: %d, %v", cfg.RequestHistoryDays, err)
+	}
+	if EnvLocked()["request_history_days"] != "QUICK2API_REQUEST_HISTORY_DAYS" {
+		t.Fatalf("env lock = %q", EnvLocked()["request_history_days"])
+	}
+	t.Setenv("QUICK2API_REQUEST_HISTORY_DAYS", "-2")
+	if _, err := Parse(nil, "test"); err == nil || !strings.Contains(err.Error(), "request_history_days") {
+		t.Errorf("a negative env value must be refused, got %v", err)
+	}
+	t.Setenv("QUICK2API_REQUEST_HISTORY_DAYS", "many")
+	if cfg, err := Parse([]byte("request_history_days: 3\n"), "test"); err != nil || cfg.RequestHistoryDays != 3 {
+		t.Fatalf("env that is no number: %d, %v", cfg.RequestHistoryDays, err)
+	}
+	if DefaultComment("request_history_days") == "" {
+		t.Error("request_history_days has no console description")
+	}
+	if _, ok := retiredNotes["request_history_days"]; ok {
+		t.Error("request_history_days must not also be a retired key")
+	}
+
+	t.Setenv("QUICK2API_REQUEST_HISTORY_DAYS", "")
+	t.Setenv("QUICK2API_DATA_DIR", "")
+	cfg, err := Parse([]byte("data_dir: state\n"), filepath.Join("conf", "config.yaml"))
+	if err != nil || cfg.RequestHistoryDir != filepath.Join("conf", "state", "requests") {
+		t.Fatalf("history dir = %q, %v", cfg.RequestHistoryDir, err)
 	}
 }

@@ -97,6 +97,9 @@ type Config struct {
 	// RequestLogContent records conversation text next to the metadata log:
 	// "off", "errors" (only failed requests) or "all".
 	RequestLogContent string `yaml:"request_log_content"`
+	// RequestHistoryDays is how many days of the request history behind the
+	// console's Requests page are kept (internal/reqhistory); 0 means 14.
+	RequestHistoryDays int `yaml:"request_history_days"`
 	// AlertWebhookURL receives the owner's operational alerts; "" turns them
 	// off. The message format follows the URL's host (alerts.FormatFor).
 	AlertWebhookURL string `yaml:"alert_webhook_url"`
@@ -111,11 +114,15 @@ type Config struct {
 	APIKeyFile       string `yaml:"-"`
 	APIKeyPolicyFile string `yaml:"-"`
 	RequestLogDir    string `yaml:"-"`
+	RequestHistoryDir string `yaml:"-"`
 
 	// Retired names the retired keys config.yaml still sets and the retired
 	// environment variables still set, in that order: they have no effect.
 	Retired []string `yaml:"-"`
 }
+
+// DefaultRequestHistoryDays is request_history_days when it is unset or 0.
+const DefaultRequestHistoryDays = 14
 
 // ContentRetentionDays is how long recorded conversation text is kept, or
 // less when log_retention_days is shorter.
@@ -165,6 +172,7 @@ func Default() Config {
 		AffinityWaitMinTokens: DefaultAffinityWaitMinTokens,
 		BillingMode:           BillingUpstream,
 		LogRetentionDays:      14,
+		RequestHistoryDays:    DefaultRequestHistoryDays,
 		RequestLogContent:     ContentOff,
 		TrustedProxies:        []string{"127.0.0.1/32", "::1/128"},
 		ClientIPHeader:        DefaultClientIPHeader,
@@ -254,6 +262,12 @@ func Parse(data []byte, name string) (Config, error) {
 	if cfg.LogRetentionDays == 0 {
 		cfg.LogRetentionDays = 14
 	}
+	if cfg.RequestHistoryDays < 0 {
+		return cfg, fmt.Errorf("request_history_days must be 0 or more, got %d", cfg.RequestHistoryDays)
+	}
+	if cfg.RequestHistoryDays == 0 {
+		cfg.RequestHistoryDays = DefaultRequestHistoryDays
+	}
 	cfg.RequestLogContent = strings.ToLower(strings.TrimSpace(cfg.RequestLogContent))
 	switch cfg.RequestLogContent {
 	case "":
@@ -328,6 +342,7 @@ func (c *Config) resolvePaths(configPath string) {
 	c.APIKeyFile = filepath.Join(c.DataDir, "api_key.txt")
 	c.APIKeyPolicyFile = filepath.Join(c.DataDir, "api_key_policies.json")
 	c.RequestLogDir = filepath.Join(c.DataDir, "logs")
+	c.RequestHistoryDir = filepath.Join(c.DataDir, "requests")
 }
 
 // LogRetention is how long idle conversation logs are kept; <= 0 keeps them.

@@ -37,6 +37,7 @@ var defaultComments = map[string]string{
 	"log_retention_days": "请求日志（元数据，不含正文）最后一次写入后保留的天数，小于 0 永久保留。",
 	"request_log_content": "额外记录对话正文：off 不记 / errors 只记失败请求 / all 记全部。正文保留 " + strconv.Itoa(ContentRetentionDays) +
 		" 天（log_retention_days 更短时随它），连同图片和文件原样落盘、不脱敏，开启前请评估。",
+	"request_history_days": "请求记录（Requests 页的历史，仅元数据、不含正文）保留的天数，按整天的文件删除，今天的文件不会被删；0 按 14 天，小于 0 无效。改动后重启生效。",
 	"alert_webhook_url": "运维告警 Webhook（可选）：可用账号过少、额度快用完、试用快到期、账号掉线等事件推送到这里，留空关闭。" +
 		"飞书、钉钉、企业微信、Slack 的机器人地址按各自格式发送，其他地址收到通用 JSON。消息里可能包含账号邮箱。",
 	"seamless_update": "无缝更新（仅 Linux / macOS，其他系统忽略）：进程分成主进程和工作进程，控制台一键更新时新版本先接管监听端口，旧版本继续把已有的请求跑完，更新期间不拒绝新连接，已经在跑的长流也不被掐断。" +

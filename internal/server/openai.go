@@ -48,6 +48,7 @@ type Server struct {
 	sem       atomic.Pointer[chan struct{}] // max_concurrent_turns
 	mux       *http.ServeMux
 	convlog   *convlog.Logger // nil when conversation logging is off
+	history   *reqhistory.Store // nil when the request history is off
 	probeURL  string          // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	// oauthBaseURL and oauthTenantBase point sign-in calls at mocks in tests.
 	oauthBaseURL    string
@@ -190,6 +191,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	// The console's playground runs turns without an inference key.
 	s.mux.HandleFunc("/admin/playground/models", s.withAdminSession(s.handleModels))
 	s.mux.HandleFunc("/admin/playground/chat", s.withRequestLog(s.withAdminSession(s.handleChatCompletions)))
+	s.mux.HandleFunc("/admin/requests", s.withAdminAuth(s.handleAdminRequests))
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
 	s.mux.HandleFunc("/admin/requests/content", s.withAdminAuth(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/requests/search", s.withAdminAuth(s.handleAdminRequestSearch))
@@ -466,6 +468,14 @@ func (s *Server) contentDays() int {
 func (s *Server) isAdminSession(r *http.Request) bool {
 	_, _, ok := s.sessionFromRequest(r)
 	return ok
+}
+
+// SetRequestHistory enables the persistent request history behind
+// /admin/requests; nil disables it. The history dates its day files in the zone
+// user_timezone names now, so a change there applies at once.
+func (s *Server) SetRequestHistory(h *reqhistory.Store) {
+	s.history = h
+	h.SetLocation(func() *time.Location { return s.conf().Location() })
 }
 
 func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
@@ -954,6 +964,7 @@ func (s *Server) applyChatMetrics(m chatMetrics, at time.Time) {
 		rec.BilledLocal = m.billedLocal
 	}
 	s.metrics.Record(rec)
+	s.history.Add(rec)
 	if !m.cached {
 		// A hit says nothing about how Quick is doing.
 		s.health.Record(m.httpStatus, rec.TTFTMs)
