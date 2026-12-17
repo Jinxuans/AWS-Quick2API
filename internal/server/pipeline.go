@@ -572,6 +572,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	s.metrics.StartTurn()
 	defer s.metrics.EndTurn()
 	rl := s.beginRequestLog(r, id, opts, started)
+	// Listed on the console until every exit path, a panic included, ends it.
+	flight := s.trackInflight(id, started, opts, rl.sessionID())
+	defer s.inflight.remove(flight)
 	// Covers the early returns; the normal exits end the log with their outcome.
 	defer rl.end(r.Context(), turnOutcome{status: "client_gone", errMsg: "the client left before the reply"})
 
@@ -656,6 +659,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		turnCtx, cancel := context.WithDeadline(withRequestID(reqCtx, id), attemptDeadline)
 		retryRefusal := !retriedRefusal && len(opts.request.Tools) > 0 && (!retriedStale || len(tried)+1 < maxRotate)
 		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, retryRefusal, rl)
+		if acct.ID != "" {
+			s.inflight.setAccount(flight, acct.ID)
+		}
 		if err != nil {
 			cancel()
 			if reqCtx.Err() != nil {

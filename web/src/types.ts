@@ -294,6 +294,29 @@ export interface RequestsPage {
   scan_limited: boolean;
 }
 
+/** One request GET /admin/requests/inflight reports as running right now. */
+export interface InFlightRequest {
+  id: string;
+  /** Unix seconds. */
+  started_at: number;
+  /** Computed by the server when it answered. */
+  elapsed_ms: number;
+  model: string;
+  /** "" until an attempt has picked an account. */
+  account_id: string;
+  stream: boolean;
+  /** "" when the conversation log is off. */
+  session_id: string;
+}
+
+/** GET /admin/requests/inflight: oldest first, at most 200 entries; `total` counts all of them. */
+export interface InFlightResponse {
+  in_flight: InFlightRequest[];
+  total: number;
+  /** Unix milliseconds. */
+  server_time: number;
+}
+
 export interface Metrics {
   started_at: number;
   /** When the statistics began: first start or last reset; they survive restarts. */

@@ -1,5 +1,5 @@
 import type { RequestRecord, TokenCount } from "../types";
-import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtNum, sessionHue, shortAccountId } from "../format";
+import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtNum, sessionHue, shortAccountId, statusText } from "../format";
 import { t } from "../i18n";
 import { useRequestLink } from "../requestLink";
 import { Empty, Pill } from "./ui";
@@ -12,13 +12,12 @@ function tps(r: RequestRecord): string {
   return (r.output_tokens / (gen / 1000)).toFixed(1);
 }
 
-function SessionChip({ r, onSession }: { r: RequestRecord; onSession?: (id: string) => void }) {
-  const id = r.session_id!;
+export function SessionChip({ id, isNew, onSession }: { id: string; isNew?: boolean; onSession?: (id: string) => void }) {
   const style = { ["--sess-h" as string]: sessionHue(id) };
   const body = (
     <>
       {id.slice(-6)}
-      {r.session_new && <span className="sess-new">{t("新")}</span>}
+      {isNew && <span className="sess-new">{t("新")}</span>}
     </>
   );
   if (!onSession) return <span className="sess-chip" style={style} title={id}>{body}</span>;
@@ -52,6 +51,7 @@ function TokensCell({ tc }: { tc: TokenCount }) {
 
 function StatusCell({ r }: { r: RequestRecord }) {
   if (r.status === "ok") return r.cached ? <Pill tone="info" title={t("回复缓存命中，未发给 Quick")}>{t("缓存")}</Pill> : <Pill tone="ok">{r.http_status || 200}</Pill>;
+  if (r.status === "interrupted") return <Pill tone="warn" title={t("网关停止时这个请求还没结束")}>{statusText(r.status)}</Pill>;
   return <Pill tone="err" title={r.status}>{r.http_status || r.status}</Pill>;
 }
 
@@ -85,8 +85,8 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                 className={clickable ? "row-link" : ""}
                 tabIndex={clickable ? 0 : undefined}
                 title={clickable ? t("查看请求详情") : undefined}
-                onClick={clickable ? () => link.open(r.id) : undefined}
-                onKeyDown={clickable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); link.open(r.id); } } : undefined}
+                onClick={clickable ? () => link.open(r.id, r.session_id) : undefined}
+                onKeyDown={clickable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); link.open(r.id, r.session_id); } } : undefined}
               >
                 <td className="mono">{fmtClock(r.timestamp)}</td>
                 <td>
@@ -95,7 +95,7 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                 </td>
                 <td className="col-hide-sm"><div className="truncate" style={{ maxWidth: 220 }} title={r.account_id}>{r.account_id ? shortAccountId(r.account_id) : "-"}</div></td>
                 <td className="col-hide-md">
-                  {r.session_id ? <SessionChip r={r} onSession={onSession} /> : "-"}
+                  {r.session_id ? <SessionChip id={r.session_id} isNew={r.session_new} onSession={onSession} /> : "-"}
                 </td>
                 <td className="num mono" title={detailed ? breakdown("upstream", r, !!r.local && !r.billed_local) : undefined}>
                   <TokensCell tc={r} />

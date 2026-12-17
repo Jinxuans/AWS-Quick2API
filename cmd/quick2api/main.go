@@ -327,6 +327,12 @@ func main() {
 	defer requestHistory.Close()
 	handler.SetRequestHistory(requestHistory)
 	log.Printf("[quick2api] request history: %s (retention %d days)", cfg.RequestHistoryDir, requestHistory.RetentionDays())
+	// Requests the last process never finished get a closing line in the log
+	// and a row in the history. A successor of a seamless update skips this:
+	// its predecessor is still running those requests.
+	if !isWorker {
+		recordInterrupted(requestLog, requestHistory, interruptedWindow)
+	}
 	if warning := cfg.ContentWarning(); warning != "" {
 		log.Printf("[quick2api] WARNING: %s", warning)
 	}

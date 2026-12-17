@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api, errMessage, ApiError } from "../api";
 import { useApp } from "../store";
 import {
-  CLOSE_LABEL, PATH_LABEL, REASON_LABEL, RETRY_LABEL, STOP_LABEL, fmtBytes, fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtMs, fmtNum, shortAccountId, shortRef,
+  CLOSE_LABEL, PATH_LABEL, REASON_LABEL, RETRY_LABEL, STOP_LABEL, fmtBytes, fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtMs, fmtNum, shortAccountId, shortRef, statusText, statusTone,
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Pill, copyText } from "../components/ui";
@@ -56,15 +56,19 @@ const DETAIL_ERRORS: Record<string, string> = {
 const CACHE_MARKS_HINT =
   t("请求里的 cache_control 断点。带 0 个：断点没到网关，客户端没发或中转删了。带的比计费用的多：多出的在思考块、服务端工具块、对话中间的 system 消息或工具结果内部，网关不用；或和别的断点合并了（系统提示的几个块、相邻的文字块）。");
 
-export function RequestDrawer({ id, onClose }: { id: string; onClose: () => void }) {
+/** The gateway accepts only ids of this shape as the `session` hint; anything else is left out rather than answered with a 400. */
+const SESSION_HINT = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** `session` is where to look when the request is not in the gateway's memory (it predates the last restart). */
+export function RequestDrawer({ id, session, onClose }: { id: string; session?: string; onClose: () => void }) {
   return (
     <Drawer open={!!id} onClose={onClose} label={t("请求详情")} wide>
-      {id && <Body key={id} id={id} onClose={onClose} />}
+      {id && <Body key={id} id={id} session={session ?? ""} onClose={onClose} />}
     </Drawer>
   );
 }
 
-function Body({ id, onClose }: { id: string; onClose: () => void }) {
+function Body({ id, session, onClose }: { id: string; session: string; onClose: () => void }) {
   const { toast } = useApp();
   const link = useRequestLink();
   const nav = useNavigate();
@@ -75,12 +79,13 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
     const ac = new AbortController();
     setDetail(null);
     setError("");
-    api<Detail>("/admin/requests/detail?id=" + encodeURIComponent(id), { signal: ac.signal }).then(setDetail, (e) => {
+    const hint = SESSION_HINT.test(session) ? "&session=" + encodeURIComponent(session) : "";
+    api<Detail>("/admin/requests/detail?id=" + encodeURIComponent(id) + hint, { signal: ac.signal }).then(setDetail, (e) => {
       if (e instanceof DOMException) return;
       setError(DETAIL_ERRORS[(e as ApiError).code] ?? t("读取失败：{msg}", { msg: errMessage(e) }));
     });
     return () => ac.abort();
-  }, [id]);
+  }, [id, session]);
 
   const events = (detail?.events ?? []).map((e) => (typeof e === "string" ? (JSON.parse(e) as Ev) : e));
   const start = events.find((e) => e.type === "turn_start");
@@ -93,12 +98,14 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
     toast((await copyText(lines.join("\n"))) ? t("已复制 {n} 行 JSONL", { n: lines.length }) : t("剪贴板不可用"), "ok");
   };
 
+  const endStatus = end ? String(end.status ?? "") : "";
+  const statusPill = end ? <Pill tone={statusTone(endStatus)}>{endStatus ? statusText(endStatus) : "-"}</Pill> : <Pill tone="warn">{t("进行中")}</Pill>;
   const u = end?.usage;
   const l = end?.local;
   const str = (v: unknown) => (v === undefined || v === null || v === "" ? "-" : String(v));
   const kv: [string, ReactNode][] = detail
     ? [
-        [t("请求状态"), end ? (end.status === "ok" ? <Pill tone="ok">ok</Pill> : <Pill tone="err">{str(end.status)}</Pill>) : <Pill tone="warn">{t("进行中")}</Pill>],
+        [t("请求状态"), statusPill],
         ["HTTP", str(end?.http)],
         [t("请求模型"), str(start?.model)],
         [t("实际模型"), str(end?.served_model)],
@@ -137,6 +144,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
         <div className="min0">
           <h2 className="t-section">{t("请求详情")}</h2>
           <p className="cell-sub mono truncate" title={id}>{id}</p>
+          {detail && <div className="drawer-status">{statusPill}</div>}
         </div>
         <div className="btn-row">
           <Button size="sm" icon="copy" disabled={!detail} onClick={() => void copyJSONL()}>{t("复制 JSONL")}</Button>
@@ -187,14 +195,14 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
                     <thead><tr><th>{t("时间")}</th><th>{t("请求 ID")}</th><th>{t("模型")}</th><th className="num">{t("耗时")}</th><th className="num">{t("尝试")}</th><th>{t("请求状态")}</th></tr></thead>
                     <tbody>
                       {detail.turns!.map((turn) => (
-                        <tr key={turn.req} className={`row-link${turn.req === id ? " is-selected" : ""}`} tabIndex={0} onClick={() => link.open(turn.req)}
-                          onKeyDown={(e) => { if (e.key === "Enter") link.open(turn.req); }}>
+                        <tr key={turn.req} className={`row-link${turn.req === id ? " is-selected" : ""}`} tabIndex={0} onClick={() => link.open(turn.req, detail.sid)}
+                          onKeyDown={(e) => { if (e.key === "Enter") link.open(turn.req, detail.sid); }}>
                           <td className="mono">{fmtClock(Math.floor(turn.t / 1000))}</td>
                           <td className="mono" title={turn.req}>{shortRef(turn.req)}</td>
                           <td className="mono">{turn.model ?? "-"}</td>
                           <td className="num mono">{turn.status ? fmtElapsed(turn.latency_ms) : "--"}</td>
                           <td className="num mono">{turn.attempts ?? "-"}</td>
-                          <td>{!turn.status ? <Pill tone="warn">{t("进行中")}</Pill> : turn.status === "ok" ? <Pill tone="ok">ok</Pill> : <Pill tone="err">{turn.status}</Pill>}</td>
+                          <td>{!turn.status ? <Pill tone="warn">{t("进行中")}</Pill> : <Pill tone={statusTone(turn.status)}>{statusText(turn.status)}</Pill>}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -270,8 +278,8 @@ function describeEvent(e: Ev): { label: string; cls: string; body: ReactNode } {
     }
     case "turn_end":
       return {
-        label: t("结束"), cls: e.status === "ok" ? "ok" : "err",
-        body: <><span className="mono t-strong">{s("status")}</span> · HTTP {s("http") || "-"}{e.stop ? ` · ${STOP_LABEL[s("stop")] ?? s("stop")}` : ""}{e.close ? ` · ${CLOSE_LABEL[s("close")] ?? s("close")}` : ""}</>,
+        label: t("结束"), cls: statusTone(s("status")),
+        body: <><span className="mono t-strong">{statusText(s("status"))}</span> · HTTP {s("http") || "-"}{e.stop ? ` · ${STOP_LABEL[s("stop")] ?? s("stop")}` : ""}{e.close ? ` · ${CLOSE_LABEL[s("close")] ?? s("close")}` : ""}</>,
       };
     default:
       return { label: e.type, cls: "", body: null };

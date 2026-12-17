@@ -2,7 +2,8 @@ import { createContext, useContext } from "react";
 
 /** Opens the request detail drawer from anywhere; `enabled` is false when request_log is off. */
 export interface RequestLink {
-  open: (id: string) => void;
+  /** `session` lets the detail still be found when the request predates the last restart. */
+  open: (id: string, session?: string) => void;
   enabled: boolean;
 }
 

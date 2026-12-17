@@ -35,8 +35,9 @@ var ErrInvalidCursor = errors.New("invalid cursor")
 // Filter selects records; an empty field matches everything.
 type Filter struct {
 	Model string // exact
-	// Status is "ok" (Status "ok" and HTTP 2xx or 0) or "err" (everything
-	// else); any other value matches every record.
+	// Status is "ok" (Status "ok" and HTTP 2xx or 0), "err" (everything
+	// else) or "interrupted" (requests a gateway stop cut off, whose Status
+	// is "interrupted"); any other value matches every record.
 	Status  string
 	Session string // exact session id
 	// Q matches, case-insensitively, a substring of the id, account id,
@@ -124,6 +125,10 @@ func (m matcher) match(r *telemetry.RequestRecord) bool {
 		}
 	case "err":
 		if recordOK(r) {
+			return false
+		}
+	case "interrupted":
+		if r.Status != "interrupted" {
 			return false
 		}
 	}

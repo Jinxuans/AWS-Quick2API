@@ -423,6 +423,20 @@ const history = (() => {
   }
   return out;
 })();
+// Two requests a restart cut off: older than the first page's newest, each with a session. Their
+// conversation log is not in memory (as after a restart), so the detail answers only with ?session=.
+const INTERRUPTED = new Map();
+for (const [pos, n] of [[3, 1], [18, 2]]) {
+  const sess = "sess-" + String(n).repeat(6);
+  const ts = history[pos - 1].timestamp - 20;
+  const rec = {
+    id: `chatcmpl-int${n}`, timestamp: ts, model: n === 1 ? "quick-smart(high)" : "quick-fast", account_id: history[pos].account_id, stream: n === 1,
+    status: "interrupted", http_status: 0, latency_ms: 41000 + n * 9000, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0,
+    session_id: sess, session_new: false,
+  };
+  history.splice(pos, 0, rec);
+  INTERRUPTED.set(rec.id, rec);
+}
 let historySeq = 0;
 setInterval(() => {
   const base = history[0];
@@ -451,7 +465,9 @@ function historyPage(sp) {
     last = x;
     const isOk = x.status === "ok" && (x.http_status === 0 || (x.http_status >= 200 && x.http_status < 300));
     if (model && x.model !== model) continue;
-    if (status && (status === "ok") !== isOk) continue;
+    if (status === "interrupted") {
+      if (x.status !== "interrupted") continue;
+    } else if (status && (status === "ok") !== isOk) continue;
     if (session && x.session_id !== session) continue;
     if (text && ![x.id, x.account_id, x.session_id, x.model, x.served_model].some((f) => (f ?? "").toLowerCase().includes(text))) continue;
     entries.push(x);
@@ -460,6 +476,68 @@ function historyPage(sp) {
   const scanLimited = more && entries.length < limit;
   const next = more && last ? Buffer.from(`${last.timestamp}:${last.id}`).toString("base64url") : "";
   return { entries, next_cursor: next, retention_days: HISTORY_DAYS, scan_limited: scanLimited };
+}
+
+// GET /admin/requests/inflight: three requests that started 5 s, 47 s and 190 s before the mock
+// did, so they keep ageing between polls and the oldest is past the console's 120 s warning.
+// The youngest finishes 20 s after the mock started: it leaves the list and lands in the
+// history as an ok row. GET /admin/mock/inflight?state=empty|many|normal switches the list.
+const BOOT = Date.now();
+const FLIGHT = [
+  { id: "chatcmpl-run-young", age: 5, model: "quick-fast", stream: true, session_id: "sess-aaaaaa", acct: 0, finishAfter: 20 },
+  { id: "chatcmpl-run-mid", age: 47, model: "quick-smart(high)", stream: true, session_id: "sess-bbbbbb", acct: 1 },
+  { id: "chatcmpl-run-stuck", age: 190, model: "quick-smart", stream: false, session_id: "sess-cccccc", acct: 2 },
+];
+let flightState = "normal";
+let youngFinished = false;
+const flightAccount = (i) => accounts.filter((a) => a.state === "available")[i]?.id ?? "";
+function flightStart(f) {
+  return BOOT - f.age * 1000;
+}
+function inflightList() {
+  if (!youngFinished && Date.now() - BOOT >= 20000) {
+    youngFinished = true;
+    const f = FLIGHT[0];
+    history.unshift({
+      id: f.id, timestamp: now(), model: f.model, served_model: "claude-sonnet-4-5", account_id: flightAccount(f.acct), stream: f.stream, tool_calls: 0,
+      status: "ok", http_status: 200, latency_ms: Date.now() - flightStart(f), ttft_ms: 900, input_tokens: 2100, output_tokens: 420, cache_read_tokens: 18000, cache_write_tokens: 600, total_tokens: 21120,
+      session_id: f.session_id, session_new: false, cached: false, warm: false,
+    });
+  }
+  let list = FLIGHT.filter((f) => !(f.finishAfter && youngFinished)).map((f) => ({ id: f.id, started: flightStart(f), model: f.model, account_id: flightAccount(f.acct), stream: f.stream, session_id: f.session_id }));
+  if (flightState === "empty") list = [];
+  if (flightState === "many") {
+    for (let i = 0; i < 14; i++) list.push({ id: `chatcmpl-many-${i}`, started: Date.now() - (60 - i * 3) * 1000, model: "quick-fast", account_id: flightAccount(i % 3), stream: i % 2 === 0, session_id: i % 4 === 0 ? "" : `sess-${(i % 5).toString(16).repeat(6)}` });
+  }
+  list.sort((a, b) => a.started - b.started);
+  const at = Date.now();
+  return {
+    in_flight: list.slice(0, 200).map((x) => ({ id: x.id, started_at: Math.floor(x.started / 1000), elapsed_ms: at - x.started, model: x.model, account_id: x.account_id, stream: x.stream, session_id: x.session_id })),
+    total: list.length,
+    server_time: at,
+  };
+}
+// The detail of a request the log does not hold in memory: an in-flight one (no turn_end yet) or an interrupted one.
+function liveDetail(id, session) {
+  const run = FLIGHT.find((f) => f.id === id && !(f.finishAfter && youngFinished)) ?? (id.startsWith("chatcmpl-many-") ? { id, model: "quick-fast", stream: true, session_id: "sess-aaaaaa", age: 20 } : null);
+  const cut = INTERRUPTED.get(id);
+  const rec = run ?? cut;
+  if (!rec) return null;
+  if (cut && session !== cut.session_id) return undefined; // after a restart the index is empty: only the session file can answer
+  const sid = rec.session_id;
+  const t0 = cut ? cut.timestamp * 1000 - cut.latency_ms : (run.started ?? flightStart(run));
+  const acct = cut ? cut.account_id : flightAccount(run.acct ?? 0);
+  const events = [
+    { type: "turn_start", t: t0, model: rec.model, mode: "smart", effort: "high", stream: rec.stream, msgs: 9, tools: 14 },
+    { type: "message", t: t0 + 1, role: "user", blocks: [{ type: "text", chars: 240 }] },
+    { type: "attempt", t: t0 + 6, n: 1, account: acct, path: "reuse", reason: "hit" },
+  ];
+  const turn = { req: id, t: t0, model: rec.model };
+  if (cut) {
+    events.push({ type: "turn_end", t: cut.timestamp * 1000, status: "interrupted", http: 0, latency_ms: cut.latency_ms, attempts: 1, error: { code: "interrupted", msg: "the gateway stopped before the reply finished" } });
+    Object.assign(turn, { latency_ms: cut.latency_ms, attempts: 1, status: "interrupted" });
+  }
+  return { sid, file: `2026-12-18/${sid}.jsonl`, req: id, session: { protocol: "openai", client: "claude-code/2.0" }, earlier_turns: 0, turns: [turn], events };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -654,8 +732,21 @@ const server = http.createServer(async (req, res) => {
     await new Promise((r) => setTimeout(r, 120));
     return json(res, 200, page);
   }
+  if (p === "/admin/requests/inflight") {
+    if (req.method !== "GET") return fail(res, 405, "method_not_allowed", "GET only.");
+    return json(res, 200, inflightList(), { "Cache-Control": "no-store" });
+  }
+  if (p === "/admin/mock/inflight") {
+    flightState = url.searchParams.get("state") || "normal";
+    return json(res, 200, { state: flightState });
+  }
   if (p === "/admin/requests/detail") {
     const id = url.searchParams.get("id") || "";
+    const session = url.searchParams.get("session") || "";
+    if (session && !/^[A-Za-z0-9_-]{1,64}$/.test(session)) return fail(res, 400, "invalid_session", "Invalid session id.");
+    const live = liveDetail(id, session);
+    if (live === undefined) return fail(res, 404, "request_not_found", "Request not found in the log.");
+    if (live) return json(res, 200, live);
     const t = Date.now();
     return json(res, 200, { sid: "sess-aaaaaa", file: "2026-12-05/sess-aaaaaa.jsonl", req: id, session: { protocol: "openai", client: "claude-code/2.0" }, earlier_turns: 0, turns: [{ req: id, t, model: "quick-smart(high)", latency_ms: 6200, attempts: 1, status: "ok" }],
       events: [{ type: "turn_start", t, model: "quick-smart(high)", mode: "smart", effort: "high", stream: true, msgs: 12, tools: 18 }, { type: "message", t: t + 1, role: "user", blocks: [{ type: "text", chars: 98 }] }, { type: "message", t: t + 6100, role: "assistant", blocks: [{ type: "text", chars: 100 }, { type: "tool_use", name: "Bash", id: "toolu_01", bytes: 40 }] }, { type: "attempt", t: t + 5, n: 1, account: accounts[0].id, path: "reuse", reason: "hit", warm: true }, { type: "attempt_end", t: t + 6000, n: 1, ok: true, frames: 14 }, { type: "turn_end", t: t + 6200, status: "ok", http: 200, latency_ms: 6200, ttft_ms: 1700, attempts: 1, stop: "stop", close: "pooled", usage: { input: 2400, cache_read: 21000, cache_write: 900, output: 700 }, served_model: "claude-sonnet-4-5" }] });

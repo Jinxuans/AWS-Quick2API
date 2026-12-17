@@ -48,6 +48,26 @@ export function fmtElapsed(ms: number | undefined | null): string {
   return v < 1 ? "<1ms" : fmtLatency(v);
 }
 
+/** How long a request has been running, counting up each second: 12s, 2m 05s, 1h 03m. */
+export function fmtRunning(ms: number | undefined | null): string {
+  const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const two = (n: number) => String(n).padStart(2, "0");
+  if (m < 60) return `${m}m ${two(s % 60)}s`;
+  return `${Math.floor(m / 60)}h ${two(m % 60)}m`;
+}
+
+/** Finished requests are "ok" or an error status; "interrupted" is a restart cutting a request off, a warning rather than a failure. */
+export function statusTone(status: string): "ok" | "warn" | "err" {
+  return status === "ok" ? "ok" : status === "interrupted" ? "warn" : "err";
+}
+
+/** A status as the reader sees it; one this console does not know renders as the raw string. */
+export function statusText(status: string): string {
+  return status === "interrupted" ? t("中断") : status;
+}
+
 /** Milliseconds as a short duration: 840ms, 12.40s, 3m, 2h05m. */
 export function fmtMs(ms: number | undefined | null): string {
   const v = Number(ms) || 0;

@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, errMessage, isAbort } from "../api";
 import { useApp, usePoll } from "../store";
-import type { Metrics, RequestRecord, RequestsPage } from "../types";
+import type { InFlightResponse, Metrics, RequestRecord, RequestsPage } from "../types";
 import { t } from "../i18n";
+import { InFlightList } from "../components/InFlightList";
 import { RequestsTable } from "../components/RequestsTable";
 import { Button, Empty, ErrorLine, SearchInput } from "../components/ui";
 
 const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
+const INFLIGHT_POLL_MS = 3000;
+
+type StatusFilter = "" | "ok" | "err" | "interrupted";
 
 interface Filters {
   model: string;
-  status: "" | "ok" | "err";
+  status: StatusFilter;
   session: string;
   q: string;
 }
@@ -48,11 +52,22 @@ function appendUnique(base: RequestRecord[], more: RequestRecord[]): RequestReco
   return base.concat(more.filter((r) => !seen.has(recordKey(r))));
 }
 
+/**
+ * Folds the newest page into a list that may already hold older pages: records of the page win,
+ * the rest stay, newest first. Nothing else about the list changes, so filters and scroll are untouched.
+ */
+function mergeNewest(prev: Loaded, p: RequestsPage): Loaded {
+  if (!prev.older) return { ...prev, entries: appendUnique([], p.entries), cursor: p.next_cursor, scanLimited: p.scan_limited, retentionDays: p.retention_days };
+  const fresh = new Set(p.entries.map((r) => r.id));
+  const entries = [...p.entries, ...prev.entries.filter((r) => !fresh.has(r.id))].sort((a, b) => b.timestamp - a.timestamp);
+  return { ...prev, entries };
+}
+
 export function Requests() {
   const { info, tick } = useApp();
   const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
   const [model, setModel] = useState("");
-  const [status, setStatus] = useState<"" | "ok" | "err">("");
+  const [status, setStatus] = useState<StatusFilter>("");
   const [session, setSession] = useState("");
   const [qInput, setQInput] = useState("");
   const [q, setQ] = useState("");
@@ -99,6 +114,58 @@ export function Requests() {
     // key stands for model/status/session/q.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, tick, manual, older]);
+
+  // Requests being served now. Polled while the page is visible; a failed poll keeps the last list.
+  const [inflight, setInflight] = useState<{ data: InFlightResponse; at: number } | null>(null);
+  const seenIds = useRef<Set<string>>(new Set());
+  // Called when a request leaves the in-flight list: it has just been written to the history.
+  const refreshNewest = async () => {
+    try {
+      const p = await api<RequestsPage>(pagePath({ model, status, session, q }));
+      setData((prev) => (prev && prev.key === key ? mergeNewest(prev, p) : prev));
+    } catch {
+      // The regular refresh will bring the page in; there is nothing to show for a miss here.
+    }
+  };
+  const refreshNewestRef = useRef(refreshNewest);
+  refreshNewestRef.current = refreshNewest;
+
+  useEffect(() => {
+    let timer = 0;
+    let ac: AbortController | null = null;
+    const poll = async () => {
+      ac?.abort();
+      const mine = new AbortController();
+      ac = mine;
+      try {
+        const r = await api<InFlightResponse>("/admin/requests/inflight", { signal: mine.signal });
+        const ids = new Set(r.in_flight.map((x) => x.id));
+        const finished = [...seenIds.current].some((id) => !ids.has(id));
+        seenIds.current = ids;
+        setInflight({ data: r, at: Date.now() });
+        if (finished) void refreshNewestRef.current();
+      } catch {
+        // Aborted, signed out or unreachable: the list stays as it was.
+      }
+    };
+    const stop = () => {
+      window.clearInterval(timer);
+      timer = 0;
+      ac?.abort();
+    };
+    const start = () => {
+      stop();
+      void poll();
+      timer = window.setInterval(() => void poll(), INFLIGHT_POLL_MS);
+    };
+    const onVisibility = () => (document.visibilityState === "visible" ? start() : stop());
+    if (document.visibilityState === "visible") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      stop();
+    };
+  }, []);
 
   const loadOlder = useCallback(async () => {
     if (!cur || !cur.cursor || moreBusy) return;
@@ -167,6 +234,7 @@ export function Requests() {
   return (
     <>
       {head}
+      {inflight && inflight.data.in_flight.length > 0 && <InFlightList data={inflight.data} fetchedAt={inflight.at} onSession={setSession} />}
       <section className="card table-card" aria-label={t("请求记录")}>
         <div className="toolbar">
           <SearchInput value={qInput} onChange={setQInput} placeholder={t("搜索请求 ID、账号、会话、模型")} label={t("搜索请求")} />
@@ -174,10 +242,11 @@ export function Requests() {
             <option value="">{t("全部模型")}</option>
             {modelOptions.map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
-          <select className="select sm" name="status" value={status} onChange={(e) => setStatus(e.target.value as "" | "ok" | "err")} aria-label={t("按请求状态筛选")}>
+          <select className="select sm" name="status" value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)} aria-label={t("按请求状态筛选")}>
             <option value="">{t("全部状态")}</option>
             <option value="ok">{t("成功")}</option>
             <option value="err">{t("失败")}</option>
+            <option value="interrupted">{t("中断")}</option>
           </select>
           {session && (
             <span className="filter-chip">

@@ -48,12 +48,15 @@ export function Layout() {
   useEffect(() => setNavOpen(false), [loc.pathname]);
 
   const reqId = params.get("req") ?? "";
+  const reqSession = params.get("rsess") ?? "";
   const requestLink = useMemo(
     () => ({
-      open: (id: string) =>
+      open: (id: string, session?: string) =>
         setParams((p) => {
           const n = new URLSearchParams(p);
           n.set("req", id);
+          if (session) n.set("rsess", session);
+          else n.delete("rsess");
           return n;
         }),
       enabled: !!info?.request_log,
@@ -64,6 +67,7 @@ export function Layout() {
     setParams((p) => {
       const n = new URLSearchParams(p);
       n.delete("req");
+      n.delete("rsess");
       return n;
     });
 
@@ -166,7 +170,7 @@ export function Layout() {
           </main>
         </div>
       </div>
-      <RequestDrawer id={reqId} onClose={closeRequest} />
+      <RequestDrawer id={reqId} session={reqSession} onClose={closeRequest} />
     </RequestLinkContext.Provider>
   );
 }

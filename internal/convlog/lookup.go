@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ErrNotFound reports a request the log cannot show: never logged, evicted
@@ -71,9 +72,79 @@ func (l *Logger) Lookup(req string) (*Detail, error) {
 	}
 	// Lines still queued for the writer belong to the answer.
 	l.Flush()
+	return l.detailFromFile(req, entry.SID, entry.File)
+}
 
-	// The path comes from the index, never from the caller.
-	file, err := os.Open(filepath.Join(l.root, sessionsDir, filepath.FromSlash(entry.File)))
+// ValidSessionID reports whether sid has the shape of a session id a caller
+// may name: 1 to 64 letters, digits, '_' or '-'. Session files are never
+// opened by a path built from it (see LookupInSession).
+func ValidSessionID(sid string) bool {
+	if sid == "" || len(sid) > 64 {
+		return false
+	}
+	for i := range len(sid) {
+		c := sid[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// LookupInSession is Lookup for a request that is not in the request index,
+// as after a restart: the caller names the session, and the request is read
+// from that session's file. The file is found by walking the log's sessions
+// directory for the name a session file has (<time>_<sid>.jsonl); sid never
+// becomes part of a path. ErrNotFound when sid is not a session id, no file
+// carries it, or the request is not in it.
+func (l *Logger) LookupInSession(req, sid string) (*Detail, error) {
+	if l == nil || req == "" || !ValidSessionID(sid) {
+		return nil, ErrNotFound
+	}
+	l.Flush()
+	rel := l.findSessionFile(sid)
+	if rel == "" {
+		return nil, ErrNotFound
+	}
+	return l.detailFromFile(req, sid, rel)
+}
+
+// findSessionFile returns the slash-separated path, relative to sessions/, of
+// the session file of sid; "" when there is none.
+func (l *Logger) findSessionFile(sid string) string {
+	suffix := "_" + sid + ".jsonl"
+	root := filepath.Join(l.root, sessionsDir)
+	found := ""
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return nil
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, suffix) {
+			return nil
+		}
+		// What precedes the suffix is the file's start time, which has no '_':
+		// a sid that is the tail of a longer one ("abc" of "s_abc") must not match.
+		if prefix := strings.TrimSuffix(name, suffix); prefix == "" || strings.Contains(prefix, "_") {
+			return nil
+		}
+		if rel, err := filepath.Rel(root, path); err == nil {
+			found = filepath.ToSlash(rel)
+		}
+		return nil
+	})
+	return found
+}
+
+// detailFromFile builds the Detail of req from the session file at entryFile
+// (slash-separated, relative to sessions/).
+func (l *Logger) detailFromFile(req, sid, entryFile string) (*Detail, error) {
+	// The path comes from the index or from a directory walk, never from the caller.
+	file, err := os.Open(filepath.Join(l.root, sessionsDir, filepath.FromSlash(entryFile)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -82,7 +153,7 @@ func (l *Logger) Lookup(req string) (*Detail, error) {
 	}
 	defer file.Close()
 
-	detail := &Detail{Req: req, SID: entry.SID, File: sessionsDir + "/" + entry.File, Events: []json.RawMessage{}}
+	detail := &Detail{Req: req, SID: sid, File: sessionsDir + "/" + entryFile, Events: []json.RawMessage{}}
 	turnAt := make(map[string]int)
 	var turns []TurnSummary
 	scanner := bufio.NewScanner(file)

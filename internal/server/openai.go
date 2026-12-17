@@ -50,7 +50,9 @@ type Server struct {
 	mux       *http.ServeMux
 	convlog   *convlog.Logger   // nil when conversation logging is off
 	history   *reqhistory.Store // nil when the request history is off
-	probeURL  string            // fixed HTTPS IP echo endpoint (overridable in unit tests)
+	// inflight lists the completion requests being served (inflight.go).
+	inflight inflightRegistry
+	probeURL string // fixed HTTPS IP echo endpoint (overridable in unit tests)
 	// oauthBaseURL and oauthTenantBase point sign-in calls at mocks in tests.
 	oauthBaseURL    string
 	oauthTenantBase string
@@ -193,6 +195,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/playground/models", s.withAdminSession(s.handleModels))
 	s.mux.HandleFunc("/admin/playground/chat", s.withRequestLog(s.withAdminSession(s.handleChatCompletions)))
 	s.mux.HandleFunc("/admin/requests", s.withAdminAuth(s.handleAdminRequests))
+	s.mux.HandleFunc("/admin/requests/inflight", s.withAdminAuth(s.handleAdminRequestsInflight))
 	s.mux.HandleFunc("/admin/requests/detail", s.withAdminAuth(s.handleAdminRequestDetail))
 	s.mux.HandleFunc("/admin/requests/content", s.withAdminAuth(s.handleAdminRequestContent))
 	s.mux.HandleFunc("/admin/requests/search", s.withAdminAuth(s.handleAdminRequestSearch))
@@ -555,7 +558,17 @@ func (s *Server) handleAdminRequestDetail(w http.ResponseWriter, r *http.Request
 		writeOpenAIError(w, http.StatusBadRequest, "missing_id", "invalid_request_error", "Query parameter id is required.")
 		return
 	}
+	session := strings.TrimSpace(r.URL.Query().Get("session"))
+	if session != "" && !convlog.ValidSessionID(session) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_session", "invalid_request_error", "Query parameter session is not a session id.")
+		return
+	}
 	detail, err := s.convlog.Lookup(id)
+	if errors.Is(err, convlog.ErrNotFound) && session != "" {
+		// The request index is empty after a restart; the session file is
+		// still there.
+		detail, err = s.convlog.LookupInSession(id, session)
+	}
 	if errors.Is(err, convlog.ErrNotFound) {
 		writeOpenAIError(w, http.StatusNotFound, "request_not_found", "invalid_request_error",
 			"This request is not in the log: it is from before the last restart, or its log has expired.")

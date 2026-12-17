@@ -237,6 +237,12 @@ const dict: Record<string, string> = {
   "多个": "Several",
   "请求状态": "Status",
   "按请求状态筛选": "Filter by status",
+  "进行中的请求": "Requests in flight",
+  "进行中 · {n}": "In flight · {n}",
+  "已运行超过 2 分钟，可能卡住了": "Running for over 2 minutes; it may be stuck",
+  "还有 {n} 个": "and {n} more",
+  "中断": "Interrupted",
+  "网关停止时这个请求还没结束": "The gateway stopped before this request finished",
 };
 
 export default dict;
