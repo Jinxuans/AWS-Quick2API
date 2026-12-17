@@ -1,0 +1,289 @@
+import { useEffect, useState, type SyntheticEvent } from "react";
+import { Link } from "react-router-dom";
+import { api, errMessage, ApiError } from "../api";
+import { useApp, usePoll } from "../store";
+import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
+import { Modal } from "../components/Modal";
+import { OnboardingSection } from "../components/Onboarding";
+import { BILLING_MODES, NewKeyDialog, type KeyLimits, type KeyList } from "../components/KeyParts";
+import { Button, Empty, ErrorLine, Field, IconButton, Pill, copyText } from "../components/ui";
+
+interface KeysConfig {
+  hash: string;
+  api_keys: KeyList;
+}
+type KeyItem = KeyList["keys"][number];
+
+const BLOCKED: Record<string, string> = { expired: "已过期", daily_requests: "今日请求已用完", total_tokens: "Token 已用完" };
+
+/** A key's limits (without the name and expiry, which have their own places) and what it has used. */
+function describeKey(l?: KeyLimits) {
+  const p = l?.policy;
+  const u = l?.usage ?? {};
+  const rules: string[] = [];
+  if (p?.models?.length) rules.push("模型 " + p.models.join(", "));
+  if (p?.daily_requests) rules.push(`每日 ${fmtNum(u.day_requests)} / ${fmtNum(p.daily_requests)} 次`);
+  if (p?.total_tokens) rules.push(`Token ${fmtCompact(u.tokens)} / ${fmtCompact(p.total_tokens)}`);
+  if (p?.max_concurrent) rules.push(`并发 ${p.max_concurrent}`);
+  if (p?.rpm) rules.push(`每分钟 ${p.rpm} 次`);
+  if (p?.allowed_ips?.length) rules.push(`限 ${p.allowed_ips.length} 个 IP / 网段`);
+  if (p?.billing_mode) rules.push("计费：" + (BILLING_MODES.find(([m]) => m === p.billing_mode)?.[1] ?? p.billing_mode));
+  const used = [
+    `今日 ${fmtNum(l?.today?.requests ?? 0)} 次，${fmtCompact(l?.today?.total_tokens ?? 0)} Token`,
+    `本月 ${fmtNum(l?.month?.requests ?? 0)} 次，${fmtCompact(l?.month?.total_tokens ?? 0)} Token`,
+  ];
+  if (!p?.total_tokens) used.push(`累计 ${fmtCompact(u.tokens)} Token`);
+  return {
+    name: p?.name ?? "",
+    expires: p?.expires_at ? "到期 " + fmtFullDateTime(p.expires_at) : "不过期",
+    blocked: l?.blocked ? (BLOCKED[l.blocked] ?? l.blocked) : "",
+    rules: rules.length ? rules.join(" · ") : "不限模型和额度",
+    used: used.join(" · "),
+  };
+}
+
+export function Keys() {
+  const { toast, confirm } = useApp();
+  const cfg = usePoll((signal) => api<KeysConfig>("/admin/config", { signal }), [], { live: false });
+  const view = cfg.data;
+  const [newKey, setNewKey] = useState("");
+  const [limitFor, setLimitFor] = useState("");
+  const [busy, setBusy] = useState(false);
+  const baseUrl = location.origin + "/v1";
+
+  const onError = async (e: unknown, what: string) => {
+    if (e instanceof ApiError && e.unauthorized) return;
+    if (e instanceof ApiError && e.code === "config_changed") {
+      toast("config.yaml 在此期间被改过，已重新载入，请重试", "err");
+      cfg.reload();
+      return;
+    }
+    toast(`${what}失败：${errMessage(e)}`, "err");
+  };
+
+  const create = async () => {
+    if (!view) return;
+    setBusy(true);
+    try {
+      const res = await api<{ key?: string }>("/admin/config/keys", { body: { hash: view.hash, kind: "api_keys", action: "create", id: "" } });
+      if (res.key) setNewKey(res.key);
+      cfg.reload();
+    } catch (e) {
+      await onError(e, "生成");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (id: string) => {
+    if (!view) return;
+    if (!(await confirm({ title: "吊销 Key", body: "吊销后使用这个 Key 的客户端会立即无法访问。", confirmLabel: "吊销", danger: true }))) return;
+    try {
+      await api("/admin/config/keys", { body: { hash: view.hash, kind: "api_keys", action: "revoke", id } });
+      toast("已吊销");
+      cfg.reload();
+    } catch (e) {
+      await onError(e, "吊销");
+    }
+  };
+
+  // The list only carries masked keys; the full secret comes from an explicit copy request.
+  const copyKey = async (id: string) => {
+    try {
+      const full = await api<{ snippets: { openai: { api_key: string } } }>("/admin/onboarding", { body: { id } });
+      const ok = await copyText(full.snippets.openai.api_key);
+      toast(ok ? "已复制完整 Key" : "剪贴板不可用，请手动复制", ok ? "ok" : "err");
+    } catch (e) {
+      toast(`复制失败：${errMessage(e)}`, "err");
+    }
+  };
+
+  if (!view) return cfg.error ? <ErrorLine onRetry={cfg.reload}>{cfg.error}</ErrorLine> : <div className="skeleton" style={{ height: 360 }} aria-busy="true" />;
+
+  const list = view.api_keys;
+  const locked = !!list.locked_by;
+  const onlyOne = list.keys.length === 1;
+
+  return (
+    <>
+      <div className="page-head">
+        <p className="page-sub">客户端带上这里的 Key 访问 <span className="mono">/v1/*</span>，就能通过本网关调用模型。每个客户端或同事一个 Key，可以分别限额、随时吊销。</p>
+        <Button variant="primary" icon="plus" loading={busy} disabled={locked} onClick={() => void create()}>生成新 Key</Button>
+      </div>
+
+      <section className="card kp-endpoint" aria-labelledby="kp-base-title">
+        <div className="card-body">
+          <h2 className="card-title" id="kp-base-title">Base URL</h2>
+          <div className="copy-row">
+            <input className="input mono-input" readOnly value={baseUrl} aria-labelledby="kp-base-title" onFocus={(e) => e.target.select()} />
+            <Button icon="copy" onClick={async () => toast((await copyText(baseUrl)) ? "已复制 Base URL" : "剪贴板不可用，请手动复制")}>复制</Button>
+          </div>
+          <p className="field-hint">客户端的 API 地址填它，密钥填下面任意一个 Key。</p>
+        </div>
+      </section>
+
+      <section className="card" aria-labelledby="kp-list-title">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title" id="kp-list-title">推理 Key{list.keys.length > 0 && <span className="kp-count">{list.keys.length}</span>}</h2>
+            <p className="card-desc">保存即生效。完整 Key 只在生成时显示一次，之后用「复制」取回。</p>
+          </div>
+        </div>
+        {list.keys.length === 0 ? (
+          <Empty title="还没有 Key">
+            <p>生成第一个 Key，再把它填进下面的客户端配置。</p>
+            <div className="kp-empty-action"><Button variant="primary" icon="plus" disabled={locked} loading={busy} onClick={() => void create()}>生成新 Key</Button></div>
+          </Empty>
+        ) : (
+          <ul className="kp-list">
+            {list.keys.map((k) => (
+              <KeyRow key={k.id} item={k} canRevoke={!locked && list.keys.length > 1} locked={locked}
+                onCopy={() => void copyKey(k.id)} onLimit={() => setLimitFor(k.id)} onRevoke={() => void revoke(k.id)} />
+            ))}
+          </ul>
+        )}
+        {(onlyOne || locked || list.from_file) && (
+          <div className="card-body kp-notes">
+            {onlyOne && !locked && <p className="field-hint">现在只有这一个 Key，所有客户端共用它。给每个客户端各生成一个，就能分别设置模型、额度和到期时间，出问题时只吊销那一个。</p>}
+            {locked && <p className="field-hint">由环境变量 {list.locked_by} 设置，不能在这里修改。</p>}
+            {list.from_file && <p className="field-hint">其中一个来自数据目录里的 api_key.txt；生成新 Key 后，它会一起写进 config.yaml。</p>}
+          </div>
+        )}
+      </section>
+
+      <OnboardingSection keys={list.keys} />
+
+      <p className="field-hint">脚本调用 <span className="mono">/admin/*</span> 用的管理 Key 在 <Link to="/settings">设置</Link> 里。</p>
+
+      <NewKeyDialog value={newKey} onClose={() => setNewKey("")} />
+      <KeyLimitDialog keyId={limitFor} item={list.keys.find((k) => k.id === limitFor)} onClose={() => setLimitFor("")} onChanged={() => cfg.reload()} />
+    </>
+  );
+}
+
+function KeyRow({ item, canRevoke, locked, onCopy, onLimit, onRevoke }: {
+  item: KeyItem; canRevoke: boolean; locked: boolean; onCopy: () => void; onLimit: () => void; onRevoke: () => void;
+}) {
+  const d = describeKey(item.limits);
+  return (
+    <li className="kp-key">
+      <div className="kp-key-main">
+        <div className="kp-key-id">
+          <span className="mono t-strong">{item.masked}</span>
+          <span className="mono t-muted">#{item.id}</span>
+          {d.name && <Pill tone="info">{d.name}</Pill>}
+          {d.blocked && <Pill tone="err">{d.blocked}</Pill>}
+        </div>
+        <p className="kp-line"><span className="kp-label">限制</span>{d.rules} · {d.expires}</p>
+        <p className="kp-line"><span className="kp-label">用量</span>{d.used}</p>
+      </div>
+      <div className="kp-key-actions">
+        <Button size="sm" icon="copy" onClick={onCopy} title="复制完整 Key">复制</Button>
+        <Button size="sm" variant="ghost" onClick={onLimit} title="可用模型、过期时间、每日请求数、总 Token 数、并发与每分钟请求数">限制</Button>
+        <a className="btn btn-ghost btn-sm" href={`/admin/keys/${item.id}/usage.csv`} download title="导出最近 31 天按模型拆分的用量 CSV">CSV</a>
+        <Button size="sm" variant="danger-ghost" disabled={!canRevoke} title={locked ? "由环境变量设置" : canRevoke ? "吊销后立即失效" : "最后一个推理 Key 不能吊销"} onClick={onRevoke}>吊销</Button>
+      </div>
+    </li>
+  );
+}
+
+function toLocalInput(sec: number): string {
+  const d = new Date(sec * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; item?: KeyItem; onClose: () => void; onChanged: () => void }) {
+  const { toast, confirm } = useApp();
+  const p = item?.limits?.policy;
+  const u = item?.limits?.usage ?? {};
+  const [name, setName] = useState("");
+  const [models, setModels] = useState("");
+  const [expires, setExpires] = useState("");
+  const [daily, setDaily] = useState("0");
+  const [tokens, setTokens] = useState("0");
+  const [concurrent, setConcurrent] = useState("0");
+  const [rpm, setRpm] = useState("0");
+  const [allowedIps, setAllowedIps] = useState("");
+  const [billing, setBilling] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!keyId) return;
+    setName(p?.name ?? "");
+    setModels((p?.models ?? []).join(", "));
+    setExpires(p?.expires_at ? toLocalInput(p.expires_at) : "");
+    setDaily(String(p?.daily_requests ?? 0));
+    setTokens(String(p?.total_tokens ?? 0));
+    setConcurrent(String(p?.max_concurrent ?? 0));
+    setRpm(String(p?.rpm ?? 0));
+    setAllowedIps((p?.allowed_ips ?? []).join("\n"));
+    setBilling(p?.billing_mode ?? "");
+    setError("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keyId]);
+
+  const act = async (action: "set" | "clear" | "reset_usage") => {
+    const body: Record<string, unknown> = { id: keyId, action };
+    if (action === "set") {
+      body.policy = {
+        name: name.trim(),
+        models: models.split(",").map((s) => s.trim()).filter(Boolean),
+        expires_at: expires ? Math.floor(new Date(expires).getTime() / 1000) : 0,
+        daily_requests: Math.max(0, parseInt(daily, 10) || 0),
+        total_tokens: Math.max(0, parseInt(tokens, 10) || 0),
+        max_concurrent: Math.max(0, parseInt(concurrent, 10) || 0),
+        rpm: Math.max(0, parseInt(rpm, 10) || 0),
+        allowed_ips: allowedIps.split("\n").map((line) => line.trim()).filter(Boolean),
+        billing_mode: billing,
+      };
+    }
+    if (action === "reset_usage" && !(await confirm({ title: "重置用量", body: "把这个 Key 的今日请求数、累计请求数和 Token 用量清零？", confirmLabel: "重置", danger: true }))) return;
+    try {
+      await api("/admin/config/key-policy", { body });
+      toast({ set: "已保存限制", clear: "已清除限制", reset_usage: "已重置用量" }[action]);
+      onChanged();
+      onClose();
+    } catch (e) {
+      setError(errMessage(e));
+    }
+  };
+
+  return (
+    <Modal open={!!keyId} onClose={onClose} className="dialog" label="Key 限制">
+      <form className="modal-form" onSubmit={(e: SyntheticEvent) => { e.preventDefault(); void act("set"); }}>
+        <div className="dialog-head"><div><h2 className="t-section">Key 限制</h2><p className="cell-sub mono">{item?.masked} #{keyId}</p></div><IconButton icon="x" label="关闭" onClick={onClose} /></div>
+        <div className="dialog-body">
+          <p className="t-caption">已用：今日 {fmtNum(u.day_requests)} 次 · 累计 {fmtNum(u.requests)} 次 · {fmtNum(u.tokens)} Token</p>
+          <Field label="备注名" htmlFor="kl-name"><input id="kl-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 CI、同事 A" /></Field>
+          <Field label="可用模型" htmlFor="kl-models" hint="逗号分隔，留空表示不限。"><input id="kl-models" className="mono-input" value={models} onChange={(e) => setModels(e.target.value)} placeholder="quick-fast, quick-smart" /></Field>
+          <Field label="过期时间" htmlFor="kl-exp" hint="留空表示不过期。"><input id="kl-exp" type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} /></Field>
+          <div className="form-row">
+            <Field label="每日请求数" htmlFor="kl-daily" hint="0 表示不限。"><input id="kl-daily" type="number" min={0} value={daily} onChange={(e) => setDaily(e.target.value)} /></Field>
+            <Field label="总 Token 数" htmlFor="kl-tokens" hint="0 表示不限。"><input id="kl-tokens" type="number" min={0} value={tokens} onChange={(e) => setTokens(e.target.value)} /></Field>
+          </div>
+          <div className="form-row">
+            <Field label="同时进行" htmlFor="kl-concurrent" hint="同一时刻最多几个请求，0 表示不限。"><input id="kl-concurrent" type="number" min={0} value={concurrent} onChange={(e) => setConcurrent(e.target.value)} /></Field>
+            <Field label="每分钟请求" htmlFor="kl-rpm" hint="滚动 60 秒内的请求数，0 表示不限。"><input id="kl-rpm" type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} /></Field>
+          </div>
+          <Field label="允许的 IP" htmlFor="kl-ips" hint="每行一个 IP 或 CIDR，留空表示不限；按可信代理后的客户端地址判断。">
+            <textarea id="kl-ips" className="mono-input" rows={3} value={allowedIps} onChange={(e) => setAllowedIps(e.target.value)} placeholder={"203.0.113.4\n10.0.0.0/8\n2001:db8::/32"} />
+          </Field>
+          <Field label="计费方式" htmlFor="kl-billing" hint="上游用量：按 Quick 报的用量，含 Quick 自己的提示词和工具。本地计数：按网关数的客户端请求，输入按客户端所用 API 的提示缓存规则拆分，输出用上游数字。决定返回给客户端的 usage 和这个 Key 的用量。">
+            <select id="kl-billing" value={billing} onChange={(e) => setBilling(e.target.value)}>
+              <option value="">跟随全局 billing_mode</option>
+              {BILLING_MODES.map(([m, text]) => <option key={m} value={m}>{text}（{m}）</option>)}
+            </select>
+          </Field>
+          {error && <div className="error-line" role="alert">{error}</div>}
+        </div>
+        <div className="dialog-foot">
+          <Button variant="danger-ghost" onClick={() => void act("reset_usage")}>重置用量</Button>
+          <Button onClick={() => void act("clear")} disabled={!p}>清除限制</Button>
+          <span className="grow" />
+          <Button type="submit" variant="primary">保存</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState, type SyntheticEvent } from "react";
 import { api, errMessage, ApiError } from "../api";
 import { useApp, usePoll } from "../store";
-import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
-import { Modal } from "../components/Modal";
+import { fmtFullDateTime } from "../format";
 import { Icon } from "../components/Icon";
-import { Button, ErrorLine, Field, IconButton, Pill, SearchInput, copyText } from "../components/ui";
-import { OnboardingSection } from "../components/Onboarding";
+import { Button, ErrorLine, Field, Pill, SearchInput } from "../components/ui";
+import { BILLING_MODES, NewKeyDialog, type KeyList } from "../components/KeyParts";
 
 /* ───────── wire types ───────── */
 
@@ -19,29 +18,12 @@ interface ConfigField {
   in_file?: boolean;
   comment?: string;
 }
-interface KeyUsageTotals {
-  requests?: number;
-  total_tokens?: number;
-}
-interface KeyLimits {
-  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string } | null;
-  usage?: { day_requests?: number; requests?: number; tokens?: number };
-  today?: KeyUsageTotals;
-  month?: KeyUsageTotals;
-  blocked?: string;
-}
-interface KeyList {
-  keys: { id: string; masked: string; limits?: KeyLimits }[];
-  locked_by?: string;
-  from_file?: boolean;
-}
 interface ConfigView {
   path: string;
   hash: string;
   error?: string;
   fields: ConfigField[];
   retired?: RetiredKey[];
-  api_keys: KeyList;
   admin_api_keys: KeyList;
   admin_password?: { locked_by?: string };
 }
@@ -59,7 +41,6 @@ const APPLY: Record<ConfigField["apply"], [string, "ok" | "info" | "muted"]> = {
   new_sessions: ["新会话生效", "info"],
   restart: ["重启后生效", "muted"],
 };
-const BLOCKED: Record<string, string> = { expired: "已过期", daily_requests: "今日请求已用完", total_tokens: "Token 已用完" };
 /** Why a check found no release: a short label, then what it means for the operator. */
 const UPDATE_ERROR: Record<string, { label: string; hint: (u: UpdateInfo) => string; raw?: boolean }> = {
   no_release: { label: "没有发布版本", hint: () => "仓库还没有发布过正式版本。" },
@@ -70,12 +51,6 @@ const UPDATE_ERROR: Record<string, { label: string; hint: (u: UpdateInfo) => str
   rate_limited: { label: "请求太频繁", hint: () => "GitHub 暂时限制了请求次数，过几分钟再检查。" },
   check_failed: { label: "连不上 GitHub", hint: () => "检查服务器的网络，或在下面的配置项里设置 proxy_url。", raw: true },
 };
-/** The billing modes of billing_mode and of a key's limits. */
-const BILLING_MODES: [string, string][] = [
-  ["upstream", "上游用量"],
-  ["local", "本地计数"],
-];
-
 /** Shown in an empty text setting: what leaving it empty means. */
 const EMPTY_MEANS: Record<string, string> = {
   tls_cert_file: "留空不启用 HTTPS",
@@ -99,7 +74,6 @@ export function Settings() {
   const [filter, setFilter] = useState("");
   const [saving, setSaving] = useState(false);
   const [newKey, setNewKey] = useState("");
-  const [limitFor, setLimitFor] = useState("");
 
   useEffect(() => setDirty({}), [view?.hash]);
 
@@ -158,11 +132,11 @@ export function Settings() {
     }
   };
 
-  const keyAction = async (kind: "api_keys" | "admin_api_keys", action: "create" | "revoke", id = "") => {
+  const keyAction = async (action: "create" | "revoke", id = "") => {
     if (!view) return;
-    if (action === "revoke" && !(await confirm({ title: "吊销 Key", body: "吊销后使用这个 Key 的客户端会立即无法访问。", confirmLabel: "吊销", danger: true }))) return;
+    if (action === "revoke" && !(await confirm({ title: "吊销 Key", body: "吊销后使用这个 Key 的脚本会立即无法访问。", confirmLabel: "吊销", danger: true }))) return;
     try {
-      const res = await api<{ key?: string }>("/admin/config/keys", { body: { hash: view.hash, kind, action, id } });
+      const res = await api<{ key?: string }>("/admin/config/keys", { body: { hash: view.hash, kind: "admin_api_keys", action, id } });
       if (res.key) setNewKey(res.key);
       else toast("已吊销");
       cfg.reload();
@@ -219,12 +193,8 @@ export function Settings() {
         </div>
       </section>
 
-      <KeyCard title="推理 API Key" desc={<>访问 <span className="mono">/v1/*</span>，保存即生效。</>} list={view.api_keys} kind="api_keys" inference
-        onCreate={() => void keyAction("api_keys", "create")} onRevoke={(id) => void keyAction("api_keys", "revoke", id)} onLimit={setLimitFor} />
-      <KeyCard title="管理 API Key" desc={<>脚本调用 <span className="mono">/admin/*</span>，不能访问 <span className="mono">/v1/*</span>。</>} list={view.admin_api_keys} kind="admin_api_keys"
-        onCreate={() => void keyAction("admin_api_keys", "create")} onRevoke={(id) => void keyAction("admin_api_keys", "revoke", id)} onLimit={() => {}} />
-
-      <OnboardingSection keys={view.api_keys.keys} />
+      <KeyCard title="管理 API Key" desc={<>脚本调用 <span className="mono">/admin/*</span>，不能访问 <span className="mono">/v1/*</span>。推理 Key 在「API Key」页。</>} list={view.admin_api_keys}
+        onCreate={() => void keyAction("create")} onRevoke={(id) => void keyAction("revoke", id)} />
 
       <PasswordCard view={view} onDone={() => cfg.reload()} onError={onError} />
 
@@ -236,24 +206,7 @@ export function Settings() {
         </div>
       )}
 
-      <Modal open={!!newKey} onClose={() => setNewKey("")} className="dialog dialog-sm" label="新 Key 已生成">
-        <div className="dialog-head"><h2 className="t-section">新 Key 已生成</h2></div>
-        <div className="dialog-body">
-          <p>这是完整 Key <strong>唯一一次</strong>显示，关闭后只能看到打码形式。请现在复制保存。</p>
-          <div className="copy-row">
-            <input id="new-key" name="new_key" className="mono-input" readOnly value={newKey} aria-label="新 Key" onFocus={(e) => e.target.select()} autoFocus />
-            <Button onClick={async () => toast((await copyText(newKey)) ? "已复制" : "剪贴板不可用，请手动复制")}>复制</Button>
-          </div>
-        </div>
-        <div className="dialog-foot"><Button variant="primary" onClick={() => setNewKey("")}>我已保存</Button></div>
-      </Modal>
-
-      <KeyLimitDialog
-        keyId={limitFor}
-        item={view.api_keys.keys.find((k) => k.id === limitFor)}
-        onClose={() => setLimitFor("")}
-        onChanged={() => cfg.reload()}
-      />
+      <NewKeyDialog value={newKey} onClose={() => setNewKey("")} />
     </>
   );
 }
@@ -344,42 +297,12 @@ function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown;
   }
 }
 
-/* ───────── keys ───────── */
+/* ───────── admin keys ───────── */
 
-/** A key's limits on one line (with what each has used) and its usage on the next. */
-function keyUsage(l?: KeyLimits) {
-  if (!l) return null;
-  const p = l.policy;
-  const u = l.usage ?? {};
-  const rules: string[] = [];
-  if (p?.name) rules.push(p.name);
-  if (p?.models?.length) rules.push("模型 " + p.models.join(", "));
-  if (p?.expires_at) rules.push("到期 " + fmtFullDateTime(p.expires_at));
-  if (p?.daily_requests) rules.push(`每日 ${fmtNum(u.day_requests)} / ${fmtNum(p.daily_requests)} 次`);
-  if (p?.total_tokens) rules.push(`Token ${fmtCompact(u.tokens)} / ${fmtCompact(p.total_tokens)}`);
-  if (p?.max_concurrent) rules.push(`并发 ${p.max_concurrent}`);
-  if (p?.rpm) rules.push(`每分钟 ${p.rpm} 次`);
-  if (p?.allowed_ips?.length) rules.push(`限 ${p.allowed_ips.length} 个 IP / 网段`);
-  if (p?.billing_mode) rules.push("计费：" + (BILLING_MODES.find(([m]) => m === p.billing_mode)?.[1] ?? p.billing_mode));
-  const used = [
-    `今日 ${fmtNum(l.today?.requests ?? 0)} 次，${fmtCompact(l.today?.total_tokens ?? 0)} Token`,
-    `本月 ${fmtNum(l.month?.requests ?? 0)} 次，${fmtCompact(l.month?.total_tokens ?? 0)} Token`,
-  ];
-  if (!p?.total_tokens) used.push(`累计 ${fmtCompact(u.tokens)} Token`);
-  const blocked = l.blocked ? BLOCKED[l.blocked] : "";
-  return (
-    <>
-      <span className={`key-limits${blocked ? " is-blocked" : ""}`}>{blocked ? blocked + " · " : ""}{rules.length ? rules.join(" · ") : "不限"}</span>
-      <span className="key-limits">{used.join(" · ")}</span>
-    </>
-  );
-}
-
-function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLimit }: {
-  title: string; desc: React.ReactNode; list: KeyList; kind: string; inference?: boolean;
-  onCreate: () => void; onRevoke: (id: string) => void; onLimit: (id: string) => void;
+function KeyCard({ title, desc, list, onCreate, onRevoke }: {
+  title: string; desc: React.ReactNode; list: KeyList;
+  onCreate: () => void; onRevoke: (id: string) => void;
 }) {
-  const last = kind === "api_keys" && list.keys.length <= 1;
   return (
     <section className="card">
       <div className="card-head">
@@ -392,12 +315,9 @@ function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLim
           <div key={k.id} className="key-row">
             <div className="key-main">
               <span className="mono">{k.masked} <span className="t-muted">#{k.id}</span></span>
-              {inference && keyUsage(k.limits)}
             </div>
             <div className="btn-row">
-              {inference && <Button size="sm" variant="ghost" onClick={() => onLimit(k.id)} title="可用模型、过期时间、每日请求数、总 Token 数、并发与每分钟请求数">限制</Button>}
-              {inference && <a className="btn btn-ghost btn-sm" href={`/admin/keys/${k.id}/usage.csv`} download title="导出最近 31 天按模型拆分的用量 CSV">CSV</a>}
-              <Button size="sm" variant="danger-ghost" disabled={!!list.locked_by || last} title={last ? "最后一个推理 Key 不能吊销" : "吊销后立即失效"} onClick={() => onRevoke(k.id)}>吊销</Button>
+              <Button size="sm" variant="danger-ghost" disabled={!!list.locked_by} title="吊销后立即失效" onClick={() => onRevoke(k.id)}>吊销</Button>
             </div>
           </div>
         ))}
@@ -405,107 +325,6 @@ function KeyCard({ title, desc, list, kind, inference, onCreate, onRevoke, onLim
         {list.from_file && <p className="field-hint">来自数据目录里的 api_key.txt；生成新 Key 后，这个 Key 会一起写进 config.yaml。</p>}
       </div>
     </section>
-  );
-}
-
-function toLocalInput(sec: number): string {
-  const d = new Date(sec * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; item?: { id: string; masked: string; limits?: KeyLimits }; onClose: () => void; onChanged: () => void }) {
-  const { toast, confirm } = useApp();
-  const p = item?.limits?.policy;
-  const u = item?.limits?.usage ?? {};
-  const [name, setName] = useState("");
-  const [models, setModels] = useState("");
-  const [expires, setExpires] = useState("");
-  const [daily, setDaily] = useState("0");
-  const [tokens, setTokens] = useState("0");
-  const [concurrent, setConcurrent] = useState("0");
-  const [rpm, setRpm] = useState("0");
-  const [allowedIps, setAllowedIps] = useState("");
-  const [billing, setBilling] = useState("");
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (!keyId) return;
-    setName(p?.name ?? "");
-    setModels((p?.models ?? []).join(", "));
-    setExpires(p?.expires_at ? toLocalInput(p.expires_at) : "");
-    setDaily(String(p?.daily_requests ?? 0));
-    setTokens(String(p?.total_tokens ?? 0));
-    setConcurrent(String(p?.max_concurrent ?? 0));
-    setRpm(String(p?.rpm ?? 0));
-    setAllowedIps((p?.allowed_ips ?? []).join("\n"));
-    setBilling(p?.billing_mode ?? "");
-    setError("");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keyId]);
-
-  const act = async (action: "set" | "clear" | "reset_usage") => {
-    const body: Record<string, unknown> = { id: keyId, action };
-    if (action === "set") {
-      body.policy = {
-        name: name.trim(),
-        models: models.split(",").map((s) => s.trim()).filter(Boolean),
-        expires_at: expires ? Math.floor(new Date(expires).getTime() / 1000) : 0,
-        daily_requests: Math.max(0, parseInt(daily, 10) || 0),
-        total_tokens: Math.max(0, parseInt(tokens, 10) || 0),
-        max_concurrent: Math.max(0, parseInt(concurrent, 10) || 0),
-        rpm: Math.max(0, parseInt(rpm, 10) || 0),
-        allowed_ips: allowedIps.split("\n").map((line) => line.trim()).filter(Boolean),
-        billing_mode: billing,
-      };
-    }
-    if (action === "reset_usage" && !(await confirm({ title: "重置用量", body: "把这个 Key 的今日请求数、累计请求数和 Token 用量清零？", confirmLabel: "重置", danger: true }))) return;
-    try {
-      await api("/admin/config/key-policy", { body });
-      toast({ set: "已保存限制", clear: "已清除限制", reset_usage: "已重置用量" }[action]);
-      onChanged();
-      onClose();
-    } catch (e) {
-      setError(errMessage(e));
-    }
-  };
-
-  return (
-    <Modal open={!!keyId} onClose={onClose} className="dialog" label="Key 限制">
-      <form className="modal-form" onSubmit={(e: SyntheticEvent) => { e.preventDefault(); void act("set"); }}>
-        <div className="dialog-head"><div><h2 className="t-section">Key 限制</h2><p className="cell-sub mono">{item?.masked} #{keyId}</p></div><IconButton icon="x" label="关闭" onClick={onClose} /></div>
-        <div className="dialog-body">
-          <p className="t-caption">已用：今日 {fmtNum(u.day_requests)} 次 · 累计 {fmtNum(u.requests)} 次 · {fmtNum(u.tokens)} Token</p>
-          <Field label="备注名" htmlFor="kl-name"><input id="kl-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 CI、同事 A" /></Field>
-          <Field label="可用模型" htmlFor="kl-models" hint="逗号分隔，留空表示不限。"><input id="kl-models" className="mono-input" value={models} onChange={(e) => setModels(e.target.value)} placeholder="quick-fast, quick-smart" /></Field>
-          <Field label="过期时间" htmlFor="kl-exp" hint="留空表示不过期。"><input id="kl-exp" type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} /></Field>
-          <div className="form-row">
-            <Field label="每日请求数" htmlFor="kl-daily" hint="0 表示不限。"><input id="kl-daily" type="number" min={0} value={daily} onChange={(e) => setDaily(e.target.value)} /></Field>
-            <Field label="总 Token 数" htmlFor="kl-tokens" hint="0 表示不限。"><input id="kl-tokens" type="number" min={0} value={tokens} onChange={(e) => setTokens(e.target.value)} /></Field>
-          </div>
-          <div className="form-row">
-            <Field label="同时进行" htmlFor="kl-concurrent" hint="同一时刻最多几个请求，0 表示不限。"><input id="kl-concurrent" type="number" min={0} value={concurrent} onChange={(e) => setConcurrent(e.target.value)} /></Field>
-            <Field label="每分钟请求" htmlFor="kl-rpm" hint="滚动 60 秒内的请求数，0 表示不限。"><input id="kl-rpm" type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} /></Field>
-          </div>
-          <Field label="允许的 IP" htmlFor="kl-ips" hint="每行一个 IP 或 CIDR，留空表示不限；按可信代理后的客户端地址判断。">
-            <textarea id="kl-ips" className="mono-input" rows={3} value={allowedIps} onChange={(e) => setAllowedIps(e.target.value)} placeholder={"203.0.113.4\n10.0.0.0/8\n2001:db8::/32"} />
-          </Field>
-          <Field label="计费方式" htmlFor="kl-billing" hint="上游用量：按 Quick 报的用量，含 Quick 自己的提示词和工具。本地计数：按网关数的客户端请求，输入按客户端所用 API 的提示缓存规则拆分，输出用上游数字。决定返回给客户端的 usage 和这个 Key 的用量。">
-            <select id="kl-billing" value={billing} onChange={(e) => setBilling(e.target.value)}>
-              <option value="">跟随全局 billing_mode</option>
-              {BILLING_MODES.map(([m, text]) => <option key={m} value={m}>{text}（{m}）</option>)}
-            </select>
-          </Field>
-          {error && <div className="error-line" role="alert">{error}</div>}
-        </div>
-        <div className="dialog-foot">
-          <Button variant="danger-ghost" onClick={() => void act("reset_usage")}>重置用量</Button>
-          <Button onClick={() => void act("clear")} disabled={!p}>清除限制</Button>
-          <span className="grow" />
-          <Button type="submit" variant="primary">保存</Button>
-        </div>
-      </form>
-    </Modal>
   );
 }
 

@@ -1,3 +1,4 @@
+import { lazy, Suspense, type ReactNode } from "react";
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { useApp } from "./store";
 import { Layout } from "./components/Layout";
@@ -6,10 +7,22 @@ import { Login } from "./pages/Login";
 import { Overview } from "./pages/Overview";
 import { Accounts } from "./pages/Accounts";
 import { Requests } from "./pages/Requests";
-import { Usage } from "./pages/Usage";
 import { Logs } from "./pages/Logs";
-import { Playground } from "./pages/Playground";
-import { Settings } from "./pages/Settings";
+
+// The heavier pages load on first visit; the shell and the landing pages stay in the main bundle.
+const Keys = lazy(() => import("./pages/Keys").then((m) => ({ default: m.Keys })));
+const Usage = lazy(() => import("./pages/Usage").then((m) => ({ default: m.Usage })));
+const Playground = lazy(() => import("./pages/Playground").then((m) => ({ default: m.Playground })));
+const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
+
+/** One route: a render failure or a failed chunk load stays inside the page, the shell stays up. */
+function Page({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <ErrorBoundary title={title}>
+      <Suspense fallback={<div className="skeleton" style={{ height: 360 }} aria-busy="true" />}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+}
 
 export function App() {
   const { auth } = useApp();
@@ -21,11 +34,12 @@ export function App() {
         <Route element={<Layout />}>
           <Route index element={<ErrorBoundary title="概览"><Overview /></ErrorBoundary>} />
           <Route path="accounts" element={<ErrorBoundary title="账号池"><Accounts /></ErrorBoundary>} />
+          <Route path="keys" element={<Page title="API Key"><Keys /></Page>} />
           <Route path="requests" element={<ErrorBoundary title="请求记录"><Requests /></ErrorBoundary>} />
-          <Route path="usage" element={<ErrorBoundary title="用量统计"><Usage /></ErrorBoundary>} />
+          <Route path="usage" element={<Page title="用量统计"><Usage /></Page>} />
           <Route path="logs" element={<ErrorBoundary title="运行日志"><Logs /></ErrorBoundary>} />
-          <Route path="playground" element={<ErrorBoundary title="调试"><Playground /></ErrorBoundary>} />
-          <Route path="settings" element={<ErrorBoundary title="设置"><Settings /></ErrorBoundary>} />
+          <Route path="playground" element={<Page title="调试"><Playground /></Page>} />
+          <Route path="settings" element={<Page title="设置"><Settings /></Page>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

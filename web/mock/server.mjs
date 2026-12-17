@@ -379,6 +379,35 @@ const csvCell = (v) => {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
+// Inference keys, mutable so the Keys page can generate, limit and revoke them.
+const apiKeys = [
+  { id: "k1", full: "sk-q2a-9f3a0c7e51d24b8aa6f1c3d2e4b5a7f9", policy: null, usage: { day_requests: 41, requests: 1200, tokens: 9100000 } },
+  { id: "k2", full: "sk-q2a-02bc5d9e1a7f4c3b8e6d0a2f4c6e8b1d", policy: { name: "ci", models: ["quick-fast"], daily_requests: 500, total_tokens: 0, expires_at: 0 }, usage: { day_requests: 500, requests: 800, tokens: 1000 } },
+];
+const maskKey = (k) => k.slice(0, 7) + "…" + k.slice(-4);
+function keyList() {
+  return apiKeys.map((k) => {
+    const blocked = k.policy?.daily_requests && k.usage.day_requests >= k.policy.daily_requests ? "daily_requests" : undefined;
+    return { id: k.id, masked: maskKey(k.full), limits: { ...(k.policy ? { policy: k.policy } : {}), usage: k.usage, ...(blocked ? { blocked } : {}) } };
+  });
+}
+function onboardingFor(id, full) {
+  const k = apiKeys.find((x) => x.id === id) || apiKeys[0];
+  const key = full ? k.full : "{{API_KEY}}";
+  const base = "http://127.0.0.1:18082/v1";
+  return {
+    base_url: base,
+    key: { id: k.id, masked: maskKey(k.full) },
+    models: k.policy?.models?.length ? k.policy.models : ["quick-fast", "quick-balanced", "quick-smart"],
+    snippets: {
+      claude_code: { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18082", ANTHROPIC_AUTH_TOKEN: key, ANTHROPIC_MODEL: "quick-smart" }, settings_json: JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18082", ANTHROPIC_AUTH_TOKEN: key } }, null, 2) },
+      codex: { config_toml: `model = "quick-smart"\nmodel_provider = "quick2api"\n\n[model_providers.quick2api]\nname = "quick2api"\nbase_url = "${base}"\nexperimental_bearer_token = "${key}"\nwire_api = "responses"\n` },
+      openai: { base_url: base, model: "quick-smart", api_key: key },
+      ccswitch: { import_url: full ? `ccswitch://v1/import?resource=provider&app=claude&name=quick2api&endpoint=${encodeURIComponent(base)}&apiKey=${key}` : "" },
+    },
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
@@ -500,7 +529,43 @@ const server = http.createServer(async (req, res) => {
   if (p === "/admin/logs/clear") return json(res, 200, { status: "ok" });
   if (p === "/admin/config") {
     if (req.method === "PUT") return json(res, 200, { status: "ok", applied: ["debug"], restart: [] });
-    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: [{ id: "k1", masked: "sk-q2a…9f3a", limits: { usage: { day_requests: 41, requests: 1200, tokens: 9100000 } } }, { id: "k2", masked: "sk-q2a…02bc", limits: { policy: { name: "ci", models: ["quick-fast"], daily_requests: 500, total_tokens: 0, expires_at: 0 }, usage: { day_requests: 500, requests: 800, tokens: 1000 }, blocked: "daily_requests" } }] }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
+    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: keyList() }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
+  }
+  if (p === "/admin/config/keys" && req.method === "POST") {
+    const b = await readBody(req);
+    if (b.kind === "api_keys") {
+      if (b.action === "create") {
+        const id = "k" + (Math.max(0, ...apiKeys.map((k) => Number(k.id.slice(1)) || 0)) + 1);
+        const full = "sk-q2a-" + [...Array(32)].map(() => Math.floor(Math.random() * 16).toString(16)).join("");
+        apiKeys.push({ id, full, policy: null, usage: { day_requests: 0, requests: 0, tokens: 0 } });
+        return json(res, 200, { status: "ok", key: full, id });
+      }
+      if (b.action === "revoke") {
+        const i = apiKeys.findIndex((k) => k.id === b.id);
+        if (i < 0) return fail(res, 404, "key_not_found", "No such key.");
+        if (apiKeys.length === 1) return fail(res, 400, "last_key", "Keep at least one key.");
+        apiKeys.splice(i, 1);
+        return json(res, 200, { status: "ok" });
+      }
+    }
+    return json(res, 200, { status: "ok" });
+  }
+  if (p === "/admin/config/key-policy" && req.method === "POST") {
+    const b = await readBody(req);
+    const k = apiKeys.find((x) => x.id === b.id);
+    if (!k) return fail(res, 404, "key_not_found", "No such key.");
+    if (b.action === "set") k.policy = b.policy;
+    else if (b.action === "clear") k.policy = null;
+    else if (b.action === "reset_usage") k.usage = { day_requests: 0, requests: 0, tokens: 0 };
+    return json(res, 200, { status: "ok" });
+  }
+  if (p === "/admin/onboarding") {
+    if (req.method === "POST") return json(res, 200, onboardingFor((await readBody(req)).id, true));
+    return json(res, 200, onboardingFor(url.searchParams.get("key") || "", false));
+  }
+  if (/^\/admin\/keys\/[^/]+\/usage\.csv$/.test(p)) {
+    res.writeHead(200, { "Content-Type": "text/csv" });
+    return res.end("day,model,requests,tokens\n2026-12-16,quick-fast,12,3400\n2026-12-17,quick-smart,29,98000\n");
   }
   if (p === "/admin/update/check") return json(res, 200, { current: "v0.9.0-mock", current_known: true, latest: "v0.9.1", available: true, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
   if (p === "/admin/config/retired") return json(res, 200, { hash: "h2", applied: [], restart: [] });

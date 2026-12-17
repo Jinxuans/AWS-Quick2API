@@ -8,12 +8,13 @@ import { Alerts } from "../components/Alerts";
 import { PoolBar } from "../components/PoolBar";
 import { HourlyChart } from "../components/HourlyChart";
 import { RequestsTable } from "../components/RequestsTable";
-import { Button, Empty, ErrorLine, Meter } from "../components/ui";
+import { Button, Empty, ErrorLine, IconButton, Meter, copyText } from "../components/ui";
+import { Icon } from "../components/Icon";
 import { AddAccountDialog } from "./AddAccountDialog";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 
 export function Overview() {
-  const { summary, summaryError, reloadSummary, refresh } = useApp();
+  const { summary, summaryError, reloadSummary, refresh, toast } = useApp();
   const nav = useNavigate();
   const [adding, setAdding] = useState(false);
   const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
@@ -41,6 +42,12 @@ export function Overview() {
       {summaryError && !summary && <ErrorLine onRetry={reloadSummary}>无法读取账号池：{summaryError}</ErrorLine>}
       {summary && <ErrorBoundary title="账号池提醒"><Alerts alerts={summary.alerts} onShow={filterAccounts} /></ErrorBoundary>}
 
+      {summary && (summary.total === 0 || (m && m.totals.requests === 0)) && (
+        <ErrorBoundary title="新手指引">
+          <FirstRun accounts={summary.total} onAdd={() => setAdding(true)} toast={toast} />
+        </ErrorBoundary>
+      )}
+
       <ErrorBoundary title="账号池">
       <section className="card" aria-labelledby="pool-title">
         <div className="card-head">
@@ -55,7 +62,10 @@ export function Overview() {
         <div className="card-body">
           {summary ? (
             summary.total === 0 ? (
-              <Empty title="还没有账号">点击右上角「添加账号」，登录或导入第一个 Amazon Quick 账号。</Empty>
+              <Empty title="还没有账号">
+                <p>添加账号后，这里会显示各状态的账号数量和配额。</p>
+                <p style={{ marginTop: 12 }}><Button size="sm" variant="primary" icon="plus" onClick={() => setAdding(true)}>添加第一个账号</Button></p>
+              </Empty>
             ) : (
               <>
                 <PoolBar summary={summary} onToggle={filterAccounts} />
@@ -118,7 +128,7 @@ export function Overview() {
           {!capacity ? (
             <div className="skeleton" style={{ height: 76 }} />
           ) : capacity.burn_window_hours < 1 ? (
-            <Empty title="数据不足">至少需要 1 小时的配额读数才能估算消耗速度；网关重启后这段历史从头开始。</Empty>
+            <Empty title="数据不足">至少需要 1 小时的配额读数才能估算消耗速度；网关重启后这段历史从头开始，请先添加账号并发起请求，稍后再来查看。</Empty>
           ) : (
             <dl className="facts">
               <div>
@@ -166,7 +176,7 @@ export function Overview() {
             <Link className="btn btn-ghost btn-sm" to="/usage">全部统计</Link>
           </div>
           <div className="card-body">
-            {!m ? <div className="skeleton" style={{ height: 150 }} /> : m.by_model.length === 0 ? <Empty title="还没有模型调用" /> : <ModelBars models={m.by_model} />}
+            {!m ? <div className="skeleton" style={{ height: 150 }} /> : m.by_model.length === 0 ? <Empty title="还没有模型调用">用客户端向网关发起一次请求，或去 <Link className="link" to="/playground">调试页</Link> 试一条消息。</Empty> : <ModelBars models={m.by_model} />}
           </div>
         </section>
         </ErrorBoundary>
@@ -198,7 +208,7 @@ export function Overview() {
           {!served ? (
             <div className="skeleton" style={{ height: 90 }} />
           ) : servedModes.length === 0 ? (
-            <Empty title="还没有模型报告">请求完成后 Quick 会报告实际服务的模型。</Empty>
+            <Empty title="还没有模型报告">请求完成后 Quick 会报告实际服务的模型；可以先去 <Link className="link" to="/playground">调试页</Link> 发一条消息。</Empty>
           ) : (
             <div className="table-wrap">
               <table className="data" aria-label="各档位实际服务的模型">
@@ -228,6 +238,71 @@ export function Overview() {
 
       <AddAccountDialog open={adding} onClose={() => setAdding(false)} onDone={() => { reloadSummary(); refresh(); }} />
     </>
+  );
+}
+
+const HINT_KEY = "q2a_firstrun_hint_dismissed";
+
+function FirstRun({ accounts, onAdd, toast }: { accounts: number; onAdd: () => void; toast: (text: string, kind?: "ok" | "err") => void }) {
+  const baseURL = `${location.origin}/v1`;
+  const [hidden, setHidden] = useState(() => localStorage.getItem(HINT_KEY) === "1");
+  const hasAccounts = accounts > 0;
+
+  const copy = async () => toast((await copyText(baseURL)) ? "已复制 Base URL" : "剪贴板不可用，请手动复制", "ok");
+
+  if (hasAccounts) {
+    if (hidden) return null;
+    return (
+      <div className="firstrun-hint" role="note">
+        <p className="firstrun-hint-text">
+          <strong>账号已就绪，还没有请求。</strong> 把 <span className="mono">{baseURL}</span> 和 API 密钥填进你的客户端，发起第一次请求。
+        </p>
+        <Button size="sm" icon="copy" onClick={() => void copy()}>复制 Base URL</Button>
+        <Link className="btn btn-primary btn-sm" to="/keys">获取 API 密钥</Link>
+        <IconButton icon="x" label="不再提示" onClick={() => { localStorage.setItem(HINT_KEY, "1"); setHidden(true); }} />
+      </div>
+    );
+  }
+
+  return (
+    <section className="card firstrun" aria-labelledby="firstrun-title">
+      <div className="card-head">
+        <div>
+          <h2 className="card-title" id="firstrun-title">两步开始使用</h2>
+          <p className="card-desc">先接入账号，再把网关地址和密钥填进你的客户端。</p>
+        </div>
+      </div>
+      <ol className="firstrun-steps">
+        <li className="firstrun-step is-next">
+          <span className="firstrun-no" aria-hidden="true">1</span>
+          <div className="firstrun-body">
+            <div>
+              <h3 className="firstrun-name">添加第一个账号</h3>
+              <p className="firstrun-text">登录或导入 Amazon Quick 账号，网关用它们转发请求。</p>
+            </div>
+            <div className="firstrun-actions">
+              <Button variant="primary" icon="plus" onClick={onAdd}>添加账号</Button>
+            </div>
+          </div>
+        </li>
+        <li className="firstrun-step">
+          <span className="firstrun-no" aria-hidden="true">2</span>
+          <div className="firstrun-body">
+            <div>
+              <h3 className="firstrun-name">复制 Base URL 与 API 密钥</h3>
+              <p className="firstrun-text">在客户端里填入下面的地址，并使用你的 API 密钥。</p>
+            </div>
+            <div className="firstrun-url">
+              <input value={baseURL} readOnly aria-label="Base URL" onFocus={(e) => e.currentTarget.select()} />
+              <Button icon="copy" onClick={() => void copy()}>复制</Button>
+            </div>
+            <div className="firstrun-actions">
+              <Link className="btn btn-secondary" to="/keys"><Icon name="key" size={15} />创建 / 查看 API 密钥</Link>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </section>
   );
 }
 

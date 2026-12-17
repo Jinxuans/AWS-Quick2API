@@ -1,0 +1,56 @@
+/* First-run guidance (Overview) and the sign-in screen. */
+
+/* ───── sign-in ───── */
+.login { position: relative; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 56px 16px 24px; }
+.login-theme { position: absolute; top: 14px; right: 14px; }
+.login-theme.theme-switch button { flex: none; width: 32px; height: 32px; }
+.login-card {
+  width: min(400px, 100%); display: flex; flex-direction: column; gap: 16px; padding: 28px;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg);
+}
+.login-head { display: flex; flex-direction: column; gap: 14px; }
+.login-brand { display: flex; align-items: center; gap: 10px; }
+.login-brand-name { font-size: 15px; font-weight: 600; letter-spacing: -0.005em; }
+.login-title { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+.login-sub { font-size: 13px; line-height: 1.55; color: var(--text-3); margin-top: 4px; }
+.login-hint {
+  display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: var(--radius);
+  background: var(--card-2); border: 1px solid var(--border); color: var(--text-3); font-size: 12px; line-height: 1.55;
+}
+.login-hint svg { flex: none; margin-top: 2px; }
+.login-hint code { white-space: nowrap; font-size: 11.5px; color: var(--text-2); background: var(--muted-bg); padding: 1px 5px; border-radius: 4px; }
+.login-foot { font-size: 12px; color: var(--text-4); text-align: center; }
+@media (max-width: 640px) {
+  .login { justify-content: flex-start; padding-top: 64px; }
+  .login-card { padding: 22px 18px; }
+}
+
+/* ───── first-run card (Overview) ───── */
+.firstrun { border-color: var(--primary-30); background: linear-gradient(var(--primary-8), var(--primary-8)), var(--card); }
+.firstrun-steps { list-style: none; margin: 0; padding: 4px 16px 16px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.firstrun-step {
+  display: flex; gap: 12px; align-items: flex-start; min-width: 0; padding: 14px;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.firstrun-no {
+  flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 999px;
+  border: 1px solid var(--border-3); color: var(--text-2); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.firstrun-step.is-next .firstrun-no { background: var(--solid); border-color: var(--solid); color: var(--on-solid); }
+.firstrun-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.firstrun-name { font-size: 14px; font-weight: 600; }
+.firstrun-text { font-size: 12.5px; line-height: 1.55; color: var(--text-3); margin-top: 2px; }
+.firstrun-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.firstrun-url { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.firstrun-url input { flex: 1 1 200px; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+.firstrun .btn, .firstrun-hint .btn { min-height: 32px; }
+@media (max-width: 760px) { .firstrun-steps { grid-template-columns: minmax(0, 1fr); } }
+
+/* ───── one-line hint once accounts exist but nothing has been requested ───── */
+.firstrun-hint {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 10px 12px 10px 16px;
+  background: var(--primary-8); border: 1px solid var(--primary-30); border-radius: var(--radius-lg);
+}
+.firstrun-hint-text { flex: 1 1 260px; min-width: 0; font-size: 13px; color: var(--text-2); }
+.firstrun-hint-text strong { color: var(--text); font-weight: 600; }
+.firstrun-hint .icon-btn { width: 32px; height: 32px; }

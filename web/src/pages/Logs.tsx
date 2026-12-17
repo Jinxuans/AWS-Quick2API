@@ -16,6 +16,13 @@ const LEVELS = [
 type Level = (typeof LEVELS)[number]["value"];
 const CAP = 1000;
 
+/** Append entries not already held. Overlapping polls and the initial load can return the same lines; the list key is seq, so it must stay unique. */
+function mergeEntries(cur: LogEntry[], incoming: LogEntry[]): LogEntry[] {
+  const seen = new Set(cur.map((e) => e.seq));
+  const fresh = incoming.filter((e) => !seen.has(e.seq) && seen.add(e.seq));
+  return fresh.length ? [...cur, ...fresh].slice(-CAP) : cur;
+}
+
 export function Logs() {
   const { tick, toast, confirm } = useApp();
   const link = useRequestLink();
@@ -39,7 +46,7 @@ export function Logs() {
       if (!full && latest.current > 0) p.set("since", String(latest.current));
       const page = await api<LogPage>("/admin/logs?" + p.toString());
       setError("");
-      setEntries((cur) => (full ? page.entries : page.entries.length ? [...cur, ...page.entries].slice(-CAP) : cur));
+      setEntries((cur) => mergeEntries(full ? [] : cur, page.entries));
       latest.current = page.latest_seq || latest.current;
       setBuffered(page.total_buffered);
       setTags(page.tags ?? []);

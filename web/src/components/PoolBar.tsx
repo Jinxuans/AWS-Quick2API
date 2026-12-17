@@ -15,9 +15,15 @@ export function PoolBar({ summary, selected = [], onToggle, compact }: Props) {
   const active = selected.length > 0;
   const items = STATE_ORDER.map((s) => ({ s, n: summary.states[s] ?? 0 }));
   const label = (s: AccountState, n: number) => `${STATE_LABEL[s]}：${fmtNum(n)} 个（${((n / total) * 100).toFixed(n / total < 0.1 ? 1 : 0)}%）· ${STATE_HINT[s]}`;
+  const available = summary.states.available ?? 0;
+  const exhausted = summary.states.monthly_quota ?? 0;
 
   return (
     <div className={`poolbar${compact ? " compact" : ""}`}>
+      <p className="poolbar-headline">
+        <span className="poolbar-lead"><span className="poolbar-lead-n">可用 {fmtNum(available)}</span> / 共 {fmtNum(summary.total)}</span>
+        {exhausted > 0 && <span className="t-muted"> · {fmtNum(exhausted)} 已用完额度</span>}
+      </p>
       <div className="poolbar-track" role="img" aria-label={items.filter((i) => i.n > 0).map((i) => `${STATE_LABEL[i.s]} ${i.n}`).join("，")}>
         {summary.total === 0 && <div className="poolbar-empty" />}
         {items
@@ -25,7 +31,7 @@ export function PoolBar({ summary, selected = [], onToggle, compact }: Props) {
           .map(({ s, n }) => {
             const dim = active && !selected.includes(s);
             const style = { flexGrow: n, background: `var(--st-${s})` };
-            const cls = `poolbar-seg${dim ? " dim" : ""}`;
+            const cls = `poolbar-seg${s === "available" ? " primary" : ""}${dim ? " dim" : ""}`;
             return onToggle ? (
               <button key={s} type="button" className={cls} style={style} title={label(s, n)} aria-pressed={selected.includes(s)} aria-label={label(s, n)} onClick={() => onToggle(s)} />
             ) : (
@@ -46,7 +52,7 @@ export function PoolBar({ summary, selected = [], onToggle, compact }: Props) {
           return (
             <li key={s} className={n === 0 ? "zero" : ""}>
               {onToggle ? (
-                <button type="button" className={`legend-item${dim ? " dim" : ""}${selected.includes(s) ? " on" : ""}`} aria-pressed={selected.includes(s)} title={label(s, n)} onClick={() => onToggle(s)}>
+                <button type="button" className={`legend-item${dim ? " dim" : ""}${selected.includes(s) ? " on" : ""}${s === "available" ? " primary" : ""}`} aria-pressed={selected.includes(s)} title={label(s, n)} onClick={() => onToggle(s)}>
                   {body}
                 </button>
               ) : (

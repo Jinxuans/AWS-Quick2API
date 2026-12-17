@@ -7,7 +7,7 @@ import { STATE_LABEL, STATE_ORDER, accountName, fmtFullDateTime, fmtNum, fmtShor
 import { Alerts } from "../components/Alerts";
 import { Icon } from "../components/Icon";
 import { PoolBar } from "../components/PoolBar";
-import { Button, Empty, ErrorLine, IconButton, Menu, Meter, SearchInput, StateBadge, useDebounced, useNow } from "../components/ui";
+import { Button, Checkbox, Empty, ErrorLine, IconButton, Menu, Meter, SearchInput, StateBadge, useDebounced, useMediaQuery, useNow } from "../components/ui";
 import { AccountDrawer } from "./AccountDrawer";
 import { AddAccountDialog } from "./AddAccountDialog";
 import { ProxyDialog } from "./ProxyDialog";
@@ -21,7 +21,25 @@ const SORTS: { value: string; label: string }[] = [
   { value: "access_expires", label: "Token 剩余" },
   { value: "preload_miss", label: "技能装载落空" },
 ];
-const SIZES = [25, 50, 100, 200];
+const SIZES = [20, 25, 50, 100, 200];
+
+/** Secondary columns: hidden until asked for (the drawer shows them all). */
+const OPTIONAL_COLS = [
+  { key: "proxy", label: "出口代理" },
+  { key: "token", label: "Token 剩余" },
+  { key: "preload", label: "技能装载" },
+] as const;
+type ColKey = (typeof OPTIONAL_COLS)[number]["key"];
+const COLS_KEY = "quick2api.accounts.columns";
+
+function loadCols(): Record<ColKey, boolean> {
+  const cols = { proxy: false, token: false, preload: false };
+  try {
+    const saved = JSON.parse(localStorage.getItem(COLS_KEY) ?? "{}") as Partial<Record<ColKey, unknown>>;
+    for (const c of OPTIONAL_COLS) cols[c.key] = saved[c.key] === true;
+  } catch { /* unreadable or unavailable storage: keep the defaults */ }
+  return cols;
+}
 
 interface Query {
   q: string;
@@ -34,7 +52,7 @@ interface Query {
   size: number;
 }
 
-function readQuery(p: URLSearchParams): Query {
+function readQuery(p: URLSearchParams, defaultSize: number): Query {
   const valid = new Set<string>(STATE_ORDER);
   return {
     q: p.get("q") ?? "",
@@ -44,7 +62,7 @@ function readQuery(p: URLSearchParams): Query {
     sort: SORTS.some((s) => s.value === p.get("sort")) ? p.get("sort")! : "state",
     order: p.get("order") === "desc" ? "desc" : "asc",
     page: Math.max(1, Number(p.get("page")) || 1),
-    size: SIZES.includes(Number(p.get("size"))) ? Number(p.get("size")) : 50,
+    size: SIZES.includes(Number(p.get("size"))) ? Number(p.get("size")) : defaultSize,
   };
 }
 
@@ -63,7 +81,15 @@ export function Accounts() {
   const app = useApp();
   const { toast, confirm, reloadSummary } = app;
   const [params, setParams] = useSearchParams();
-  const query = useMemo(() => readQuery(params), [params]);
+  const mobile = useMediaQuery("(max-width: 640px)");
+  const query = useMemo(() => readQuery(params, mobile ? 20 : 50), [params, mobile]);
+  const [cols, setCols] = useState(loadCols);
+  const toggleCol = (k: ColKey) =>
+    setCols((prev) => {
+      const next = { ...prev, [k]: !prev[k] };
+      try { localStorage.setItem(COLS_KEY, JSON.stringify(next)); } catch { /* storage unavailable: the choice lasts this visit */ }
+      return next;
+    });
   const openId = params.get("acct") ?? "";
 
   const patchParams = (patch: Record<string, string | null>, resetPage = true) =>
@@ -291,6 +317,20 @@ export function Accounts() {
   const sortBy = (key: string) =>
     patchParams({ sort: key, order: query.sort === key && query.order === "asc" ? "desc" : "asc" });
   const pages = data?.pages ?? 1;
+  const toggleRow = (id: string) => setSelected((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+
+  const rowMenu = (a: Account, cd: number) => (
+    <Menu label={`${accountName(a)} 的操作`}
+      trigger={(p) => <IconButton icon="more" label="更多操作" {...p} />}
+      items={[
+        { label: "查看详情", icon: "info", onSelect: () => patchParams({ acct: a.id }, false) },
+        { label: "探测出口", icon: "globe", onSelect: () => void rowAction(a, "probe") },
+        { label: "清除冷却", icon: "refresh", disabled: cd <= 0 && !a.last_error, onSelect: () => void rowAction(a, "reset") },
+        { label: a.disabled ? "启用" : "禁用", icon: "power", onSelect: () => void rowAction(a, "toggle") },
+        { divider: true, label: "", onSelect: () => {} },
+        { label: "删除", icon: "trash", danger: true, onSelect: () => void rowAction(a, "delete") },
+      ]} />
+  );
 
   return (
     <>
@@ -326,7 +366,7 @@ export function Accounts() {
 
       <section className="card table-card" aria-label="账号列表">
         <div className="toolbar">
-          <SearchInput value={text} onChange={setText} placeholder="搜索邮箱、名称、ID、代理、标签、备注或错误" label="搜索账号" />
+          <SearchInput value={text} onChange={setText} placeholder={mobile ? "搜索邮箱、名称、ID、标签" : "搜索邮箱、名称、ID、代理、标签、备注或错误"} label="搜索账号" />
           {(tags.length > 0 || query.tag) && (
             <select className="select sm" name="tag" value={query.tag} onChange={(e) => patchParams({ tag: e.target.value })} aria-label="标签">
               <option value="">全部标签</option>
@@ -346,6 +386,10 @@ export function Accounts() {
           <IconButton icon={query.order === "asc" ? "sortAsc" : "sortDesc"} label={query.order === "asc" ? "升序，点击改为降序" : "降序，点击改为升序"} onClick={() => patchParams({ order: query.order === "asc" ? "desc" : "asc" })} />
           {filtering ? <Button size="sm" variant="ghost" onClick={() => { setText(""); setParams((p) => { const n = new URLSearchParams(); const acct = p.get("acct"); if (acct) n.set("acct", acct); return n; }, { replace: true }); }}>清除筛选</Button> : null}
           <span className="toolbar-meta">{data ? `${fmtNum(matched)} 个${filtering ? "匹配" : ""}` : ""}</span>
+          {!mobile && (
+            <Menu label="显示的列" trigger={(p) => <Button size="sm" icon="sliders" title="选择要显示的列" {...p}>列</Button>}
+              items={OPTIONAL_COLS.map((c) => ({ label: c.label, checked: cols[c.key], keepOpen: true, onSelect: () => toggleCol(c.key) }))} />
+          )}
         </div>
 
         {list.error && !data && <div className="card-body"><ErrorLine onRetry={list.reload}>{list.error}</ErrorLine></div>}
@@ -363,19 +407,63 @@ export function Accounts() {
         )}
 
         <div className={`table-wrap${list.loading && data ? " is-loading" : ""}`}>
+          {mobile ? (
+            <>
+              {rows.length > 0 && (
+                <div className="acct-cards-head">
+                  <Checkbox name="select-page" label="选择本页全部账号" checked={pageAll} indeterminate={!pageAll && pageSome} onChange={togglePage} />
+                  <span className="t-caption">全选本页</span>
+                </div>
+              )}
+              <ul className="acct-cards">
+                {rows.map((a) => {
+                  const cd = Math.max(0, a.cooldown_remaining_sec - elapsed);
+                  const on = selected.has(a.id) || allMatching;
+                  const sub = stateSub(a, cd);
+                  return (
+                    <li key={a.id} className={`acct-card${on ? " is-selected" : ""}${a.state === "disabled" ? " is-dim" : ""}`}>
+                      <Checkbox name="select-account" label={`选择 ${accountName(a)}`} checked={on} disabled={allMatching} onChange={() => toggleRow(a.id)} />
+                      <div className="acct-card-body" onClick={() => patchParams({ acct: a.id }, false)}>
+                        <div className="acct-card-name truncate" title={a.id}>{accountName(a)}</div>
+                        <div className="acct-card-line">
+                          <StateBadge state={a.state} />
+                          {a.quota?.monthly_limit ? (
+                            <span className="acct-card-quota" title={`月度配额 ${fmtNum(a.quota.monthly_used)}/${fmtNum(a.quota.monthly_limit)}`}>
+                              <Meter value={pct(a.quota.monthly_used ?? 0, a.quota.monthly_limit)} label={`月度配额已用 ${fmtNum(a.quota.monthly_used)}/${fmtNum(a.quota.monthly_limit)}`} />
+                              <span className="mono t-muted">{pct(a.quota.monthly_used ?? 0, a.quota.monthly_limit)}%</span>
+                            </span>
+                          ) : <span className="cell-sub">配额未拉取</span>}
+                        </div>
+                        {sub && <div className="cell-sub">{sub}</div>}
+                        {(a.tags?.length ?? 0) > 0 && (
+                          <div className="tag-row">
+                            {a.tags!.map((t) => (
+                              <button key={t} type="button" className="tag-chip" title={`只看标签“${t}”`}
+                                onClick={(e) => { e.stopPropagation(); patchParams({ tag: t }); }}>{t}</button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      {rowMenu(a, cd)}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          ) : (
           <table className="data accounts-table">
             <thead>
               <tr>
                 <th className="col-check">
-                  <input type="checkbox" name="select-page" aria-label="选择本页全部账号" checked={pageAll} ref={(el) => { if (el) el.indeterminate = !pageAll && pageSome; }} onChange={togglePage} disabled={rows.length === 0} />
+                  <Checkbox name="select-page" label="选择本页全部账号" checked={pageAll} indeterminate={!pageAll && pageSome} onChange={togglePage} disabled={rows.length === 0} />
                 </th>
                 <Th label="账号" k="email" query={query} onSort={sortBy} />
                 <Th label="状态" k="state" query={query} onSort={sortBy} />
                 <Th label="月度配额" k="monthly_percent" query={query} onSort={sortBy} />
                 <Th label="会话配额" k="session_percent" query={query} onSort={sortBy} cls="col-hide-md" />
-                <th className="col-hide-md">出口代理</th>
-                <Th label="Token" k="access_expires" query={query} onSort={sortBy} cls="col-hide-lg" />
-                <Th label="技能装载" k="preload_miss" query={query} onSort={sortBy} cls="col-hide-lg" />
+                {cols.proxy && <th>出口代理</th>}
+                {cols.token && <Th label="Token" k="access_expires" query={query} onSort={sortBy} />}
+                {cols.preload && <Th label="技能装载" k="preload_miss" query={query} onSort={sortBy} />}
                 <th aria-label="操作" />
               </tr>
             </thead>
@@ -387,8 +475,7 @@ export function Accounts() {
                   <tr key={a.id} className={`row-link${on ? " is-selected" : ""}${a.state === "disabled" ? " is-dim" : ""}`}
                     onClick={() => patchParams({ acct: a.id }, false)}>
                     <td className="col-check" onClick={(e) => e.stopPropagation()}>
-                      <input type="checkbox" name="select-account" aria-label={`选择 ${accountName(a)}`} checked={on} disabled={allMatching}
-                        onChange={() => setSelected((prev) => { const n = new Set(prev); if (n.has(a.id)) n.delete(a.id); else n.add(a.id); return n; })} />
+                      <Checkbox name="select-account" label={`选择 ${accountName(a)}`} checked={on} disabled={allMatching} onChange={() => toggleRow(a.id)} />
                     </td>
                     <td>
                       <div className="cell-main truncate acct-name" title={a.id}><button type="button" className="name-btn" onClick={() => patchParams({ acct: a.id }, false)}>{accountName(a)}</button></div>
@@ -408,28 +495,20 @@ export function Accounts() {
                     </td>
                     <td><QuotaCell used={a.quota?.monthly_used} limit={a.quota?.monthly_limit} age={a.quota_age_sec} /></td>
                     <td className="col-hide-md"><QuotaCell used={a.quota?.session_used} limit={a.quota?.session_limit} /></td>
-                    <td className="col-hide-md"><span className={`mono proxy-cell truncate${a.proxy ? "" : " t-muted"}`} title={a.proxy}>{a.proxy ? a.proxy.replace(/^[a-z0-9+]+:\/\//i, "") : "直连"}</span></td>
-                    <td className="col-hide-lg mono">{a.access_expires_in_sec > 0 ? fmtShortDuration(a.access_expires_in_sec) : <span className="t-muted">待刷新</span>}</td>
-                    <td className="col-hide-lg mono">
-                      {a.preload ? <span className={a.preload.miss_percent >= 50 ? "t-warn" : ""} title={`最近首轮 ${a.preload.samples.toFixed(1)} 次`}>落空 {a.preload.miss_percent}%</span> : <span className="t-muted">--</span>}
-                    </td>
-                    <td className="col-actions" onClick={(e) => e.stopPropagation()}>
-                      <Menu label={`${accountName(a)} 的操作`}
-                        trigger={(p) => <IconButton icon="more" label="更多操作" {...p} />}
-                        items={[
-                          { label: "查看详情", icon: "info", onSelect: () => patchParams({ acct: a.id }, false) },
-                          { label: "探测出口", icon: "globe", onSelect: () => void rowAction(a, "probe") },
-                          { label: "清除冷却", icon: "refresh", disabled: cd <= 0 && !a.last_error, onSelect: () => void rowAction(a, "reset") },
-                          { label: a.disabled ? "启用" : "禁用", icon: "power", onSelect: () => void rowAction(a, "toggle") },
-                          { divider: true, label: "", onSelect: () => {} },
-                          { label: "删除", icon: "trash", danger: true, onSelect: () => void rowAction(a, "delete") },
-                        ]} />
-                    </td>
+                    {cols.proxy && <td><span className={`mono proxy-cell truncate${a.proxy ? "" : " t-muted"}`} title={a.proxy}>{a.proxy ? a.proxy.replace(/^[a-z0-9+]+:\/\//i, "") : "直连"}</span></td>}
+                    {cols.token && <td className="mono">{a.access_expires_in_sec > 0 ? fmtShortDuration(a.access_expires_in_sec) : <span className="t-muted">待刷新</span>}</td>}
+                    {cols.preload && (
+                      <td className="mono">
+                        {a.preload ? <span className={a.preload.miss_percent >= 50 ? "t-warn" : ""} title={`最近首轮 ${a.preload.samples.toFixed(1)} 次`}>落空 {a.preload.miss_percent}%</span> : <span className="t-muted">--</span>}
+                      </td>
+                    )}
+                    <td className="col-actions" onClick={(e) => e.stopPropagation()}>{rowMenu(a, cd)}</td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
+          )}
           {data && rows.length === 0 && (
             filtering ? (
               <Empty title="没有符合条件的账号">换个关键词，或 <button type="button" className="link" onClick={() => { setText(""); setParams(new URLSearchParams(), { replace: true }); }}>清除筛选</button>。</Empty>

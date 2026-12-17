@@ -35,14 +35,31 @@ export function Login() {
 
   return (
     <div className="login">
+      <div className="login-theme theme-switch" role="group" aria-label="主题">
+        {(
+          [
+            ["auto", "monitor", "跟随系统"],
+            ["light", "sun", "浅色"],
+            ["dark", "moon", "深色"],
+          ] as const
+        ).map(([v, icon, label]) => (
+          <button key={v} type="button" className={app.theme === v ? "active" : ""} aria-pressed={app.theme === v} title={label} aria-label={label} onClick={() => app.setTheme(v)}>
+            <Icon name={icon} size={15} />
+          </button>
+        ))}
+      </div>
       <form className="login-card" onSubmit={submit}>
-        <svg width="40" height="40" viewBox="0 0 32 32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="var(--solid)" />
-          <path d="M9 16.5 14 21.5 23.5 10.5" fill="none" stroke="var(--on-solid)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-        <div>
-          <h1 className="login-title">quick2api 控制台</h1>
-          <p className="login-sub">登录后管理账号池、查看用量与日志。</p>
+        <div className="login-head">
+          <div className="login-brand">
+            <svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="var(--solid)" />
+              <path d="M9 16.5 14 21.5 23.5 10.5" fill="none" stroke="var(--on-solid)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="login-title">quick2api 控制台</h1>
+            <p className="login-sub">把多个 Amazon Quick 账号汇成一个 API 网关：管理账号池与 API 密钥，查看用量和日志。</p>
+          </div>
         </div>
         {(error || app.authNote) && (
           <div className="error-line" role="alert">
@@ -66,7 +83,12 @@ export function Login() {
           保持登录 14 天（默认 24 小时后过期）
         </label>
         <Button type="submit" variant="primary" loading={busy} disabled={!password}>登录</Button>
+        <p className="login-hint">
+          <Icon name="info" size={14} />
+          <span>首次使用？管理密码未设置时，启动日志里会打印自动生成的密码，用 <code>docker compose logs</code> 查看。</span>
+        </p>
       </form>
+      <p className="login-foot">quick2api · Amazon Quick 账号池网关</p>
     </div>
   );
 }

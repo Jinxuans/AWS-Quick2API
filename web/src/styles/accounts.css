@@ -1,0 +1,35 @@
+/* Accounts page: roomier rows, optional columns, and the phone card list. */
+
+table.accounts-table .col-check { width: 48px; padding-left: 8px; padding-right: 0; }
+table.accounts-table th.col-check { padding-top: 4px; padding-bottom: 4px; }
+.select-banner .link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 4px; }
+@media (pointer: coarse) { .select-banner .link { min-height: 36px; } }
+.accounts-table .cell-sub { margin-top: 2px; }
+.accounts-table td .state-badge { margin-bottom: 1px; }
+
+/* Cards stand in for table rows on a phone. */
+.acct-cards-head { display: flex; align-items: center; gap: 4px; padding: 2px 8px; background: var(--card-2); border-bottom: 1px solid var(--border); }
+.acct-cards { list-style: none; margin: 0; padding: 0; }
+.acct-card { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: start; gap: 0 4px; padding: 4px 0 4px 8px; border-bottom: 1px solid var(--border); }
+.acct-card:last-child { border-bottom: 0; }
+.acct-card.is-selected { background: var(--primary-8); }
+.acct-card.is-dim .acct-card-body { opacity: 0.62; }
+.acct-card-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 5px 0; cursor: pointer; }
+.acct-card-name { font-size: 14px; font-weight: 600; color: var(--text); line-height: 1.4; }
+.acct-card-line { display: flex; align-items: center; gap: 4px 12px; min-width: 0; font-size: 12px; }
+.acct-card-quota { flex: 1 1 72px; min-width: 72px; display: flex; align-items: center; gap: 8px; }
+.acct-card-quota .meter { flex: 1; }
+.acct-card .tag-row { margin-top: 0; }
+.acct-card .cbx { margin-top: 0; }
+
+@media (max-width: 640px) {
+  .toolbar { padding: 10px 12px; }
+  .toolbar .search { flex: 1 1 100%; max-width: none; }
+  .toolbar .select.sm { flex: 1 1 0; min-width: 0; }
+  .toolbar-meta { margin-left: auto; }
+  .pager { padding: 8px 12px; }
+
+  /* the bulk bar scrolls sideways in one row instead of covering the list */
+  .bulkbar { align-self: stretch; width: 100%; flex-wrap: nowrap; overflow-x: auto; padding: 8px 8px 8px 12px; bottom: 8px; }
+  .bulkbar > * { flex: none; }
+}

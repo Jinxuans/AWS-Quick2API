@@ -1,0 +1,25 @@
+/* API Key page: endpoint, key list, empty state. */
+
+.kp-endpoint .card-body { display: flex; flex-direction: column; gap: 8px; padding-top: 14px; }
+.kp-count { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--muted-bg); color: var(--text-2); font-size: 12px; font-weight: 500; vertical-align: 1px; }
+
+.kp-list { list-style: none; margin: 0; padding: 0 16px; }
+.kp-key { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; padding: 14px 0; border-top: 1px solid var(--border); }
+.kp-key-main { display: flex; flex-direction: column; gap: 4px; flex: 1 1 320px; min-width: 0; }
+.kp-key-id { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 14px; overflow-wrap: anywhere; }
+.kp-line { margin: 0; font-size: 12px; color: var(--text-3); line-height: 1.5; overflow-wrap: anywhere; }
+.kp-label { display: inline-block; min-width: 2.5em; margin-right: 8px; color: var(--text-4); }
+.kp-key-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.kp-key-actions .btn-sm { min-height: 32px; }
+.kp-notes { border-top: 1px solid var(--border); padding-top: 12px; }
+.kp-empty-action { margin-top: 14px; display: flex; justify-content: center; }
+
+@media (max-width: 640px) {
+  .kp-key-actions { width: 100%; }
+  .kp-list { padding: 0 12px; }
+  .copy-row { flex-wrap: wrap; }
+  .copy-row input { flex: 1 1 100%; }
+}
+
+/* The client picker has four options; on a phone it scrolls inside the card instead of spilling out. */
+.card-body > .segmented { max-width: 100%; overflow-x: auto; }

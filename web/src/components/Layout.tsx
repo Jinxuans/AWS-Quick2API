@@ -19,6 +19,7 @@ interface NavItem {
 const TITLES: Record<string, string> = {
   "/": "概览",
   "/accounts": "账号池",
+  "/keys": "API Key",
   "/requests": "请求记录",
   "/usage": "用量统计",
   "/logs": "运行日志",
@@ -81,6 +82,7 @@ export function Layout() {
       badge: summary ? fmtNum(summary.total) : undefined,
       badgeTone: needAttention > 0 ? "err" : undefined,
     },
+    { to: "/keys", label: "API Key", icon: "key" },
     { to: "/requests", label: "请求记录", icon: "list" },
     { to: "/usage", label: "用量统计", icon: "chart" },
     { to: "/logs", label: "运行日志", icon: "terminal" },

@@ -91,6 +91,20 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
   );
 }
 
+/** A checkbox with a 32px hit area around the 16px box, so it is easy to tap and still compact in a table. */
+export function Checkbox({ checked, indeterminate, onChange, label, disabled, name }: { checked: boolean; indeterminate?: boolean; onChange: () => void; label: string; disabled?: boolean; name?: string }) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = !!indeterminate;
+  }, [indeterminate]);
+  return (
+    <label className="cbx">
+      <input ref={ref} className="cbx-input" type="checkbox" name={name} aria-label={label} checked={checked} disabled={disabled} onChange={onChange} />
+      <span className="cbx-box" aria-hidden="true" />
+    </label>
+  );
+}
+
 export function Field({ label, hint, children, htmlFor }: { label: string; hint?: ReactNode; children: ReactNode; htmlFor?: string }) {
   return (
     <div className="field">
@@ -140,6 +154,10 @@ export interface MenuItem {
   danger?: boolean;
   disabled?: boolean;
   divider?: boolean;
+  /** Renders as a checkbox item. */
+  checked?: boolean;
+  /** Leave the menu open after choosing, for toggles. */
+  keepOpen?: boolean;
 }
 
 export function Menu({ items, trigger, align = "end", label }: { items: MenuItem[]; trigger: (props: { onClick: () => void; "aria-expanded": boolean; "aria-haspopup": "menu" }) => ReactNode; align?: "start" | "end"; label: string }) {
@@ -201,15 +219,16 @@ export function Menu({ items, trigger, align = "end", label }: { items: MenuItem
                 <button
                   key={i}
                   type="button"
-                  role="menuitem"
+                  role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+                  aria-checked={it.checked}
                   className={`menu-item${it.danger ? " danger" : ""}`}
                   disabled={it.disabled}
                   onClick={() => {
-                    setOpen(false);
+                    if (!it.keepOpen) setOpen(false);
                     it.onSelect();
                   }}
                 >
-                  {it.icon && <Icon name={it.icon} size={15} />}
+                  {it.checked !== undefined ? <span className="menu-check">{it.checked && <Icon name="check" size={15} />}</span> : it.icon && <Icon name={it.icon} size={15} />}
                   {it.label}
                 </button>
               ),
@@ -230,6 +249,19 @@ export function useDebounced<T>(value: T, ms: number): T {
     return () => clearTimeout(t);
   }, [value, ms]);
   return v;
+}
+
+/** Tracks a CSS media query, e.g. "(max-width: 640px)". */
+export function useMediaQuery(query: string): boolean {
+  const [match, setMatch] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const on = () => setMatch(mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [query]);
+  return match;
 }
 
 export function useNow(intervalMs = 1000): number {

@@ -105,6 +105,18 @@
   background-repeat: no-repeat; background-position: right 9px center;
 }
 .mono-input { font-family: var(--mono); font-size: 12.5px; }
+
+/* Checkbox: a 32px hit area (the real input) around a 16px drawn box. */
+.cbx { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; flex: none; cursor: pointer; }
+.cbx-input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.cbx-input:disabled { cursor: not-allowed; }
+.cbx-box { display: grid; place-items: center; width: 16px; height: 16px; border: 1.5px solid var(--border-3); border-radius: 4px; background: var(--card); transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+.cbx:hover .cbx-input:not(:disabled) + .cbx-box { border-color: var(--text-3); }
+.cbx-input:checked + .cbx-box, .cbx-input:indeterminate + .cbx-box { background: var(--solid); border-color: var(--solid); }
+.cbx-input:checked + .cbx-box::after { content: ""; width: 8px; height: 4px; margin-top: -2px; border-left: 2px solid var(--on-solid); border-bottom: 2px solid var(--on-solid); transform: rotate(-45deg); }
+.cbx-input:indeterminate + .cbx-box::after { content: ""; width: 8px; height: 2px; margin: 0; border: 0; border-radius: 1px; background: var(--on-solid); transform: none; }
+.cbx-input:focus-visible + .cbx-box { outline: 2px solid var(--primary); outline-offset: 2px; }
+.cbx-input:disabled + .cbx-box { opacity: 0.5; }
 .check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); cursor: pointer; }
 
 .search { position: relative; display: flex; align-items: center; min-width: 0; }
@@ -218,10 +230,28 @@ dialog.drawer[open] { animation: drawer-in 240ms var(--ease); }
   font-size: 13px; text-align: left;
 }
 .menu-item:hover:not(:disabled), .menu-item:focus-visible { background: var(--hover); outline: none; }
+.menu-check { display: inline-grid; place-items: center; width: 15px; flex: none; color: var(--primary); }
 .menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
 .menu-item.danger { color: var(--danger); }
 .menu-item.danger:hover:not(:disabled) { background: var(--danger-bg); }
 .menu-divider { height: 1px; background: var(--border); margin: 4px 2px; }
+
+/* ───── touch screens: controls grow to at least 36px ───── */
+@media (pointer: coarse) {
+  .btn-sm { height: 36px; padding: 0 12px; }
+  .btn-md { min-height: 40px; }
+  .icon-btn { width: 36px; height: 36px; }
+  .input.sm, .select.sm { height: 36px; }
+  .segmented button { height: 36px; }
+  .th-sort { min-height: 36px; }
+  .menu-item { min-height: 40px; }
+  .name-btn { min-height: 36px; }
+  .legend-item { min-height: 36px; }
+  .cbx { width: 40px; height: 40px; }
+  .check input[type="checkbox"] { width: 20px; height: 20px; }
+  .tag-chip { position: relative; }
+  .tag-chip::after { content: ""; position: absolute; inset: -9px -4px; }
+}
 
 /* ───── toasts ───── */
 .toast-root { position: fixed; right: 20px; bottom: 20px; z-index: 4000; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; }
