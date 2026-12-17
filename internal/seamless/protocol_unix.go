@@ -26,18 +26,18 @@ const (
 )
 
 const (
-	msgReady      = "ready"       // worker -> master: config loaded, no data files touched
-	msgHandoff    = "handoff"     // master -> worker: stop serving, release the data directory
-	msgTail       = "tail"        // either direction: one Tail
-	msgReleased   = "released"    // worker -> master: data directory released, pre-release tails sent
-	msgTake       = "take"        // master -> worker: the predecessor has let go, acquire the data directory
-	msgServing    = "serving"     // worker -> master: accepting
-	msgTailsEnd   = "tails_end"   // master -> worker: the predecessor has exited
-	msgUpgrade    = "upgrade"     // worker -> master: start a handoff
-	msgUpgradeOK  = "upgrade_ok"  // master -> worker: the handoff started
-	msgUpgradeErr = "upgrade_err" // master -> worker: it did not, see Err
+	msgReady         = "ready"          // worker -> master: config loaded, no data files touched
+	msgHandoff       = "handoff"        // master -> worker: stop serving, release the data directory
+	msgTail          = "tail"           // either direction: one Tail
+	msgReleased      = "released"       // worker -> master: data directory released, pre-release tails sent
+	msgTake          = "take"           // master -> worker: the predecessor has let go, acquire the data directory
+	msgServing       = "serving"        // worker -> master: accepting
+	msgTailsEnd      = "tails_end"      // master -> worker: the predecessor has exited
+	msgUpgrade       = "upgrade"        // worker -> master: start a handoff
+	msgUpgradeOK     = "upgrade_ok"     // master -> worker: the handoff started
+	msgUpgradeErr    = "upgrade_err"    // master -> worker: it did not, see Err
 	msgUpgradeFailed = "upgrade_failed" // master -> worker: the successor an upgrade started could not take over, see Err
-	msgBye        = "bye"         // worker -> master: the worker closes the control connection on purpose
+	msgBye           = "bye"            // worker -> master: the worker closes the control connection on purpose
 )
 
 type message struct {
