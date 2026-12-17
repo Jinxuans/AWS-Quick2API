@@ -430,7 +430,29 @@ const server = http.createServer(async (req, res) => {
   if (!p.startsWith("/admin/")) return fail(res, 404, "not_found", "no");
   if (!authed) return fail(res, 401, "admin_auth_required", "Administrator sign-in required.");
 
-  if (p === "/admin/info") return json(res, 200, { version: "v0.9.0-mock", commit: "abc1234", request_log: true, request_log_content: "all", request_log_content_days: 3, admin_session: true });
+  if (p === "/admin/status") {
+    // Demo data for the overview's capacity and served-model cards (StatusInfo in web/src/types.ts).
+    const ids = accounts.slice(0, 2).map((a) => a.id);
+    return json(res, 200, {
+      status: "ok", version: "v1.10.3", commit: "abc1234",
+      active_connections: 3, active_sessions: 7,
+      request_log: true, request_log_content: "all", request_log_content_days: 3, admin_session: true,
+      upstream: { window_sec: 300, requests: 120, server_errors: 2, throttled: 4, error_rate: 0.017, ttft_p50_ms: 1480, ttft_p95_ms: 4200, status: "ok" },
+      served_models: {
+        modes: [
+          { mode: "fast", total: 412, majority: "claude-haiku-5-5", models: { "claude-haiku-5-5": 398, "claude-sonnet-5-5": 14 } },
+          { mode: "balanced", total: 936, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 921, "claude-haiku-5-5": 15 } },
+          { mode: "smart", total: 268, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 251, "claude-opus-5-5": 17 } },
+        ],
+        accounts: ids.map((id, i) => ({ account_id: id, mode: i === 0 ? "smart" : "fast", model: i === 0 ? "claude-opus-5-5" : "claude-sonnet-5-5" })),
+      },
+      capacity: {
+        monthly_units_left: 18420, burn_per_hour: 236.5, burn_window_hours: 6, runway_hours: 77.9,
+        next_reset_at: now() + 9 * 86400, next_reset_units: 52000, accounts_without_reading: 3,
+      },
+    });
+  }
+  if (p === "/admin/info") return json(res, 200, { version: "v1.10.3", commit: "abc1234", request_log: true, request_log_content: "all", request_log_content_days: 3, admin_session: true });
 
   if (p === "/admin/accounts/summary") {
     return json(res, 200, { ...summary(), active_connections: 3, active_sessions: 7, upstream: { window_sec: 300, requests: 120, server_errors: 2, throttled: 4, error_rate: 0.017, ttft_p50_ms: 1480, ttft_p95_ms: 4200, status: "ok" } });
@@ -567,7 +589,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "text/csv" });
     return res.end("day,model,requests,tokens\n2026-12-16,quick-fast,12,3400\n2026-12-17,quick-smart,29,98000\n");
   }
-  if (p === "/admin/update/check") return json(res, 200, { current: "v0.9.0-mock", current_known: true, latest: "v0.9.1", available: true, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
+  if (p === "/admin/update/check") return json(res, 200, { current: "v1.10.3", current_known: true, latest: "v1.10.3", available: false, has_package: true, can_install: true, platform: "windows/amd64", checked_at: now(), published_at: new Date().toISOString(), notes: "Console rebuilt.\n- New account pool table", url: "https://github.com/" });
   if (p === "/admin/config/retired") return json(res, 200, { hash: "h2", applied: [], restart: [] });
   if (p === "/admin/playground/models") return json(res, 200, { data: [{ id: "quick-fast", max_reasoning_effort: "high" }, { id: "quick-balanced", max_reasoning_effort: "high" }, { id: "quick-smart", max_reasoning_effort: "max" }] });
   if (p === "/admin/requests/detail") {
