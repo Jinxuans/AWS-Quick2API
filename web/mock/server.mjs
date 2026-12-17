@@ -337,7 +337,6 @@ const configFields = [
   { key: "billing_mode", type: "string", value: "upstream", apply: "hot", in_file: true, comment: "计费方式：upstream 用上游用量，local 用网关自己数的客户端请求。" },
   { key: "proxy_url", type: "string", value: "", apply: "hot", in_file: false, comment: "全局出口代理。" },
   { key: "user_locale", type: "string", value: "zh-CN", apply: "new_sessions", in_file: true, comment: "新会话使用的语言。" },
-  { key: "request_log_content", type: "string", value: "errors", apply: "hot", in_file: true, comment: "请求正文记录模式：off、errors、all。" },
 ];
 
 // A cleanup the console started: it removes 40 records a second here, so the

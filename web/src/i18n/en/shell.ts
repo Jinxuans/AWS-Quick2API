@@ -12,7 +12,6 @@ const dict: Record<string, string> = {
   "关闭": "Close",
   "重试": "Retry",
   "刷新": "Refresh",
-  "搜索": "Search",
   "全部": "All",
   "启用": "Enable",
   "禁用": "Disable",

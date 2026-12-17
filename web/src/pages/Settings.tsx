@@ -99,15 +99,6 @@ export function Settings() {
     if (!view) return;
     const bad = dirtyKeys.find((k) => typeof dirty[k] === "number" && !Number.isInteger(dirty[k]));
     if (bad) return toast(t("{key} 需要填整数", { key: bad }), "err");
-    if ("request_log_content" in dirty && dirty.request_log_content !== "off") {
-      const ok = await confirm({
-        title: t("开启对话正文记录"),
-        body: t("开启（{mode}）后，提示词、回复、工具参数和结果会原样写入日志目录，不截断、不脱敏。只有已登录的管理员能在控制台读取。", { mode: String(dirty.request_log_content) }),
-        confirmLabel: t("确定开启"),
-        danger: true,
-      });
-      if (!ok) return;
-    }
     setSaving(true);
     try {
       const res = await api<ConfigResult>("/admin/config", { method: "PUT", body: { hash: view.hash, values: dirty } });
@@ -286,13 +277,6 @@ function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown;
     case "list":
       return <input className="input sm mono-input" name={label} aria-label={label} disabled={disabled} value={Array.isArray(value) ? value.join(", ") : ""} placeholder={t("用逗号分隔")} onChange={(e) => onChange(e.target.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean))} />;
     default:
-      if (f.key === "request_log_content") {
-        return (
-          <select className="select sm" name={label} aria-label={label} disabled={disabled} value={String(value)} onChange={(e) => onChange(e.target.value)}>
-            {["off", "errors", "all"].map((m) => <option key={m} value={m}>{m}</option>)}
-          </select>
-        );
-      }
       if (f.key === "billing_mode") {
         return (
           <select className="select sm" name={label} aria-label={label} disabled={disabled} value={String(value)} onChange={(e) => onChange(e.target.value)}>

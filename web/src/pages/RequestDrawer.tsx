@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useEffect, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import { api, errMessage, ApiError } from "../api";
 import { useApp } from "../store";
 import {
@@ -7,7 +7,6 @@ import {
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Pill, copyText } from "../components/ui";
-import { Highlight } from "../components/Highlight";
 import { t } from "../i18n";
 import { rich } from "../components/Rich";
 import { useRequestLink } from "../requestLink";
@@ -22,10 +21,7 @@ interface Block {
   id?: string;
   tool_use_id?: string;
   is_error?: boolean;
-  text?: string;
-  media?: Media[];
 }
-interface Media { kind?: string; name?: string; mime?: string; size?: number; stored?: boolean; digest?: string; url?: string; note?: string }
 interface Ev {
   type: string;
   t?: number;
@@ -53,25 +49,12 @@ interface Detail {
   turns?: Turn[];
   events?: (Ev | string)[];
 }
-interface Content {
-  system?: { text?: string; bytes?: number; sha?: string };
-  messages?: { blocks?: Block[]; partial?: boolean }[];
-}
-
-const BLOCK_LABEL: Record<string, string> = { text: t("文本"), thinking: t("思考"), tool_use: t("工具调用"), tool_result: t("工具结果"), image: t("图片/文件") };
-const MEDIA_NOTES: Record<string, string> = { too_large: t("超过 32 MB，未保存"), write_failed: t("写入失败，未保存"), not_available: t("只在历史里出现过，没有拿到原始内容") };
-const CONTENT_HINTS: Record<string, string> = {
-  admin_session_required: t("正文仅管理员登录后可见（API Key 无法查看）"),
-  request_content_not_found: t("该请求未记录正文（errors 模式只记录失败请求，或已过保留期）"),
-};
 const DETAIL_ERRORS: Record<string, string> = {
   request_log_disabled: t("请求日志不可用。"),
   request_not_found: t("日志里没有这个请求：可能来自上次重启之前，或日志已过保留期。"),
 };
 const CACHE_MARKS_HINT =
   t("请求里的 cache_control 断点。带 0 个：断点没到网关，客户端没发或中转删了。带的比计费用的多：多出的在思考块、服务端工具块、对话中间的 system 消息或工具结果内部，网关不用；或和别的断点合并了（系统提示的几个块、相邻的文字块）。");
-const INLINE_IMAGE = /^image\/(png|jpe?g|gif|webp)$/i;
-const OPEN_LIMIT = 1200;
 
 export function RequestDrawer({ id, onClose }: { id: string; onClose: () => void }) {
   return (
@@ -82,38 +65,22 @@ export function RequestDrawer({ id, onClose }: { id: string; onClose: () => void
 }
 
 function Body({ id, onClose }: { id: string; onClose: () => void }) {
-  const { info, toast } = useApp();
+  const { toast } = useApp();
   const link = useRequestLink();
   const nav = useNavigate();
-  const [params] = useSearchParams();
-  const focusMsg = params.has("msg") ? Number(params.get("msg")) : -1;
-  const hl = params.get("hl") ?? "";
-  // Scrolls the hit into view once the recorded text has loaded and mounted.
-  const scrollToHit = useCallback((el: HTMLElement | null) => el?.scrollIntoView({ block: "center" }), []);
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [content, setContent] = useState<{ data?: Content; hint?: string } | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
     const ac = new AbortController();
     setDetail(null);
-    setContent(null);
     setError("");
     api<Detail>("/admin/requests/detail?id=" + encodeURIComponent(id), { signal: ac.signal }).then(setDetail, (e) => {
       if (e instanceof DOMException) return;
       setError(DETAIL_ERRORS[(e as ApiError).code] ?? t("读取失败：{msg}", { msg: errMessage(e) }));
     });
-    if (info && info.request_log_content !== "off") {
-      api<Content>("/admin/requests/content?id=" + encodeURIComponent(id), { signal: ac.signal }).then(
-        (data) => setContent({ data }),
-        (e: ApiError) => {
-          if (e instanceof DOMException || e.unauthorized || e.code === "request_log_content_disabled") return;
-          setContent({ hint: CONTENT_HINTS[e.code] ?? t("正文读取失败：{msg}", { msg: e.message }) });
-        },
-      );
-    }
     return () => ac.abort();
-  }, [id, info]);
+  }, [id]);
 
   const events = (detail?.events ?? []).map((e) => (typeof e === "string" ? (JSON.parse(e) as Ev) : e));
   const start = events.find((e) => e.type === "turn_start");
@@ -162,9 +129,7 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
       ]
     : [];
 
-  const msgs = content?.data?.messages ?? [];
   const turnCount = (detail?.turns?.length ?? 0) + (detail?.earlier_turns ?? 0);
-  let msgIndex = 0;
 
   return (
     <>
@@ -197,33 +162,16 @@ function Body({ id, onClose }: { id: string; onClose: () => void }) {
 
             <section>
               <h3 className="section-title">{t("处理过程")}</h3>
-              {content?.hint && <p className="field-hint">{content.hint}</p>}
-              {content?.data?.system?.text && (
-                <details className="cb">
-                  <summary className="cb-head"><span className="cb-type">{t("系统提示词")}</span><span className="cb-meta">{[fmtBytes(content.data.system.bytes ?? 0), content.data.system.sha ? "sha " + content.data.system.sha : ""].filter(Boolean).join(" · ")}</span></summary>
-                  <pre className="cb-text">{content.data.system.text}</pre>
-                </details>
-              )}
               <div className="timeline">
                 {events.length === 0 && <p className="field-hint">{t("没有事件。")}</p>}
                 {events.filter((e) => e.type !== "session").map((e, i) => {
                   const view = describeEvent(e);
                   const ms = Math.max(0, (e.t ?? 0) - t0);
-                  const pos = e.type === "message" ? msgIndex++ : -1;
-                  const m = pos >= 0 ? msgs[pos] : undefined;
-                  const focused = pos >= 0 && pos === focusMsg;
                   return (
-                    <div key={i}>
-                      <div className={"tl-row" + (focused ? " is-focus" : "")}>
-                        <span className="tl-time mono">{t0 ? "+" + (ms > 0 ? fmtLatency(ms) : "0ms") : ""}</span>
-                        <span className={`tl-type ${view.cls}`}>{view.label}</span>
-                        <span className="tl-text">{view.body}</span>
-                      </div>
-                      {m?.blocks?.length ? (
-                        <div className={"tl-content" + (focused ? " is-focus" : "")} ref={focused ? scrollToHit : undefined}>
-                          {m.blocks.map((b, j) => <ContentBlock key={j} b={b} partial={!!m.partial} hl={hl} />)}
-                        </div>
-                      ) : null}
+                    <div key={i} className="tl-row">
+                      <span className="tl-time mono">{t0 ? "+" + (ms > 0 ? fmtLatency(ms) : "0ms") : ""}</span>
+                      <span className={`tl-type ${view.cls}`}>{view.label}</span>
+                      <span className="tl-text">{view.body}</span>
                     </div>
                   );
                 })}
@@ -328,65 +276,4 @@ function describeEvent(e: Ev): { label: string; cls: string; body: ReactNode } {
     default:
       return { label: e.type, cls: "", body: null };
   }
-}
-
-/* ───────── recorded content ───────── */
-
-function MediaItem({ m }: { m: Media }) {
-  const [gone, setGone] = useState(false);
-  const isFile = m.kind === "file";
-  const label = (
-    <>
-      <span className="cb-type">{isFile ? t("文件") : t("图片")}</span>
-      {m.name && <span className="mono t-strong"> {m.name}</span>}
-      <span className="cb-meta"> {[m.mime, m.size ? fmtBytes(m.size) : ""].filter(Boolean).join(" · ")}</span>
-    </>
-  );
-  if (m.stored && m.digest) {
-    const src = "/admin/requests/media?digest=" + encodeURIComponent(m.digest);
-    const download = <a href={src + (m.name ? "&name=" + encodeURIComponent(m.name) : "")} download>{t("下载")}</a>;
-    if (!isFile && INLINE_IMAGE.test(m.mime ?? "") && !gone) {
-      return (
-        <figure className="cb-media">
-          <a href={src} target="_blank" rel="noopener"><img className="cb-img" src={src} alt={m.name || t("图片")} loading="lazy" onError={() => setGone(true)} /></a>
-          <figcaption>{label}</figcaption>
-        </figure>
-      );
-    }
-    // A declared picture whose bytes are something else is stored as what
-    // they are and only downloads, so its preview fails.
-    if (gone) return <div className="cb-media">{label} {download} <span className="cb-meta">{t("（无法预览：已过期，或内容不是图片）")}</span></div>;
-    return <div className="cb-media">{label} {download}</div>;
-  }
-  if (m.url && /^https?:\/\//i.test(m.url)) {
-    return <div className="cb-media">{label} <a href={m.url} target="_blank" rel="noopener noreferrer" title={m.url}>{t("来源链接")}</a></div>;
-  }
-  return <div className="cb-media">{label} <span className="cb-meta">{t("（{note}）", { note: MEDIA_NOTES[m.note ?? ""] ?? t("未保存") })}</span></div>;
-}
-
-// Request text is untrusted and the console runs with the admin session:
-// everything below is rendered as text by React, never as markup.
-function ContentBlock({ b, partial, hl }: { b: Block; partial: boolean; hl: string }) {
-  const media = b.media ?? [];
-  if (b.type === "image" && media.length) return <div className="cb">{media.map((m, i) => <MediaItem key={i} m={m} />)}</div>;
-  const text = b.text ?? "";
-  // A block holding the searched text opens, however long it is.
-  const hasHit = hl !== "" && text.toLowerCase().includes(hl.toLowerCase());
-  const open = hasHit || (b.type !== "thinking" && text.length <= OPEN_LIMIT);
-  return (
-    <details className={`cb cb-${b.type}`} open={open}>
-      <summary className="cb-head">
-        <span className="cb-type">{BLOCK_LABEL[b.type] ?? b.type}</span>
-        {b.type === "tool_use" && b.name && <span className="mono t-strong"> {b.name}</span>}
-        {b.id && <span className="tag" title={b.id}>{shortRef(b.id)}</span>}
-        {b.tool_use_id && <span className="tag" title={b.tool_use_id}>{shortRef(b.tool_use_id)}</span>}
-        <span className="cb-meta"> {fmtBytes(b.bytes ?? 0)}</span>
-        {b.is_error && <Pill tone="err">{t("出错")}</Pill>}
-        {partial && <Pill tone="warn">{t("未完成")}</Pill>}
-        {!open && <span className="cb-preview"> {text.slice(0, 120).replace(/\s+/g, " ")}</span>}
-      </summary>
-      <pre className="cb-text">{text ? <Highlight text={text} term={hl} /> : t("（空）")}</pre>
-      {media.length > 0 && <div className="cb-media-list">{media.map((m, i) => <MediaItem key={i} m={m} />)}</div>}
-    </details>
-  );
 }

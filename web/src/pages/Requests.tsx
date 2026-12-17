@@ -1,28 +1,14 @@
 import { useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { useApp, usePoll } from "../store";
 import type { Metrics } from "../types";
 import { t } from "../i18n";
 import { RequestsTable } from "../components/RequestsTable";
-import { Button, Empty, ErrorLine, SearchInput, Segmented } from "../components/ui";
-import { ContentSearch } from "./ContentSearch";
-
-type Mode = "recent" | "search";
+import { Button, Empty, ErrorLine, SearchInput } from "../components/ui";
 
 export function Requests() {
   const { info } = useApp();
-  const [params, setParams] = useSearchParams();
-  const mode: Mode = params.get("mode") === "search" ? "search" : "recent";
-  const setMode = (m: Mode) =>
-    setParams((prev) => {
-      const n = new URLSearchParams(prev);
-      if (m === "search") n.set("mode", "search");
-      else n.delete("mode");
-      return n;
-    }, { replace: true });
-
-  const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), [], { enabled: mode === "recent" });
+  const metrics = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
   const m = metrics.data;
   const [model, setModel] = useState("");
   const [status, setStatus] = useState<"" | "ok" | "err">("");
@@ -46,34 +32,14 @@ export function Requests() {
   const head = (
     <div className="page-head">
       <p className="page-sub">
-        {mode === "search"
-          ? t("在已记录的对话正文里搜索，点击结果打开对应请求并定位到那段文字。")
-          : !m
-            ? "\u00a0"
-            : logOn
-              ? t("最新 {n} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。", { n: m.recent.length })
-              : t("最新 {n} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。", { n: m.recent.length })}
+        {!m
+          ? "\u00a0"
+          : logOn
+            ? t("最新 {n} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。", { n: m.recent.length })
+            : t("最新 {n} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。", { n: m.recent.length })}
       </p>
-      <Segmented
-        label={t("请求记录视图")}
-        value={mode}
-        onChange={setMode}
-        options={[
-          { value: "recent", label: t("近期请求") },
-          { value: "search", label: t("搜索对话内容") },
-        ]}
-      />
     </div>
   );
-
-  if (mode === "search") {
-    return (
-      <>
-        {head}
-        <ContentSearch />
-      </>
-    );
-  }
 
   if (!m) {
     return (

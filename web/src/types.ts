@@ -315,8 +315,6 @@ export interface StatusInfo {
   active_connections: number;
   active_sessions: number;
   request_log: boolean;
-  request_log_content: "off" | "errors" | "all";
-  request_log_content_days?: number;
   admin_session: boolean;
   upstream?: UpstreamHealth;
   served_models?: ServedModels;
@@ -336,38 +334,6 @@ export interface LogPage {
   latest_seq: number;
   total_buffered: number;
   tags: string[];
-}
-
-export interface SearchHit {
-  req: string;
-  sid: string;
-  t: number;
-  role: string;
-  reply: boolean;
-  partial?: boolean;
-  /** Position of the message within its request; matches the request's message events. */
-  message: number;
-  block: number;
-  block_type: string;
-  name?: string;
-  before: string;
-  match: string;
-  after: string;
-  count: number;
-  /** The request's metadata is still logged, so its detail can be opened. */
-  detail: boolean;
-}
-
-export interface SearchResponse {
-  q: string;
-  hits: SearchHit[];
-  scanned_files: number;
-  total_files: number;
-  scanned_bytes: number;
-  truncated: "" | "hits" | "files" | "bytes" | "timeout";
-  mode: "errors" | "all";
-  content_days: number;
-  elapsed_ms: number;
 }
 
 /** What an account, or an account's use of one model, did (/admin/usage/accounts). */

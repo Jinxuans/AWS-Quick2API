@@ -7,7 +7,7 @@ import { LangSwitch } from "../components/LangSwitch";
 import { t } from "../i18n";
 import { RequestDrawer } from "../pages/RequestDrawer";
 import { fmtNum } from "../format";
-import { RequestLinkContext, type RequestOpenOptions } from "../requestLink";
+import { RequestLinkContext } from "../requestLink";
 
 interface NavItem {
   to: string;
@@ -50,15 +50,10 @@ export function Layout() {
   const reqId = params.get("req") ?? "";
   const requestLink = useMemo(
     () => ({
-      open: (id: string, options?: RequestOpenOptions) =>
+      open: (id: string) =>
         setParams((p) => {
           const n = new URLSearchParams(p);
           n.set("req", id);
-          // Opening a request never inherits the previous one's hit.
-          n.delete("msg");
-          n.delete("hl");
-          if (options?.message !== undefined) n.set("msg", String(options.message));
-          if (options?.highlight) n.set("hl", options.highlight);
           return n;
         }),
       enabled: !!info?.request_log,
@@ -69,8 +64,6 @@ export function Layout() {
     setParams((p) => {
       const n = new URLSearchParams(p);
       n.delete("req");
-      n.delete("msg");
-      n.delete("hl");
       return n;
     });
 
