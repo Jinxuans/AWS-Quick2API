@@ -34,7 +34,7 @@
 - **更新不断线。** 控制台一键从 GitHub Release 更新并校验 `SHA256SUMS`；Linux / macOS 上新旧进程交接，更新期间不拒绝请求，进程号也不变。
 - **一个文件就能跑。** Linux / macOS / Windows × amd64 / arm64 共 6 个平台的静态二进制，另有 `linux/amd64`、`linux/arm64` 的 Docker 镜像；控制台编译进程序，首次启动不需要任何配置文件，管理密码和 API Key 自动生成。
 - **自带控制台。** 账号池状态条、首次使用引导、独立的 API Key 页、请求详情抽屉、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
-- **默认保守。** 只监听本机回环地址；`/v1/*` 永远不会在没有 Key 时开放；占位符 Key 直接拒绝启动。
+- **默认保守。** 只监听本机回环地址；`/v1/*` 永远不会在没有 Key 时开放。
 
 ## 和什么一起用
 
@@ -158,7 +158,7 @@ env_key = "QUICK2API_API_KEY"
 
 ## 安全提示
 
-- **占位符 Key 拒绝启动**：`api_keys` / `admin_api_keys` 里含 `replace`、`change-me`、`your-key` 等占位符样式的值，启动直接报错；短于 16 个字符的 Key 会给出弱 Key 警告。
+- **弱 Key 警告**：`api_keys` / `admin_api_keys` 里短于 16 个字符的 Key 会给出弱 Key 警告。
 - **`/v1` 鉴权失败限流**：同一客户端 IP 在 5 分钟内错误 / 缺失 Key 20 次后，收到 `429` 并锁定 5 分钟。反向代理后面要把代理地址加进 `trusted_proxies`，见[反向代理与客户端 IP](docs/configuration.md#反向代理与客户端-ip)。
 - **`/healthz` 精简输出**：匿名的远程调用者只得到 `{"status","service"}`，版本和账号数只给本机回环直连、控制台会话和管理 Key。
 - **默认只监听回环**：`listen_addrs` 默认 `127.0.0.1:18082`，Compose 也只发布到宿主机回环；对外服务请放在 Nginx 等反向代理之后，见[生产环境部署](docs/deployment.md#生产环境部署指南)。
