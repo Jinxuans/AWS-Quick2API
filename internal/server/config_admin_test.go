@@ -372,3 +372,51 @@ func login(t *testing.T, srv *Server, password string) *http.Cookie {
 	}
 	return w.Result().Cookies()[0]
 }
+
+// Conversation recording is switched on in the file only: a console save or an
+// admin key cannot turn it on, while an edit of config.yaml reloads as usual.
+func TestConfigEditCannotChangeContentLogging(t *testing.T) {
+	srv, path := newConfigServer(t)
+	cookie := adminCookie(t, srv)
+	hash := configHash(t, srv, cookie)
+	before, _ := os.ReadFile(path)
+
+	code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"request_log_content": "all"},
+	})
+	if code != http.StatusForbidden || !strings.Contains(string(mustJSON(body)), "config_file_only") {
+		t.Fatalf("PUT request_log_content: %d %v", code, body)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatal("a refused edit was written")
+	}
+	if srv.conf().ContentLogMode() != config.ContentOff {
+		t.Fatalf("running mode = %q", srv.conf().ContentLogMode())
+	}
+
+	// Saving something else still works, and the mode stays as it is.
+	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"orphan_grace_sec": 33},
+	}); code != http.StatusOK {
+		t.Fatalf("unrelated save: %d %v", code, body)
+	}
+
+	// The operator edits the file and reloads it.
+	data, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, append(data, []byte("\nrequest_log_content: errors\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := adminCall(t, srv, cookie, http.MethodPost, "/admin/config/reload", nil); code != http.StatusOK {
+		t.Fatalf("reload: %d %v", code, body)
+	}
+	if srv.conf().ContentLogMode() != config.ContentErrors {
+		t.Fatalf("running mode after the reload = %q, want errors", srv.conf().ContentLogMode())
+	}
+	// A later console save keeps the file's value instead of tripping the guard.
+	hash = configHash(t, srv, cookie)
+	if code, body := adminCall(t, srv, cookie, http.MethodPut, "/admin/config", map[string]any{
+		"hash": hash, "values": map[string]any{"orphan_grace_sec": 34},
+	}); code != http.StatusOK {
+		t.Fatalf("save after the reload: %d %v", code, body)
+	}
+}

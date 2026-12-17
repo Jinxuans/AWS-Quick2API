@@ -139,10 +139,25 @@ func checkHash(got, want string) error {
 // commitConfig validates data as the next start would read it, writes it
 // when write is set, and applies it. Restart-only keys keep their running
 // values; the admin password changes only through its own endpoint.
+//
+// request_log_content is file-only: a write that changes it is refused, so a
+// leaked admin key or a hijacked console session cannot switch conversation
+// recording on. Edit config.yaml and reload it, or restart.
 func (s *Server) commitConfig(data []byte, write bool) (configChange, error) {
 	parsed, err := config.Parse(data, s.configPath)
 	if err != nil {
 		return configChange{}, badConfig("%v", err)
+	}
+	if write {
+		old, _, err := s.readConfigFile()
+		if err != nil {
+			return configChange{}, err
+		}
+		// A file that no longer parses is left to the write's own validation.
+		if prev, perr := config.Parse(old, s.configPath); perr == nil && prev.ContentLogMode() != parsed.ContentLogMode() {
+			return configChange{}, &configError{status: http.StatusForbidden, code: "config_file_only",
+				message: "request_log_content can only be changed in config.yaml (or QUICK2API_REQUEST_LOG_CONTENT); edit the file, then reload it in Settings or restart"}
+		}
 	}
 	cur := *s.conf()
 	next := parsed
@@ -324,7 +339,8 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 	inFile := config.FileKeys(data)
 	fields := make([]configFieldView, 0, len(config.Fields()))
 	for _, f := range config.Fields() {
-		if keyFields[f.Key] || f.Key == "admin_password" {
+		// request_log_content is file-only and the console does not show it.
+		if keyFields[f.Key] || f.Key == "admin_password" || f.Key == "request_log_content" {
 			continue
 		}
 		view := configFieldView{
