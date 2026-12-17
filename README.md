@@ -30,7 +30,7 @@
 - **长对话不用反复重放。** 同一段历史命中后复用云端会话，只发新增的一轮；`/v1/responses` 支持 `previous_response_id`；历史在某条用户消息处对不上时，网关从那里分支续接，而不是把整段历史重新导入一遍（长对话的重新导入要一到几分钟，还会重写提示词缓存）。
 - **多账号池自己调度。** 新对话按「会话剩余 × 月度剩余 × 空闲连接」加权分配，限流和配额耗尽的账号自动冷却，全部不可用时返回带 `Retry-After` 的 `429`；令牌提前刷新，每个账号可以配独立出口代理；增删账号热重载，不用重启。
 - **给每个人发自己的 Key。** 每个推理 Key 可限制可用模型、过期时间、每日请求数、总 Token 数、并发、每分钟请求数和来源 IP；`upstream` / `local` 两种计量方式，可导出最近 31 天的用量 CSV，带 Prometheus 指标，也可以作为渠道接入 new-api。
-- **每次请求都查得到。** 每段对话一个 JSONL 日志，记录路由、复用路径、用量和延迟；可选记录对话正文与图片，在控制台里按内容搜索，打开请求详情看到它由哪个账号处理、每个阶段花了多久。
+- **每次请求都查得到。** 每段对话一个 JSONL 日志，记录路由、复用路径、用量和延迟；打开请求详情看到它由哪个账号处理、每个阶段花了多久；排查时可在配置文件里临时记录对话正文，控制台不展示，只能读文件或调接口。
 - **更新不断线。** 控制台一键从 GitHub Release 更新并校验 `SHA256SUMS`；Linux / macOS 上新旧进程交接，更新期间不拒绝请求，进程号也不变。
 - **一个文件就能跑。** Linux / macOS / Windows × amd64 / arm64 共 6 个平台的静态二进制，另有 `linux/amd64`、`linux/arm64` 的 Docker 镜像；控制台编译进程序，首次启动不需要任何配置文件，管理密码和 API Key 自动生成。
 - **自带控制台。** 账号池状态条、首次使用引导、独立的 API Key 页、请求详情抽屉、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
@@ -55,7 +55,7 @@
     <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key 页：Base URL 与每个 Key 的限制和用量"><br><sub><b>API Key</b>：每个客户端一个 Key，分别限制模型、额度与来源 IP，随时吊销。</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/requests.png" alt="请求记录：列表与请求详情抽屉"><br><sub><b>请求记录</b>：上游 Token 与本地 Token 并列；点开一行看处理过程，也可搜索对话内容。</sub></td>
+    <td width="50%"><img src="docs/screenshots/requests.png" alt="请求记录：列表与请求详情抽屉"><br><sub><b>请求记录</b>：上游 Token 与本地 Token 并列；点开一行看处理过程和所在会话。</sub></td>
     <td width="50%"><img src="docs/screenshots/login-en.png" alt="English login page of the console"><br><sub><b>中文 / English</b>：登录页和侧边栏都有语言开关；另有浅色与深色主题。</sub></td>
   </tr>
 </table>
@@ -146,7 +146,7 @@ env_key = "QUICK2API_API_KEY"
 
 **账号被冷却了怎么办？** 瞬时限流（`rate_limited`）按 1–15 分钟指数退避，配额用尽（`usage_blocked`）会查询 `profile/usage` 并按会话 / 月度配额设置冷却；冷却状态保存在账号文件里，重启后接着用。控制台账号池可以看实时倒计时，也可以手动「清除冷却」。全部账号都不可用时请求返回 `429` 与 `Retry-After`。
 
-**日志在哪？** 请求日志在 `data/logs/`，每段对话一个 JSONL，默认只记元数据；控制台的「请求记录」和「运行日志」页可以直接查看。对话正文默认不记录，需要时开启 `request_log_content`，见[请求日志](docs/configuration.md#请求日志)。
+**日志在哪？** 请求日志在 `data/logs/`，每段对话一个 JSONL，默认只记元数据；控制台的「请求记录」和「运行日志」页可以直接查看。对话正文默认不记录，需要时在 `config.yaml` 里开启 `request_log_content`（控制台里改不了，也看不到），见[请求日志](docs/configuration.md#请求日志)。
 
 **怎么更新？** 控制台「设置」页的「版本与更新」卡片点「一键更新」；Docker 用 `docker compose pull && docker compose up -d`。见[在控制台更新](docs/deployment.md#在控制台更新)和[无缝更新](docs/deployment.md#无缝更新)。
 
