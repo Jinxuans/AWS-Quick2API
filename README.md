@@ -1,24 +1,265 @@
 # quick2api
 
-面向 **Amazon Quick**（AIDP 双向 WebSocket + AWS `sso-oidc` 自动续期）的轻量级、单文件 **OpenAI 兼容 API 网关**。
+**把 Amazon Quick 变成 OpenAI Chat Completions / Responses / Anthropic Messages 兼容 API 的单文件 Go 网关**：原生工具调用通道、多账号池、Key 策略与计量、完整对话日志、零停机更新，自带 Web 管理控制台。
 
-使用纯 Go 编写，内置零外部依赖的极简 Web 管理控制台（`go:embed` 编译进单个静态二进制），支持按剩余配额智能分配的多账号池、单账号独立出口代理、差异化配额冷却、零停机热重载以及远程 OAuth 回调 URL 登录。
+[![Release](https://img.shields.io/github/v/release/Jinxuans/AWS-Quick2API?sort=semver)](https://github.com/Jinxuans/AWS-Quick2API/releases)
+[![License: MIT](https://img.shields.io/github/license/Jinxuans/AWS-Quick2API)](LICENSE)
+[![Go](https://img.shields.io/github/go-mod/go-version/Jinxuans/AWS-Quick2API)](go.mod)
+![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows%20%7C%20docker-blue)
 
----
+> [!IMPORTANT]
+> **合规声明**
+>
+> - 本项目是**非官方**的第三方开源项目，与 Amazon、AWS 及 Amazon Quick 没有任何隶属、授权或背书关系；文中的产品名只用来说明兼容对象。
+> - 使用者必须拥有自己合法持有的 Amazon Quick 账号，并遵守 AWS 的服务条款与适用的法律法规；账号被限制、停用或产生的费用等后果由使用者自行承担。
+> - 本项目**不提供、不出售、不分发**任何账号或凭证。
+> - 按 MIT 许可证“原样”提供，不附带任何形式的担保。
 
-## 目录
+## 亮点
 
+- **原生 `tool_call` 通道**：工具调用以 Quick 的结构化 `tool_call` 帧回传，不从模型文本里解析标签；每轮预加载客户端工具所在的技能，新会话里模型第一次调用工具就能成功。
+- **有状态的 Responses API**：`/v1/responses` 支持 `previous_response_id`，与 Chat Completions、Anthropic Messages 共用同一套云端会话复用；历史对不上时从用户消息处分支续接，不整段重新导入。
+- **Key 策略与计量**：每个推理 Key 可限制可用模型、过期时间、每日请求数、总 Token 数和来源 IP；`upstream` / `local` 两种计量方式，带用量导出与 Prometheus 指标。
+- **完整的对话日志**：每段对话一个 JSONL，记录路由、用量与延迟；可选记录对话正文与图片，在控制台里查看和检索。
+- **无缝更新**：控制台一键从 GitHub Release 更新并校验哈希；Linux / macOS 上新旧进程交接，更新期间不拒绝请求。
+- **单文件静态二进制 + Docker**：Linux / macOS / Windows × amd64 / arm64 共 6 个平台的预编译版本，另有 `linux/amd64`、`linux/arm64` 镜像；控制台用 `go:embed` 编译进程序，无外部依赖。
+
+<details>
+<summary><b>目录</b></summary>
+
+- [快速开始](#快速开始)
+- [编译、发布与更新](#编译发布与更新)
 - [核心特性](#核心特性)
 - [支持的模型与推理控制](#支持的模型与推理控制)
-- [编译与快速开始](#编译与快速开始)
 - [配置说明](#配置说明)
 - [账号接入与多账号池管理](#账号接入与多账号池管理)
 - [内置 Web 管理控制台](#内置-web-管理控制台)
 - [客户端调用示例](#客户端调用示例)
-- [通过 new-api 等平台转售](#通过-new-api-等平台转售)
+- [接入 new-api 等聚合网关](#接入-new-api-等聚合网关)
 - [生产环境部署指南](#生产环境部署指南)
 - [HTTP 接口速查](#http-接口速查)
 - [注意事项与许可证](#注意事项与许可证)
+
+</details>
+
+---
+
+## 快速开始
+
+需要一个或多个**你自己持有**的 Amazon Quick 账号（项目不提供账号）。第一次启动不需要写任何配置文件。
+
+### 方式 A：Docker Compose
+
+```bash
+git clone https://github.com/Jinxuans/AWS-Quick2API.git && cd AWS-Quick2API
+mkdir -p data && sudo chown -R 10001:10001 data   # Linux：把数据目录交给容器内用户；macOS / Windows 可省略 chown
+docker compose up -d
+docker compose logs | grep -E 'generated (random admin password|API key) ->'
+```
+
+`compose.yaml` 使用镜像 `ghcr.io/jinxuans/aws-quick2api:latest`，所有数据都在宿主机的 `./data`，端口只发布到宿主机回环 `127.0.0.1:18082`。升级用 `docker compose pull && docker compose up -d`；HTTPS 与反向代理见[生产环境部署指南](#生产环境部署指南)。
+
+### 方式 B：预编译二进制
+
+到 [Releases](https://github.com/Jinxuans/AWS-Quick2API/releases) 下载对应平台的压缩包，不需要安装 Go：
+
+| 系统 | 架构 | 文件 |
+| :--- | :--- | :--- |
+| Linux | amd64 / arm64 | `quick2api_<版本>_linux_<架构>.tar.gz` |
+| macOS | amd64（Intel）/ arm64（Apple 芯片） | `quick2api_<版本>_darwin_<架构>.tar.gz` |
+| Windows | amd64 / arm64 | `quick2api_<版本>_windows_<架构>.zip` |
+
+压缩包里有程序本身、`config.example.yaml`、`accounts.example.json`、`README.md`、`LICENSE` 和 `NOTICE`。`SHA256SUMS` 是所有压缩包的校验和，下载后可以用 `sha256sum -c SHA256SUMS` 核对。
+
+```bash
+# Linux amd64 示例；<版本> 形如 v1.2.3，其他平台换成上表的文件名
+curl -LO https://github.com/Jinxuans/AWS-Quick2API/releases/download/<版本>/quick2api_<版本>_linux_amd64.tar.gz
+tar xzf quick2api_<版本>_linux_amd64.tar.gz && cd quick2api_<版本>_linux_amd64
+./quick2api            # Windows：.\quick2api.exe
+```
+
+没有 `config.yaml` 时程序只用默认值与环境变量，并在工作目录下创建数据目录 `data/`（账号、自动生成的 Key、会话状态和请求日志都在其中）。要改监听地址等设置时，复制示例配置再启动：
+
+```bash
+cp config.example.yaml config.yaml    # 按需编辑；api_keys 保持空数组即可自动生成 Key
+./quick2api -config config.yaml
+```
+
+### 找到管理密码与 API Key
+
+首次启动会生成两个凭证，**只打印到标准错误 `stderr`**（终端、`journalctl -u quick2api` 或 `docker compose logs`），不会进入控制台的日志缓冲区：
+
+| 凭证 | 在哪里找 |
+| :--- | :--- |
+| 管理员密码（用户名固定为 `root`） | stderr 里的 `generated random admin password -> …`。它不会落盘，没有设置时每次启动都会重新生成；想固定，就设置环境变量 `QUICK2API_ADMIN_PASSWORD`（Compose 里取消 `compose.yaml` 中对应行的注释）或 `config.yaml` 的 `admin_password`。 |
+| 推理 API Key（`sk-q2a-` 开头） | stderr 里的 `generated API key -> …`，同时写入 `data/api_key.txt`（`0600`），之后每次启动复用，随时可以 `cat data/api_key.txt`（Docker 方式下该文件属于容器用户，用 `sudo cat`）。 |
+
+只有 `api_keys` 为空（环境变量 `QUICK2API_API_KEYS` 与 `config.yaml` 都没设置）时才会自动生成；`/v1/*` 永远不会在没有 Key 的情况下对外开放。自己指定 Key 时不要保留示例里的占位符：`api_keys` / `admin_api_keys` 里含 `replace`、`change-me` 等字样的值会让启动直接报错；短于 16 个字符的 Key 只给出弱 Key 警告。
+
+### 添加第一个账号
+
+1. 打开 `http://127.0.0.1:18082/admin/`，用户名 `root`，密码见上。
+2. 进入 **账号池**，点 **「添加账号」**，选「OAuth 登录」，再点 **「登录新账号」**；在打开的 `quick.aws.com` 页面登录，并在 AWS 授权页点 **「允许」**。账号写入 `data/accounts/`，并立即拉取配额。
+3. 浏览器不在网关所在的机器上（例如远程 VPS）时，把浏览器停住的 `localhost` 地址粘贴回控制台，共两步；细节和其他接入方式（命令行登录、JSON 导入）见[账号接入与多账号池管理](#账号接入与多账号池管理)。
+
+> 池里只放网关专用的账号：网关会关掉账号的内置技能、定期清理它的 Agent Files 与记忆，见[固定行为](#固定行为)。
+
+### 发一个请求试试
+
+```bash
+export API_KEY="$(cat data/api_key.txt)"   # Docker 方式下该文件属于容器用户（UID 10001），用 sudo cat
+curl http://127.0.0.1:18082/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"quick-fast","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+OpenAI Python SDK 等示例见[客户端调用示例](#客户端调用示例)。
+
+### 接入 Claude Code 与 Codex
+
+**Claude Code**（`~/.claude/settings.json` 或环境变量）：
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18082",
+    "ANTHROPIC_AUTH_TOKEN": "<data/api_key.txt 里的 Key>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "quick-balanced",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "quick-smart",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "quick-fast"
+  }
+}
+```
+
+Claude Code 的默认模型名（`claude-*-sonnet-*` 等）也会按家族映射到 `balanced` / `smart` / `fast`，不配置模型别名也能用。
+
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+model_provider = "quick2api"
+model = "quick-smart"
+
+[model_providers.quick2api]
+name = "Quick2API"
+base_url = "http://127.0.0.1:18082/v1"
+wire_api = "responses"
+env_key = "QUICK2API_API_KEY"
+```
+
+启动 Codex 前设置环境变量：`export QUICK2API_API_KEY="$(cat data/api_key.txt)"`（配置了 `api_keys` 时用其中的值）。两类客户端的兼容处理见[客户端兼容说明](#客户端兼容说明)。
+
+### 启动后的地址
+
+- OpenAI 兼容 API：`http://127.0.0.1:18082/v1`
+- Web 管理控制台：`http://127.0.0.1:18082/admin/`（用户名 `root`）
+- 健康检查：`http://127.0.0.1:18082/healthz`（匿名的远程调用者只得到精简输出，见「HTTP 接口速查」）
+
+---
+
+## 编译、发布与更新
+
+预编译版本的下载与启动见[快速开始](#快速开始)。本节说明从源码编译、发布新版本，以及在控制台更新程序。
+
+### 环境要求
+
+- Go `1.27` 及以上（编译需要 Go 工具链；GOTOOLCHAIN=auto 会在首次编译时自动下载所需版本；编译产物为纯静态单文件，运行时无需任何依赖）。
+
+### 从源码编译
+
+```bash
+git clone https://github.com/Jinxuans/AWS-Quick2API.git
+cd AWS-Quick2API
+
+# 运行单元测试
+go test -count=1 ./...
+
+# 编译当前平台二进制
+go build -trimpath -ldflags="-s -w" -o quick2api ./cmd/quick2api
+```
+
+**交叉编译 Linux amd64 静态二进制**（适用于在 Windows / macOS 上打包后上传至 Linux 服务器）：
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o quick2api-linux-amd64 ./cmd/quick2api
+```
+
+查看当前程序的版本：
+
+```bash
+./quick2api -version
+# quick2api v1.2.3 (commit 0123456789ab, go1.27.5 linux/amd64)
+```
+
+Release 里的程序会带上标签和提交；自己编译的显示 `dev` 和当前提交（工作区有未提交改动时带 `+dirty`）。要给自己编译的程序写上版本，用链接参数注入：
+
+```bash
+go build -trimpath -ldflags="-s -w -X quick2api/internal/buildinfo.Version=v1.2.3 -X quick2api/internal/buildinfo.Commit=$(git rev-parse HEAD)" -o quick2api ./cmd/quick2api
+```
+
+同样的版本也会出现在启动日志的第一行和 `quick2api doctor` 的 `runtime.version` 里。
+
+### 发布新版本（维护者）
+
+给要发布的提交打一个 `v` 开头的标签并推送，GitHub Actions 会先跑测试，通过后编译六个平台（Linux / macOS / Windows × amd64 / arm64），生成校验和，并把它们挂到同名的 Release 上（说明文字由 GitHub 按提交自动生成）：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+- 标签格式是 `v1.2.3`；带后缀的如 `v1.2.3-rc1` 会作为预发布版本，不会成为“最新版本”。
+- 每次推送到 `main` 和每个 Pull Request 都会跑 `.github/workflows/ci.yml`：格式、编译、`go vet` 和全部测试。
+- 想重新生成某个已有版本的文件，在 Actions 页面手动运行 `release`，填入那个标签。
+
+### 在控制台更新
+
+控制台「设置」页顶部的「版本与更新」卡片显示当前版本和 GitHub 上最新的稳定版（`v1.2.3` 形式的 Release；草稿和预发布版本不会被当作更新），并提供「检查更新」和「一键更新」两个按钮。
+
+- **检查更新**不需要任何开关，同一次查询结果缓存 2 分钟，按钮最多每 10 秒强制重查一次。GitHub 匿名访问每个 IP 每小时只有 60 次，够用。服务器访问 GitHub 要走代理时，用 `proxy_url`。
+- 发布仓库是私有的（或改了名、删除了）时 GitHub 匿名查不到，卡片显示「看不到仓库」，没法在线检查和一键更新，只能手动替换程序。
+- **一键更新**在程序文件所在目录对运行用户可写时可用（见下文宝塔一节）；官方 Docker 镜像里程序文件不可写，升级用拉取新镜像。
+- **只用管理员登录**：两个接口都只接受控制台的登录会话，API Key 一律返回 `403`。
+
+点「一键更新」后依次发生：
+
+1. 从该仓库自己的 Release 下载当前平台的压缩包和 `SHA256SUMS`，核对哈希；
+2. 只取压缩包里 `quick2api_<版本>_<系统>_<架构>/quick2api`（Windows 是 `.exe`）这一个路径的文件，写成程序旁边的 `quick2api.new`；
+3. 运行 `quick2api.new -version`，必须报出要安装的那个版本才继续（防止注入路径写错的程序混进来）；
+4. 把当前程序改名为 `quick2api.prev`，再把新程序改名为 `quick2api`，两步都是改名，出错会自动恢复旧程序；
+5. 开着无缝更新（Linux / macOS 默认）时交给新版本接管，不拒绝请求，见「无缝更新」；否则新的 `/v1/*` 请求先返回 `503 server_restarting`（带 `Retry-After`），已经在处理的请求最多等 60 秒，然后保存会话状态、关闭监听并重启。确认框按实际方式提示。
+
+重启不会改变进程号：Linux 和 macOS 用原地替换进程映像的方式启动新程序，所以宝塔、systemd、supervisor、Docker 都看不到进程变化，容器不会重启；Windows 会另起新进程再退出旧进程。空闲的云端会话按数据目录里的会话状态文件接回，只有重启那一刻还没结束的请求会断开。控制台的登录会话保存在数据目录的 `admin_sessions.json`，更新和重启后不用重新登录；页面会等新版本报出版本号后自动刷新。
+
+旧版本保留为 `quick2api.prev`（Windows 是 `quick2api.prev.exe`），新版本有问题时停掉服务，把它改名回 `quick2api` 即可。每次更新只保留上一个版本。
+
+**宝塔「Go 项目 / Go 网站」**：
+
+- 运行用户对程序所在目录必须可写（要在同一目录里新建、改名文件），目录属于 `root` 而服务以 `www` 运行时，一键更新会提示“没法替换程序文件”，这时用 `chown` 把目录交给运行用户，或者继续手动替换。
+- 项目的启动命令要指向程序文件本身（如 `/www/wwwroot/quick2api/quick2api`），不要指向每次更新都变化的路径。
+- 更新后面板里的进程号不变，不需要在面板里点重启。
+
+**限制**：
+
+- 新程序能通过 `-version` 自检，但自检过了、真正启动时才出错（比如配置不兼容）时，不会自动回滚：Linux 上它会继续崩溃，需要手动把 `quick2api.prev` 改名回来。启动本身失败（文件无法执行）会自动换回旧版本。
+- 仓库固定为 `Jinxuans/AWS-Quick2API`。用自己的 fork 或镜像时，只能通过环境变量 `QUICK2API_UPDATE_REPO`（`owner/name`）和 `QUICK2API_UPDATE_API_URL` 设置，不能在控制台里改：谁能发布 Release，谁就能在所有部署上运行代码，所以这个来源不放进可以在网页上编辑的配置。
+- Release 里的 `SHA256SUMS` 与程序来自同一个地方，只能防下载损坏，防不了仓库或账号被盗。需要更强保证时不要点一键更新，手动下载并核对。
+
+### 无缝更新
+
+在 Linux 和 macOS 上，更新默认是新旧版本交接（`seamless_update: true`）：新版本先起来并接管监听端口，旧版本只把已经在流式输出的请求跑完，更新期间不拒绝新连接，新连接只在端口队列里等新版本接手的那几毫秒（交接那一瞬间已经连到旧进程的少数连接，请求照常由旧进程处理，响应带 `Connection: close`，客户端的下一个请求走新进程）。设为 `false`（或环境变量 `QUICK2API_SEAMLESS_UPDATE=false`）则回到单进程方式：更新时新请求先收到 `503 server_restarting`，已经在处理的请求最多等 60 秒，再换进程。改动后需重启进程。
+
+- **只支持 Linux 和 macOS**。Windows 上这个设置被忽略，启动日志写一行 `seamless_update is not supported on windows; an update restarts the process`，更新走上面的单进程方式。
+- **`ps` 里有两个 `quick2api` 进程**：你启动的进程（保持原来的进程号，宝塔、systemd、supervisor、Docker 看到的就是它）是主进程，只持有监听端口、转发信号、协调更新，不处理请求，也不占数据目录；它启动的工作进程才是原来的网关，持有数据目录的锁并处理请求。更新交接期间还会有第三个：还在跑请求的旧工作进程。
+- **触发方式**：控制台一键更新装好新文件后自动交接；手动替换程序文件的话，给**主进程**发 `SIGUSR2`（`kill -USR2 <主进程号>`）。新工作进程在加载配置、检查 TLS 证书之后才请求接管，启动失败时旧版本继续服务，日志里写明原因；已经接管后才失败的，主进程把 `quick2api.prev` 换回来再起。同一时间只能有一次交接，旧工作进程还没跑完时再触发会报错 `a handoff is already running`。
+- **信号**：`SIGTERM`、`SIGINT`、`SIGHUP` 发给主进程，由它转给工作进程，行为和没开时一样（`SIGTERM` 先排空请求再退出）；旧工作进程在交接期间收到 `SIGTERM` 会立刻取消它还在跑的请求。主进程在更新成功且程序文件换了之后，会原地换成新版本，进程号不变，主进程和工作进程之后是同一个版本。
+- **要完整重启的改动**：`listen_addrs`（监听端口由主进程持有，工作进程找不到新地址会直接退出）、`tls_cert_file`、`tls_key_file`、证书内容、`data_dir`。无缝更新交接的是进程，不是这些设置：改了它们要停掉主进程再启动。
+- **不会带过去的东西**：
+  - 旧工作进程在交接期间记下的冷却和失败计数（它的请求还在使用账号，但新工作进程已经读了交接那一刻的账号文件，之后旧进程的账号文件不再写入）；
+  - 交接期间旧进程对虚拟提示缓存的更新（新进程用交接那一刻写下的 `prompt_cache.bin`，这期间旧进程服务的对话下一轮可能按缓存写入计）；
+  - 在旧工作进程上等工具结果的会话：旧进程退出时会删掉它们，客户端带着工具结果再来时，新工作进程按历史重新导入（和没开无缝更新时的重启一样，会写一次缓存）。工具结果请求一般由新工作进程处理；交接那一瞬间正好落在旧进程连接上的，由旧进程同样按历史重新导入。
+- **交接期间每个账号的连接数**：旧进程还没关的连接，和它为交接后才到的请求新开的连接，都占着账号 5 条的名额，新工作进程把它们当作已占用；旧进程退出后名额释放。旧进程看不到新工作进程的连接，两边恰好同时用掉某个账号最后一个名额时，Quick 拒绝其中一次连接，网关像遇到其他连接上限一样换一个账号。
+- 旧工作进程最多再等 30 分钟：超时后取消仍在跑的请求，客户端收到和重启时一样的 `server_restarting` 错误。
 
 ---
 
@@ -35,11 +276,11 @@
   - Quick 的附件上传只接受 PNG 和 JPEG；WebP、GIF（取第一帧）、BMP、TIFF 图片由网关转成 PNG 再上传，SVG 等无法解码的格式会报不支持（工具结果里改为一条说明文字）。超过 2500 万像素的图片不转换。图片类型以文件内容为准：声明成 PNG、实际是 GIF 的同样转换。
   - 最后一条消息的附件一个都发不出去时（类型不支持，例如把音频当图片发；PNG、JPEG 的文件头损坏；图片太大无法转换），网关在选账号之前就返回 400，错误信息写明第几个附件、什么原因。这样的请求不占账号和连接，不计入 Key 的请求数，正在复用的会话也不受影响。只要还有一个附件可能发得出去，就照常发送，发不出去的会告诉模型。
   - **原生工具通道**：工具调用以 Quick 的结构化 `tool_call` 帧回传，不再从模型文本里解析标签；工具名按客户端声明原样回填。每轮预加载工具所在的技能，新建或导入的会话里模型第一次调用工具就能成功，不会先报 `Unknown tool` 再去加载技能（验证记录见 [`docs/preload-skills-experiment.md`](docs/preload-skills-experiment.md)）。Quick 偶尔不把技能装进新建或导入的会话（复用的会话不受影响），这类会话里模型拿不到工具；网关发现后丢弃该会话并换会话重试，失败率、已知缺口和各种补救办法的实测见 [`docs/preload-miss-investigation.md`](docs/preload-miss-investigation.md)。会话偶尔只用几句话回答“看不到客户端工具”（软拒绝，复用的会话也会）：带客户端工具的请求在还能重试时，网关先扣住回复开头（第一句或前 160 个字符），开头不像拒绝就照常输出、之后不再扣留；像拒绝则扣到回复结束（最多 600 个字符）。确认是拒绝、没有工具调用、客户端也还没收到任何内容（含思考过程）时，网关丢弃该会话，换一个账号（只有一个账号时换新会话）导入历史重试一次，重试的回复原样返回；请求日志记一条 `soft_refusal` 诊断，带命中的规则。匹配规则移植自 aws-quick2api。
-  - **并行工具调用一次回齐**：模型一步里并行调用多个工具时，Quick 在模型写每个调用时先发 `tool_start` / `tool_arguments`，约 2 秒后再把这些调用逐条下发（12-12 实测相邻两条隔 9–420 毫秒）。网关数出这一步宣布了几个调用，等全部到齐再结束这次响应，客户端可以并发执行（Claude Code 会并发跑只读工具）；以前每次响应只带第一个调用，其余的要等客户端交回上一个结果才一个个发出。宣布了却迟迟没下发的调用，最后一个到达 3 秒后不再等，按原来的方式随下一次请求发出。客户端声明不要并行调用时（OpenAI 的 `parallel_tool_calls: false`、Anthropic 的 `tool_choice.disable_parallel_tool_use: true`），照旧每次响应只带一个调用，其余的随之后的请求逐个发出。
+  - **并行工具调用一次回齐**：模型一步里并行调用多个工具时，Quick 在模型写每个调用时先发 `tool_start` / `tool_arguments`，约 2 秒后再把这些调用逐条下发（实测相邻两条相隔 9–420 毫秒）。网关数出这一步宣布了几个调用，等全部到齐再结束这次响应，客户端可以并发执行（Claude Code 会并发跑只读工具）；以前每次响应只带第一个调用，其余的要等客户端交回上一个结果才一个个发出。宣布了却迟迟没下发的调用，最后一个到达 3 秒后不再等，按原来的方式随下一次请求发出。客户端声明不要并行调用时（OpenAI 的 `parallel_tool_calls: false`、Anthropic 的 `tool_choice.disable_parallel_tool_use: true`），照旧每次响应只带一个调用，其余的随之后的请求逐个发出。
   - **会话复用**：同一段对话历史命中后复用云端会话，只发送新增一轮；换账号或会话失效后自动通过官方历史导入接口续接。
-  - **分支接续代替重新导入**：请求的历史在会话里某条用户文字消息处和会话对不上时（旁路请求如 omp 的回顾、Claude Code 的离开回顾占用过会话，客户端重试或编辑了消息，或用户中途打断了回复），网关对那条消息发 `edit_message`，即桌面端的“编辑 / 重新生成”。Quick 从那里分出分支，之前的历史和提示词缓存都保留，网关在分支上继续，不再新建会话、导入整段历史。客户端中途断开时，网关停止生成但保留会话，等 Quick 结束那一轮（几秒）后，下一条请求从被打断的消息处分支。关闭会话时删除根会话，分支随之一起删除；分支后的会话不进入休眠。分支失败时自动重试，改为导入历史。只能从用户文字消息处分支：最后一条是工具结果的请求仍走导入。请求日志里 `path` 记为 `branch`。
-  - **回顾请求走 Quick 原生回顾**：omp 的 `<recap>` 旁路请求和 Claude Code 的离开回顾（`The user stepped away and is coming back. Recap in under 40 words…`）只按客户端发出的固定格式识别，改发 Quick 的 `recap_session`，也就是桌面端用户离开后回来看到的那段回顾。它跟随对话语言，几秒内返回，不在会话上留下问答，所以用户的下一条消息直接复用会话。没有会话持有这段历史时，先导入历史再回顾；Quick 没给出回顾时，按普通一轮在同一会话上回答。请求日志里 `path` 记为 `recap`。
-  - **omp 的输入预测（composer prediction）就地应答**：omp 每次回复后会带着整段对话再发一轮“预测用户下一句”的旁路请求。这轮若发给 Quick，会在对话的云端会话上多出一问一答，用户真正的下一轮就对不上会话、只能重新导入整段历史（长对话要一到几分钟，还要重新写入提示词缓存、消耗配额）；omp 约 15 秒后放弃这轮时还会关掉会话。网关识别这种请求，直接回 `NO_PREDICTION`（该提示词允许的“没有把握”回答），不发给 Quick，所以 omp 不再显示输入预测。这条应答带一个很小的非零用量（输入 1、输出 3）：前置网关（new-api 等）收到零用量或没有用量时，会用自己的分词器把整段对话算一遍计费。这类请求不计入控制台的模型与总计统计。请求日志里记为 `side_channel`。
+  - **分支接续代替重新导入**：请求的历史在会话里某条用户文字消息处和会话对不上时（客户端的旁路请求（如回顾、输入预测）占用过会话，客户端重试或编辑了消息，或用户中途打断了回复），网关对那条消息发 `edit_message`，即桌面端的“编辑 / 重新生成”。Quick 从那里分出分支，之前的历史和提示词缓存都保留，网关在分支上继续，不再新建会话、导入整段历史。客户端中途断开时，网关停止生成但保留会话，等 Quick 结束那一轮（几秒）后，下一条请求从被打断的消息处分支。关闭会话时删除根会话，分支随之一起删除；分支后的会话不进入休眠。分支失败时自动重试，改为导入历史。只能从用户文字消息处分支：最后一条是工具结果的请求仍走导入。请求日志里 `path` 记为 `branch`。
+  - **回顾请求走 Quick 原生回顾**：客户端发出的回顾旁路请求——omp 的 `<recap>` 和 Claude Code 的离开回顾（`The user stepped away and is coming back. Recap in under 40 words…`）只按客户端发出的固定格式识别，改发 Quick 的 `recap_session`，也就是桌面端用户离开后回来看到的那段回顾。它跟随对话语言，几秒内返回，不在会话上留下问答，所以用户的下一条消息直接复用会话。没有会话持有这段历史时，先导入历史再回顾；Quick 没给出回顾时，按普通一轮在同一会话上回答。请求日志里 `path` 记为 `recap`。
+  - **输入预测旁路请求就地应答**：部分客户端（如 omp）每次回复后会带着整段对话再发一轮“预测用户下一句”的旁路请求（composer prediction）。这轮若发给 Quick，会在对话的云端会话上多出一问一答，用户真正的下一轮就对不上会话、只能重新导入整段历史（长对话要一到几分钟，还要重新写入提示词缓存、消耗配额）；omp 约 15 秒后放弃这轮时还会关掉会话。网关识别这种请求，直接回 `NO_PREDICTION`（该提示词允许的“没有把握”回答），不发给 Quick，所以 omp 不再显示输入预测。这条应答带一个很小的非零用量（输入 1、输出 3）：前置网关（new-api 等）收到零用量或没有用量时，会用自己的分词器把整段对话算一遍计费。这类请求不计入控制台的模型与总计统计。请求日志里记为 `side_channel`。
   - **连接名额管理与会话休眠**：按账号统计全部 Quick 连接（拨号中、处理中、空闲），不超过 Quick 每账号 5 条的上限；名额紧张、空闲超时或 Quick 主动断开时，空闲会话关闭连接但保留云端会话（休眠），下一轮用同一设备 ID 接回，只发送新增一轮。全部账号满时请求排队等待，不直接报错；排队的请求按到达顺序拿空出来的连接，后到的请求不会插队。拨号先占连接名额再调 REST 接口，账号满时不浪费 user-info 请求；user-info 的结果按账号和令牌缓存，令牌刷新或鉴权失败后重新获取。
   - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。Quick 不理会 `max_tokens` / `max_completion_tokens` / `max_output_tokens`，网关按估算在上限处截断，见「固定行为」。
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
@@ -100,148 +341,6 @@
 
 ---
 
-## 编译与快速开始
-
-### 环境要求
-
-- Go `1.27` 及以上（编译需要 Go 工具链；GOTOOLCHAIN=auto 会在首次编译时自动下载所需版本；编译产物为纯静态单文件，运行时无需任何依赖）。
-
-### 从源码编译
-
-```bash
-git clone https://github.com/Jinxuans/AWS-Quick2API.git
-cd AWS-Quick2API
-
-# 运行单元测试
-go test -count=1 ./...
-
-# 编译当前平台二进制
-go build -trimpath -ldflags="-s -w" -o quick2api ./cmd/quick2api
-```
-
-**交叉编译 Linux amd64 静态二进制**（适用于在 Windows / macOS 上打包后上传至 Linux 服务器）：
-
-```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o quick2api-linux-amd64 ./cmd/quick2api
-```
-
-查看当前程序的版本：
-
-```bash
-./quick2api -version
-# quick2api v1.2.3 (commit 0123456789ab, go1.27.5 linux/amd64)
-```
-
-Release 里的程序会带上标签和提交；自己编译的显示 `dev` 和当前提交（工作区有未提交改动时带 `+dirty`）。要给自己编译的程序写上版本，用链接参数注入：
-
-```bash
-go build -trimpath -ldflags="-s -w -X quick2api/internal/buildinfo.Version=v1.2.3 -X quick2api/internal/buildinfo.Commit=$(git rev-parse HEAD)" -o quick2api ./cmd/quick2api
-```
-
-同样的版本也会出现在启动日志的第一行和 `quick2api doctor` 的 `runtime.version` 里。
-
-### 下载预编译版本
-
-仓库的 [Releases](https://github.com/Jinxuans/AWS-Quick2API/releases) 页面提供预编译的单文件程序，不需要安装 Go：
-
-| 系统 | 架构 | 文件 |
-| :--- | :--- | :--- |
-| Linux | amd64 / arm64 | `quick2api_<版本>_linux_<架构>.tar.gz` |
-| macOS | amd64（Intel）/ arm64（Apple 芯片） | `quick2api_<版本>_darwin_<架构>.tar.gz` |
-| Windows | amd64 / arm64 | `quick2api_<版本>_windows_<架构>.zip` |
-
-压缩包里有程序本身、`config.example.yaml`、`accounts.example.json`、`README.md`、`LICENSE` 和 `NOTICE`。`SHA256SUMS` 是所有压缩包的校验和，下载后可以用 `sha256sum -c SHA256SUMS` 核对。
-
-**发布新版本**：给要发布的提交打一个 `v` 开头的标签并推送，GitHub Actions 会先跑测试，通过后编译上面六个平台，生成校验和，并把它们挂到同名的 Release 上（说明文字由 GitHub 按提交自动生成）：
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-- 标签格式是 `v1.2.3`；带后缀的如 `v1.2.3-rc1` 会作为预发布版本，不会成为“最新版本”。
-- 每次推送到 `main` 和每个 Pull Request 都会跑 `.github/workflows/ci.yml`：格式、编译、`go vet` 和全部测试。
-- 想重新生成某个已有版本的文件，在 Actions 页面手动运行 `release`，填入那个标签。
-
-### 在控制台更新
-
-控制台「设置」页顶部的「版本与更新」卡片显示当前版本和 GitHub 上最新的稳定版（`v1.2.3` 形式的 Release；草稿和预发布版本不会被当作更新），并提供「检查更新」和「一键更新」两个按钮。
-
-- **检查更新**不需要任何开关，同一次查询结果缓存 2 分钟，按钮最多每 10 秒强制重查一次。GitHub 匿名访问每个 IP 每小时只有 60 次，够用。服务器访问 GitHub 要走代理时，用 `proxy_url`。
-- 发布仓库是私有的（或改了名、删除了）时 GitHub 匿名查不到，卡片显示「看不到仓库」，没法在线检查和一键更新，只能手动替换程序。
-- **一键更新**在程序文件所在目录对运行用户可写时可用（见下文宝塔一节）；官方 Docker 镜像里程序文件不可写，升级用拉取新镜像。
-- **只用管理员登录**：两个接口都只接受控制台的登录会话，API Key 一律返回 `403`。
-
-点「一键更新」后依次发生：
-
-1. 从该仓库自己的 Release 下载当前平台的压缩包和 `SHA256SUMS`，核对哈希；
-2. 只取压缩包里 `quick2api_<版本>_<系统>_<架构>/quick2api`（Windows 是 `.exe`）这一个路径的文件，写成程序旁边的 `quick2api.new`；
-3. 运行 `quick2api.new -version`，必须报出要安装的那个版本才继续（防止注入路径写错的程序混进来）；
-4. 把当前程序改名为 `quick2api.prev`，再把新程序改名为 `quick2api`，两步都是改名，出错会自动恢复旧程序；
-5. 开着无缝更新（Linux / macOS 默认）时交给新版本接管，不拒绝请求，见「无缝更新」；否则新的 `/v1/*` 请求先返回 `503 server_restarting`（带 `Retry-After`），已经在处理的请求最多等 60 秒，然后保存会话状态、关闭监听并重启。确认框按实际方式提示。
-
-重启不会改变进程号：Linux 和 macOS 用原地替换进程映像的方式启动新程序，所以宝塔、systemd、supervisor、Docker 都看不到进程变化，容器不会重启；Windows 会另起新进程再退出旧进程。空闲的云端会话按数据目录里的会话状态文件接回，只有重启那一刻还没结束的请求会断开。控制台的登录会话保存在数据目录的 `admin_sessions.json`，更新和重启后不用重新登录；页面会等新版本报出版本号后自动刷新。
-
-旧版本保留为 `quick2api.prev`（Windows 是 `quick2api.prev.exe`），新版本有问题时停掉服务，把它改名回 `quick2api` 即可。每次更新只保留上一个版本。
-
-**宝塔「Go 项目 / Go 网站」**：
-
-- 运行用户对程序所在目录必须可写（要在同一目录里新建、改名文件），目录属于 `root` 而服务以 `www` 运行时，一键更新会提示“没法替换程序文件”，这时用 `chown` 把目录交给运行用户，或者继续手动替换。
-- 项目的启动命令要指向程序文件本身（如 `/www/wwwroot/quick2api/quick2api`），不要指向每次更新都变化的路径。
-- 更新后面板里的进程号不变，不需要在面板里点重启。
-
-**限制**：
-
-- 新程序能通过 `-version` 自检，但自检过了、真正启动时才出错（比如配置不兼容）时，不会自动回滚：Linux 上它会继续崩溃，需要手动把 `quick2api.prev` 改名回来。启动本身失败（文件无法执行）会自动换回旧版本。
-- 仓库固定为 `Jinxuans/AWS-Quick2API`。用自己的 fork 或镜像时，只能通过环境变量 `QUICK2API_UPDATE_REPO`（`owner/name`）和 `QUICK2API_UPDATE_API_URL` 设置，不能在控制台里改：谁能发布 Release，谁就能在所有部署上运行代码，所以这个来源不放进可以在网页上编辑的配置。
-- Release 里的 `SHA256SUMS` 与程序来自同一个地方，只能防下载损坏，防不了仓库或账号被盗。需要更强保证时不要点一键更新，手动下载并核对。
-
-### 无缝更新
-
-在 Linux 和 macOS 上，更新默认是新旧版本交接（`seamless_update: true`）：新版本先起来并接管监听端口，旧版本只把已经在流式输出的请求跑完，更新期间不拒绝新连接，新连接只在端口队列里等新版本接手的那几毫秒（交接那一瞬间已经连到旧进程的少数连接，请求照常由旧进程处理，响应带 `Connection: close`，客户端的下一个请求走新进程）。设为 `false`（或环境变量 `QUICK2API_SEAMLESS_UPDATE=false`）则回到单进程方式：更新时新请求先收到 `503 server_restarting`，已经在处理的请求最多等 60 秒，再换进程。改动后需重启进程。
-
-- **只支持 Linux 和 macOS**。Windows 上这个设置被忽略，启动日志写一行 `seamless_update is not supported on windows; an update restarts the process`，更新走上面的单进程方式。
-- **`ps` 里有两个 `quick2api` 进程**：你启动的进程（保持原来的进程号，宝塔、systemd、supervisor、Docker 看到的就是它）是主进程，只持有监听端口、转发信号、协调更新，不处理请求，也不占数据目录；它启动的工作进程才是原来的网关，持有数据目录的锁并处理请求。更新交接期间还会有第三个：还在跑请求的旧工作进程。
-- **触发方式**：控制台一键更新装好新文件后自动交接；手动替换程序文件的话，给**主进程**发 `SIGUSR2`（`kill -USR2 <主进程号>`）。新工作进程在加载配置、检查 TLS 证书之后才请求接管，启动失败时旧版本继续服务，日志里写明原因；已经接管后才失败的，主进程把 `quick2api.prev` 换回来再起。同一时间只能有一次交接，旧工作进程还没跑完时再触发会报错 `a handoff is already running`。
-- **信号**：`SIGTERM`、`SIGINT`、`SIGHUP` 发给主进程，由它转给工作进程，行为和没开时一样（`SIGTERM` 先排空请求再退出）；旧工作进程在交接期间收到 `SIGTERM` 会立刻取消它还在跑的请求。主进程在更新成功且程序文件换了之后，会原地换成新版本，进程号不变，主进程和工作进程之后是同一个版本。
-- **要完整重启的改动**：`listen_addrs`（监听端口由主进程持有，工作进程找不到新地址会直接退出）、`tls_cert_file`、`tls_key_file`、证书内容、`data_dir`。无缝更新交接的是进程，不是这些设置：改了它们要停掉主进程再启动。
-- **不会带过去的东西**：
-  - 旧工作进程在交接期间记下的冷却和失败计数（它的请求还在使用账号，但新工作进程已经读了交接那一刻的账号文件，之后旧进程的账号文件不再写入）；
-  - 交接期间旧进程对虚拟提示缓存的更新（新进程用交接那一刻写下的 `prompt_cache.bin`，这期间旧进程服务的对话下一轮可能按缓存写入计）；
-  - 在旧工作进程上等工具结果的会话：旧进程退出时会删掉它们，客户端带着工具结果再来时，新工作进程按历史重新导入（和没开无缝更新时的重启一样，会写一次缓存）。工具结果请求一般由新工作进程处理；交接那一瞬间正好落在旧进程连接上的，由旧进程同样按历史重新导入。
-- **交接期间每个账号的连接数**：旧进程还没关的连接，和它为交接后才到的请求新开的连接，都占着账号 5 条的名额，新工作进程把它们当作已占用；旧进程退出后名额释放。旧进程看不到新工作进程的连接，两边恰好同时用掉某个账号最后一个名额时，Quick 拒绝其中一次连接，网关像遇到其他连接上限一样换一个账号。
-- 旧工作进程最多再等 30 分钟：超时后取消仍在跑的请求，客户端收到和重启时一样的 `server_restarting` 错误。
-
-### 快速启动
-
-```bash
-# 1. 复制示例配置文件
-cp config.example.yaml config.yaml
-
-# 数据目录 data/（与 config.yaml 同级）首次启动时自动创建（0700），账号、自动生成的 API Key、Key 限制、
-# 会话状态和请求日志都写在这里。可以先启动服务再通过 Web 控制台 OAuth 登录或导入添加账号，
-# 也可以照 accounts.example.json 写好单账号文件放进去：
-# mkdir -p data/accounts && cp accounts.example.json data/accounts/my-account.json
-
-# 2. 收紧敏感文件权限（Linux/macOS 强烈建议）
-chmod 600 config.yaml
-
-# 3. 设置管理控制台密码（用户名固定为 root）并启动
-export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
-./quick2api -config config.yaml
-```
-
-> **提示**：如果未在环境变量或 `config.yaml` 中设置管理密码，程序启动时会自动生成 20 位随机强密码，并**仅输出到标准错误 `stderr`**（不会进入 Web 日志缓冲区），可在终端或 `journalctl` 中查看。
->
-> 同理，未配置 `api_keys`（环境变量与 `config.yaml` 均为空）时，首次启动会生成 `sk-q2a-` 开头的随机 API Key 写入 `data/api_key.txt`（权限 `0600`），Key 本身**仅输出到 `stderr`**；之后每次启动复用该文件，也可直接 `cat data/api_key.txt` 查看。`/v1/*` 永远不会在无 Key 的情况下对外开放。
-
-启动后：
-- OpenAI API 地址：`http://127.0.0.1:18082/v1`
-- Web 管理控制台：`http://127.0.0.1:18082/admin/`（用户名 `root`）
-- 健康检查：`http://127.0.0.1:18082/healthz`
-
----
-
 ## 配置说明
 
 ### `config.yaml` 配置项
@@ -259,20 +358,20 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 | `listen_addrs` | `string[]` | `["127.0.0.1:18082"]` | 监听地址列表，可同时监听多个网卡/端口（如本机回环 + Docker 网桥）。 |
 | `tls_cert_file` | `string` | `""` | 内置 HTTPS 的证书链路径，与 `tls_key_file` 成对设置；两者都设置时所有监听地址改用 HTTPS（最低 TLS 1.2），只设置一个会拒绝启动。写相对路径时按配置文件所在目录解析。前面已有 Nginx 等反向代理时留空。 |
 | `tls_key_file` | `string` | `""` | 内置 HTTPS 的私钥路径，见 `tls_cert_file`。换证书后重启进程生效。 |
-| `trusted_proxies` | `string[]` | `["127.0.0.1/32","::1/128"]` | 可信反向代理的 IP/CIDR。只有直连对端在列表里时，才相信它传来的 `client_ip_header`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`；控制台的 Secure Cookie、登录限流按客户端 IP 计数、以及 Host 被反代改写时的 CSRF 校验都依赖它。Docker 中 Nginx 在宿主机上时，加的是这个容器所在网络的**网关地址**（`compose.yaml` 固定为 `192.168.250.1/32`），不是整个网桥子网：任何能从可信网段连进来的客户端都能自己写一跳。保存即生效。规则与各家反代的配置见下文「反向代理与客户端 IP」。 |
-| `client_ip_header` | `string` | `"X-Forwarded-For"` | 采信哪个转发头作为客户端地址（只在对端属于 `trusted_proxies` 时生效）：从右往左读，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端；空跳或无法解析的跳按直连对端计算，其它转发头（包括 `X-Real-IP`）一律不采信。只设 `X-Real-IP` 的反代填 `X-Real-IP`，Cloudflare 直连源站时填 `CF-Connecting-IP`。`allowed_ips`、登录限流和请求日志都按这个地址匹配。保存即生效。见下文「反向代理与客户端 IP」。 |
+| `trusted_proxies` | `string[]` | `["127.0.0.1/32","::1/128"]` | 可信反向代理的 IP/CIDR。只有直连对端在列表里时，才相信它传来的 `client_ip_header`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`；控制台的 Secure Cookie、登录限流与 `/v1` 鉴权失败限流按客户端 IP 计数、以及 Host 被反代改写时的 CSRF 校验都依赖它。Docker 中 Nginx 在宿主机上时，加的是这个容器所在网络的**网关地址**（`compose.yaml` 固定为 `192.168.250.1/32`），不是整个网桥子网：任何能从可信网段连进来的客户端都能自己写一跳。保存即生效。规则与各家反代的配置见下文「反向代理与客户端 IP」。 |
+| `client_ip_header` | `string` | `"X-Forwarded-For"` | 采信哪个转发头作为客户端地址（只在对端属于 `trusted_proxies` 时生效）：从右往左读，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端；空跳或无法解析的跳按直连对端计算，其它转发头（包括 `X-Real-IP`）一律不采信。只设 `X-Real-IP` 的反代填 `X-Real-IP`，Cloudflare 直连源站时填 `CF-Connecting-IP`。`allowed_ips`、登录限流、`/v1` 鉴权失败限流和请求日志都按这个地址匹配。保存即生效。见下文「反向代理与客户端 IP」。 |
 | `data_dir` | `string` | `"data"` | 数据目录，见上文「数据目录」。不存在时启动自动创建。 |
-| `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用数据目录里 `api_key.txt` 的 Key：文件不存在则首次启动生成随机 Key 写入（`0600`），并只打印到 stderr；文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。每个 Key 的限制（可用模型，支持 `*` 通配；过期时间；每 UTC 日请求数；总 Token 数；来源 IP；计费方式）在控制台「设置 → 推理 API Key」里编辑，只存 Key 的哈希，文件损坏会拒绝启动；没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。 |
-| `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`；Prometheus 抓取 `/metrics` 也用它。留空则 `/admin/*` 只接受控制台登录会话。 |
+| `api_keys` | `string[]` | `[]` | 访问 `/v1/*` 的推理 Key 列表（`Authorization: Bearer` 或 `x-api-key`），**不能**调用 `/admin/*`。留空时使用数据目录里 `api_key.txt` 的 Key：文件不存在则首次启动生成随机 Key 写入（`0600`），并只打印到 stderr；文件存在但为空或含多个 Key 会拒绝启动，不会被覆盖重建。每个 Key 的限制（可用模型，支持 `*` 通配；过期时间；每 UTC 日请求数；总 Token 数；来源 IP；计费方式）在控制台「设置 → 推理 API Key」里编辑，只存 Key 的哈希，文件损坏会拒绝启动；没设限制的 Key 不受限。超限返回 429（过期返回 401，模型不允许返回 403）。看起来像占位符的值（含 `replace`、`change-me` / `changeme`、`your-key` / `your_key` / `your-api-key`、`<…>`，或全是 `x` / `*`）会让启动直接报错，控制台保存配置时同样拒绝；短于 16 个字符的 Key 不会被拒绝，只在启动日志里给出弱 Key 警告。同一 IP 在 `/v1/*` 上的鉴权失败有限流，见「注意事项与许可证」。 |
+| `admin_api_keys` | `string[]` | `[]` | 脚本调用 `/admin/*` 的管理 Key（`Authorization: Bearer` 或 `x-api-key`），与 `api_keys` 互相独立，不能访问 `/v1/*`；Prometheus 抓取 `/metrics` 也用它。留空则 `/admin/*` 只接受控制台登录会话。占位符规则同 `api_keys`。 |
 | `admin_password` | `string` | `""` | Web 控制台 `root` 管理员密码；更推荐通过环境变量 `QUICK2API_ADMIN_PASSWORD` 注入。 |
 | `proxy_url` | `string` | `""` | 全局默认出口代理，支持 `http://`、`https://`、`socks5://`、`socks5h://`（必须显式指定端口）；留空直连。 |
 | `user_locale` | `string` | `"en-US"` | 上报给上游的用户语言（BCP 47 标签，如 `zh-CN`）。没有用户亲自输入的消息可参照时（例如最近一条只有工具结果或系统通知），模型按它选择回复语言。 |
 | `user_timezone` | `string` | `"UTC"` | 上报给上游的用户时区（IANA 名称，如 `Asia/Shanghai`）。模型据此判断用户当地的日期和时间，例如“今天”“明天”；拼错的时区名会让启动报错。网关自己写出的时间也用它，不看服务器的系统时区：请求日志的日期目录和文件名、导出文件名、账号告警里的时间。API Key 的“每日”用量仍按 UTC 日切换。 |
 | `max_concurrent_turns` | `int` | `200` | 同时在 Quick 上运行的对话数上限；满了的请求排队等待，最多 60 秒后返回 429。每个账号最多 5 条连接，实际并发还受可用账号数限制；这个上限防止账号很多时单机开出过多连接。保存即生效。 |
-| `orphan_grace_sec` | `int` | `90` | 等工具结果的会话，在同一个客户的另一条请求重发或替换了提出这些调用的那条消息（前面的历史相同）之后，还保留多少秒。并行的子任务共用同一段历史，彼此的请求看起来就是这样；立刻退役会让它们各自把整段历史重新导入新会话，写一次几十万 token 的缓存。超过这个时间还没收到结果的会话，在下一条这样的请求到来时退役；请求已带着这些调用自己的回复和结果（结果发到了别处，例如换了账号）时不等，立刻退役；等工具结果超过 240 秒的会话，在账号缺连接时仍会提前退役。`0` 表示一律立刻退役。保存即生效。 |
+| `orphan_grace_sec` | `int` | `90` | 等工具结果的会话，在同一个调用方的另一条请求重发或替换了提出这些调用的那条消息（前面的历史相同）之后，还保留多少秒。并行的子任务共用同一段历史，彼此的请求看起来就是这样；立刻退役会让它们各自把整段历史重新导入新会话，写一次几十万 token 的缓存。超过这个时间还没收到结果的会话，在下一条这样的请求到来时退役；请求已带着这些调用自己的回复和结果（结果发到了别处，例如换了账号）时不等，立刻退役；等工具结果超过 240 秒的会话，在账号缺连接时仍会提前退役。`0` 表示一律立刻退役。保存即生效。 |
 | `affinity_wait_sec` | `int` | `5` | 会话已休眠在某个账号上（连接为腾出名额而关闭，云端会话还在）、而该账号的连接全被占满时，请求最多等多少秒让出一条连接，等不到才换到别的账号；换号要把整段历史重新导入，写一次几十万 token 的缓存（实测 534k token 约 3 美元、导入 60–80 秒，续接一条在线会话只要 7–25 秒）。只有历史估算不少于 `affinity_wait_min_tokens` 时才等，更短的历史导入比等待便宜，仍然立刻换号。等待时不占连接，客户端中途断开立即返回；日志里 `waited … for a connection` 一行说明等了多久、等到没有。`0` 表示从不等待。保存即生效。 |
 | `affinity_wait_min_tokens` | `int` | `50000` | 估算的历史长度（token，按字节除以 4 估算，图片每张按 1600）不少于这个数，才值得为休眠会话等连接，见 `affinity_wait_sec`。50000 token 的导入按上面的实测折算约 3 角钱、6–8 秒；再短的历史，导入比等待划算。保存即生效。 |
-| `billing_mode` | `string` | `"upstream"` | 计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：`upstream` 用 Quick 上游报的用量；`local` 用网关自己数的客户端请求，见下文「通过 new-api 等平台转售」里的「计费方式」。单个 Key 可在「Key 限制」里另设，覆盖这里的值。统计页的上游用量和成本两种方式下都不变。保存即生效。 |
+| `billing_mode` | `string` | `"upstream"` | 计费方式，决定返回给客户端的 usage、Key 的用量和总 Token 限额怎么算：`upstream` 用 Quick 上游报的用量；`local` 用网关自己数的客户端请求，见下文「接入 new-api 等聚合网关」里的「计费方式」。单个 Key 可在「Key 限制」里另设，覆盖这里的值。统计页的上游用量和成本两种方式下都不变。保存即生效。 |
 | `log_retention_days` | `int` | `14` | 会话日志（请求元数据，不含正文）最后一次写入后保留的天数；设为 `< 0` 永久保留。保存即生效。 |
 | `request_log_content` | `string` | `"off"` | 是否额外记录对话正文：`off` 不记；`errors` 只记失败请求；`all` 记全部请求。正文保留 3 天，`log_retention_days` 更短时随它；见下文「对话正文记录」。 |
 | `alert_webhook_url` | `string` | `""` | 运维告警 Webhook 地址，留空关闭。事件：`pool_low`（可用账号少于 3 个）、`pool_exhausted`（请求因全部账号冷却被 429）、`account_auth_lost`（账号的登录被撤销或停用）、`error_rate`（5 分钟内成功率低于 50% 且至少 20 个请求）、`pool_runway_low`（按最近 6 小时的月度用量估算，剩余额度撑不过 24 小时；消息含剩余小时数与下次恢复时间/额度，最多每 6 小时一次）、`trial_ending`（有账号的免费试用 7 天内到期，最多每天一次）、`recovered`（`pool_low`、`error_rate` 恢复）；同一事件 15 分钟内不重复。飞书（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）的机器人地址按各自的消息格式发送，其他地址收到 `{"event","severity","message","time","details"}`。消息只发给所有者，可能包含账号邮箱；请求路径只做非阻塞入队，不会被拖慢或失败。修改后需重启生效。 |
@@ -285,7 +384,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 **请求**
 
-- 一次请求最长 10 分钟，思考强度 `max`（含 `xhigh`）最长 30 分钟，超时返回 504 `request_timeout`。max 的推理可能跑过 10 分钟：线上 12-11 一天的 18 次 `request_timeout` 里 14 次是 max。非流式请求在回复结束前没有任何输出，反代的 `proxy_read_timeout` 和 new-api 的渠道超时要不小于 1800 秒。
+- 一次请求最长 10 分钟，思考强度 `max`（含 `xhigh`）最长 30 分钟，超时返回 504 `request_timeout`。max 的推理可能跑过 10 分钟：实测 `request_timeout` 大多出在 `max` 强度上。非流式请求在回复结束前没有任何输出，反代的 `proxy_read_timeout` 和 new-api 的渠道超时要不小于 1800 秒。
 - 回复 120 秒没有任何进展即超时：Quick 的保活帧和其他会话的状态帧不算进展，Quick 自带工具运行期间不计时。超时后网关让 Quick 停止这一轮并丢弃会话；客户端还没收到内容、有别的账号、请求剩余时间不少于 60 秒时，换一个账号重试一次，否则返回 504 `stream_idle_timeout`。
 - 流式等待期间每 15 秒发一次 SSE 心跳注释。
 - 请求体上限 64 MB（含 Base64 图片），反向代理的上限要同步调大。
@@ -306,7 +405,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 - 每个账号最多 5 条 Quick 连接（Quick 的上限，含拨号中、处理中与空闲）；收到连接超限时按实际持有数临时下调 2 分钟。
 - 空闲会话保持连接 10 分钟（每 25 秒心跳），每个账号最多保留 4 个；到期后可续接的会话转为休眠，30 分钟内用新连接接回、只发送新增一轮。接回前校验云端会话，不存在或消息数不足则改为导入历史。
 - 会话关闭（空闲到期、出错、换账号）后删除上游的临时会话。
-- 等工具结果超过 240 秒的会话，在账号缺连接时最先退役（先请 Quick 停止生成，再删除云端会话），之后才到的工具结果导入历史续接；线上 12-10 至 12-12 回来的工具结果 99.6% 在 240 秒内到达。能确定对话已经走了时（同一个推理 Key 重发了那个请求、改写了那条消息或在别处接着聊了下去）会话随即退役。
+- 等工具结果超过 240 秒的会话，在账号缺连接时最先退役（先请 Quick 停止生成，再删除云端会话），之后才到的工具结果导入历史续接；实测 99.6% 的工具结果在 240 秒内到达。能确定对话已经走了时（同一个推理 Key 重发了那个请求、改写了那条消息或在别处接着聊了下去）会话随即退役。
 - 提前拨好备用连接给下一次新对话，省掉拨号（实测新对话首字约快 2.2 秒）。备用连接的账号按新对话的选号规则抽定，数量按最近一分钟新对话的到达速率决定，每个账号最多一条，闲置 5 分钟关闭；它只占用账号的空闲名额，连接满时让位于真实请求。
 - Token 在过期前 10 分钟刷新。
 
@@ -316,7 +415,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 - 首轮没装上客户端工具（`skill_preload_missing`）的账号少分到新对话，按 1 小时半衰期恢复，最少保留 5%。
 - 每 30 分钟清理一次各账号里无用的设备记录（离线超过 1 小时、带有本网关连接器能力或旧版以 `Quick2API ` 开头、或名字等于自己的 ID 且没有任何能力的记录），同时清理 4 个账号；Quick 官方客户端、在线的、其他名字的、本网关仍持有的会话的设备都不动。
 - 自动关闭各账号的 Quick 内置技能（每轮少约 1.2 万 token）：启动时、新增或重新启用账号时、之后每天一次；在控制台手动「还原」过的账号除外。
-- 每 30 分钟删除各账号的 Agent Files，出现 Quick 从对话里提取的记忆时重置该账号的记忆；模型用过 Quick 自带工具的那一轮结束几秒后，还会单独检查一次该账号。Agent Files 是模型的文件工具写在账号里、跨对话保留的文件，一个客户存进去的内容，同账号的其他客户能列出、读出（12-12 实测），所以必须清。Quick 的接口只能删文件，清空的文件夹会留下。
+- 每 30 分钟删除各账号的 Agent Files，出现 Quick 从对话里提取的记忆时重置该账号的记忆；模型用过 Quick 自带工具的那一轮结束几秒后，还会单独检查一次该账号。Agent Files 是模型的文件工具写在账号里、跨对话保留的文件，一个调用方存进去的内容，同账号的其他调用方能列出、读出（实测），所以必须清。Quick 的接口只能删文件，清空的文件夹会留下。
 
 > **池里只能放网关专用的账号。** 上面最后两项会关掉账号的内置技能、删掉它的 Agent Files、重置它的记忆，在 Quick 网页 / 桌面端也看得到。不要把自己日常使用的账号放进池里。
 
@@ -346,7 +445,7 @@ export QUICK2API_ADMIN_PASSWORD="请替换为高强度管理密码"
 
 ### 反向代理与客户端 IP
 
-网关看到的客户端地址只来自一处：直连对端不在 `trusted_proxies` 里时就是对端本身，它传来的任何转发头都不看；直连对端在列表里时，只读 `client_ip_header`（默认 `X-Forwarded-For`）这一个头，从右往左走，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端。空跳或解析不了的跳（既不是 `ip`，也不是 `ip:port` / `[v6]:port`）会让这次判断直接退回直连对端，不会越过它去信更左边、客户端自己写的内容。整条链都在 `trusted_proxies` 里时取最左边的跳。`X-Real-IP`、`CF-Connecting-IP` 等其它头不会参与，除非把 `client_ip_header` 设成它。`allowed_ips`、控制台登录限流、CSRF 拒绝日志和请求日志都按这个地址。
+网关看到的客户端地址只来自一处：直连对端不在 `trusted_proxies` 里时就是对端本身，它传来的任何转发头都不看；直连对端在列表里时，只读 `client_ip_header`（默认 `X-Forwarded-For`）这一个头，从右往左走，跳过 `trusted_proxies` 里的跳，第一个不受信的跳就是客户端。空跳或解析不了的跳（既不是 `ip`，也不是 `ip:port` / `[v6]:port`）会让这次判断直接退回直连对端，不会越过它去信更左边、客户端自己写的内容。整条链都在 `trusted_proxies` 里时取最左边的跳。`X-Real-IP`、`CF-Connecting-IP` 等其它头不会参与，除非把 `client_ip_header` 设成它。`allowed_ips`、控制台登录限流、`/v1` 鉴权失败限流、CSRF 拒绝日志和请求日志都按这个地址。
 
 各家反代：
 
@@ -540,8 +639,9 @@ kill -HUP $(pidof quick2api)
 systemctl reload quick2api
 
 # 方式 B：调用管理接口（需 admin_api_keys 中的管理 Key）或点击 Web 控制台「热重载账号」按钮
+# ADMIN_API_KEY 是 admin_api_keys 里配置的某个管理 Key
 curl -X POST http://127.0.0.1:18082/admin/reload \
-  -H "Authorization: Bearer sk-replace-with-your-admin-key"
+  -H "Authorization: Bearer $ADMIN_API_KEY"
 ```
 
 ### 故障诊断（`quick2api doctor`）
@@ -586,7 +686,7 @@ scrape_configs:
   - job_name: quick2api
     metrics_path: /metrics
     authorization:
-      credentials: "replace-with-an-admin-api-key"
+      credentials: "<admin_api_key>"
     static_configs:
       - targets: ["127.0.0.1:18082"]
 ```
@@ -650,11 +750,16 @@ groups:
 
 ## 客户端调用示例
 
+以下示例的 Key 都是推理 Key（`data/api_key.txt` 里自动生成的值，或 `api_keys` 中配置的值）。Claude Code 与 Codex 的配置片段见[快速开始](#接入-claude-code-与-codex)；接入 new-api 等聚合网关见[下一节](#接入-new-api-等聚合网关)。
+
 ### `curl` 流式调用（含思考过程）
 
 ```bash
+# API_KEY：data/api_key.txt 里自动生成的 Key，或 api_keys 里配置的 Key
+export API_KEY="$(cat data/api_key.txt)"
+
 curl -N http://127.0.0.1:18082/v1/chat/completions \
-  -H "Authorization: Bearer sk-replace-with-your-key" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "quick-smart(high)",
@@ -669,11 +774,13 @@ curl -N http://127.0.0.1:18082/v1/chat/completions \
 ### Python（OpenAI SDK）
 
 ```python
+import os
+
 from openai import OpenAI
 
 client = OpenAI(
     base_url="https://quick.example.com/v1",
-    api_key="sk-replace-with-your-key",
+    api_key=os.environ["QUICK2API_API_KEY"],  # 推理 Key
 )
 
 resp = client.chat.completions.create(
@@ -684,20 +791,22 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### 作为上游接入聚合网关（如 CLIProxyAPI / One API / New API）
+---
+
+## 接入 new-api 等聚合网关
+
+把 quick2api 作为渠道接入 [new-api](https://github.com/QuantumNous/new-api)、One API、CLIProxyAPI 等聚合网关，让自己的应用或团队用一个入口、一套 Key 统一调用时，建议按下面配置。原因来自对 new-api 当前实现的核对：渠道错误会触发自动禁用和重试，用量字段决定计量。quick2api 不提供账号，使用的 Quick 账号须是自己持有的，并遵守 AWS 的服务条款（见页首的合规声明）。
+
+### 渠道配置
 
 - **渠道类型**：OpenAI Compatible
 - **Base URL**：`http://127.0.0.1:18082/v1`（若聚合网关运行在 Docker 容器内，可在 `listen_addrs` 中增加宿主机在 docker 默认网桥 `docker0` 上的地址如 `172.17.0.1:18082`，或直接填公网 HTTPS 地址；这与 `compose.yaml` 里本服务自己的网段无关，网关在自己的 compose 网络里时用 `docker network inspect <网络名>` 查到的网关地址）
-- **API Key**：与 `config.yaml` 中 `api_keys` 保持一致
-- **模型列表**：可直接拉取 `/v1/models`，或按需映射 `quick-haiku-5.5`、`quick-sonnet-5.5`、`quick-opus-5.5-thinking`、`quick-opus-5.5-max`
+- **API Key**：网关的推理 Key（`data/api_key.txt` 里自动生成的值，或 `api_keys` 中配置的值）
+- **模型列表**：可直接拉取 `/v1/models`，或按需映射 `quick-fast`、`quick-balanced`、`quick-smart`，以及带思考强度后缀的名字（如 `quick-smart(max)`，见「思考强度」）
 
-> 响应里的 `model` 是上游实际模型（如 `us.anthropic.claude-opus-5-5`），不是请求的 `quick-opus-5.5`。若聚合网关按响应的 `model` 计费或做模型映射，需要为这些名字配置对应规则，或改用请求的模型名计费。
+> 响应里的 `model` 是上游实际模型（如 `us.anthropic.claude-opus-5-5`），不是请求的 `quick-smart`。若聚合网关按响应的 `model` 计费或做模型映射，需要为这些名字配置对应规则，或改用请求的模型名计费。
 
----
-
-## 通过 new-api 等平台转售
-
-把 quick2api 作为渠道接入 [new-api](https://github.com/QuantumNous/new-api)（或类似的聚合、计费平台）对外售卖时，建议按下面配置。原因来自对 new-api 当前实现的核对：渠道错误会触发自动禁用和重试，用量字段决定计费。
+### 建议设置与计量
 
 - **自动禁用**：把 `401` 从该渠道的自动禁用状态码里去掉（默认只禁用 `401`），或直接关闭该渠道的自动禁用。quick2api 的 `401` 只表示调用方 Key 过期或填错，不代表渠道失效；换 Key 或重启后第一次请求就可能把整条渠道禁用。
 - **重试次数**：`RetryTimes` 至少设为 `1`。new-api 默认不重试；quick2api 在账号轮换、临时超时等情况下需要一次重试才能落到健康的账号上。
@@ -708,12 +817,12 @@ print(resp.choices[0].message.content)
   - `upstream`（默认）把 Quick 报的用量原样转给客户端、记进 Key。其中有不少不是客户端发的：Quick 自己的提示词和工具每次模型调用约 5.8 万 token；大请求分段发送时每一段都再算一遍；会话导入、换账号、过期重建都要重新写一遍缓存；工具名和工具结果也被 Quick 包装过。
   - `local` 改用网关自己数的客户端请求：工具定义、系统提示、每条消息的文字、工具调用和工具结果，以及 `/v1/messages` 里客户端随助手消息发回的思考块（Anthropic 从 Claude Opus 4.5 起把之前各轮的思考留在上下文里，照提示计费），按下面的计数器数；图片按 Anthropic 的规则，宽 × 高 / 750，长边先缩到 1568 像素，最多 1600，拿不到图片原始字节时按 1600 算。数出的输入再按客户端所用 API 的提示缓存规则拆开，每个 Key 每个模型一份：`/v1/messages` 照 Anthropic，只缓存 `cache_control` 断点标记的前缀，最少 1024 token，在断点及其前 19 个块里找已缓存的最长前缀算缓存读，断点之间新增的算缓存写，`ttl: "1h"` 的写入单独报在 `cache_creation.ephemeral_1h_input_tokens`，5 分钟内（1 小时断点 1 小时内）没再用到就过期，每次命中重新计时；Chat Completions 和 Responses 照 OpenAI，自动缓存所有前缀，按 128 token 一档算缓存读，写入不另收费。最后一个断点之后的部分算普通输入：Claude Code 这类把断点打在最后一条消息上的客户端，输入通常是 0，每轮新增的内容都在缓存写里，和 Anthropic 官方 API 报的一样（官方报个位数）；完全不打断点的请求不缓存，每轮整段都算输入。请求详情的「缓存断点」一行列出请求带了几个 `cache_control`、计费用了几个：带 0 个说明断点没到网关，客户端没发或中转删了；带的比用的多，是有断点落在网关不用的地方（思考块、服务端工具块、对话中间的 `system` 消息、工具结果内部），或和别的断点合并了（系统提示的几个块、相邻的文字块）。输出仍用 Quick 报的数字，包括思考过程，只扣掉分段发送时 Quick 对每一段的确认回复。`count_tokens` 也改用同一个计数器。
   - 两种方式下都不计费的情况不变：本地应答的旁路请求和重复短请求、Quick 没跑模型就交出的排队工具调用（只报 1 / 1）、失败且 Quick 没报用量的请求。失败的请求不写虚拟缓存，下一次照样算缓存写入。
-  - 计数器是在 Quick 上实测拟合的：把一段文本放进系统提示发一次，Quick 报的提示总量减去空文本时的总量，就是这段文本的 token 数。内置的校准测了 240 段真实文本（Go、TS/JS、Python、Markdown、中文文档、JSON、diff、命令输出、线上客户端的系统提示）和 28 段生成的特殊字符文本，5 折交叉验证：合计误差 −0.6%，单段平均误差 4.3%，90% 的文本在 8.8% 以内，最差 23.8%（TypeScript 声明文件）。Quick 各档位共用一个分词器。Quick 换了模型或分词方式后，用 `quick2api calibrate` 重新测，见「重新测量计数器」。
-  - 代价：`local` 下客户端被计费的量少于账号池实际消耗的量，差额是 Quick 的开销，要算进售价；账号池的容量照统计页的上游用量规划。多个实例时同一个 Key 要固定落在同一个实例上。
+  - 计数器是在 Quick 上实测拟合的：把一段文本放进系统提示发一次，Quick 报的提示总量减去空文本时的总量，就是这段文本的 token 数。内置的校准测了 240 段真实文本（Go、TS/JS、Python、Markdown、中文文档、JSON、diff、命令输出、实际客户端的系统提示）和 28 段生成的特殊字符文本，5 折交叉验证：合计误差 −0.6%，单段平均误差 4.3%，90% 的文本在 8.8% 以内，最差 23.8%（TypeScript 声明文件）。Quick 各档位共用一个分词器。Quick 换了模型或分词方式后，用 `quick2api calibrate` 重新测，见「重新测量计数器」。
+  - 注意：`local` 下记到 Key 上的用量少于账号池实际消耗的量，差额是 Quick 自身的开销；规划账号池容量时按统计页的上游用量，不要按 `local` 的计量。多个实例时同一个 Key 要固定落在同一个实例上。
   - 对照：两种方式下网关都算一份本地计数，`upstream` 的 Key 只记录、不计费，切到 `local` 之前可以先看两边差多少。控制台「请求记录」在上游 Token 旁多一列本地 Token，按本地计数计费的请求标「计费」，鼠标停在数字上显示输入、缓存读、缓存写、输出的拆分；「请求详情」两份都列出。请求日志的 `turn_end` 里 `usage` 是 Quick 报的，`local` 是本地计数，`billed_local: true` 表示按 `local` 计费。
   - 虚拟缓存跨重启：每分钟和退出时写进数据目录的 `prompt_cache.bin`，启动时读回并丢掉已过期的前缀，所以更新或重启后，进行中的对话照常按缓存读计。进程被强杀或断电时丢掉最近一分钟的写入，这些对话下一轮按缓存写入计。文件只存前缀的哈希、过期时间和「Key + 模型 + 协议」的哈希，没有对话内容和 Key；文件损坏时启动日志告警，缓存从空开始。
 - **用量与计费**：OpenAI 格式的 `prompt_tokens` 已包含缓存读取与缓存写入，`prompt_tokens_details.cached_tokens`、`cache_creation_input_tokens` 和 `cache_write_tokens` 给出拆分；Anthropic 格式的 `input_tokens` 不含缓存，`cache_read_input_tokens` / `cache_creation_input_tokens` 单独计费。没有 5 分钟/1 小时缓存写入的拆分时，new-api 会把全部写入按 5 分钟档计价，1 小时缓存写入会少算。Quick 按每次模型调用报用量：分段发送时每一段是一条单独的用户消息，各报各的，网关逐项相加；同一条回复里有几帧用量时（中间调用了内置工具），只有一帧的每一项计数都不小于这条回复已计的用量、且费用在 1e-9 容差内不小于已计费用（小数额取绝对值，大数额按已计费用的相对值），才当作累计值替换，否则相加，同一笔用量不会算两次；判断不看 message id，同一 id 的两帧可能正是两次调用。反过来，后一帧若在每一项上都盖过前一帧，会被当作累计值而少算，这种情形没有在抓到的帧里出现过。回复被停止词或输出上限截断、或客户端在回复中途断开时，Quick 已报的用量（含分段）照常计入，还没报的那次调用按已收到的文字估算输出；Quick 一次都没报时，输入也按 `count_tokens` 的估算计入（`billing_mode: local` 时输入按本地计数和虚拟缓存计）。客户端断开的请求记为 `client_gone`（HTTP 499）。
-- **客户之间的数据隔离**：同一个 Quick 账号会轮流服务不同客户。网关建的会话都是无痕的，Quick 不会从中提取记忆（12-12 查了 44 个号，每个只有 7 条账号自带的种子记忆，没有一条来自对话）；但模型文件工具写的 Agent Files 跨对话保留，一个客户存的文件别的客户能列出、读出。网关会在用过 Quick 自带工具的那一轮结束后、以及每 30 分钟删掉这些文件，所以池里只能放网关专用的账号。空间（Spaces）、应用等账号级资源要模型按客户指示专门去建，网关没有清理。
+- **调用方之间的数据隔离**：多个用户或应用共用同一个网关时，同一个 Quick 账号会轮流服务它们。网关建的会话都是无痕的，Quick 不会从中提取记忆（抽查过的账号里，每个只有 7 条账号自带的种子记忆，没有一条来自对话）；但模型文件工具写的 Agent Files 跨对话保留，一个调用方存的文件别的调用方能列出、读出。网关会在用过 Quick 自带工具的那一轮结束后、以及每 30 分钟删掉这些文件，所以池里只能放网关专用的账号。空间（Spaces）、应用等账号级资源要模型按调用方指示专门去建，网关没有清理。
 - **`max` 强度的超时**：`max` 请求最长可运行 30 分钟，new-api 的渠道超时要不小于 1800 秒，否则 new-api 先断开。
 - **错误文案**：发给客户端的错误只说明失败类型并带 `(request id: …)`，不含上游厂商、账号或凭据信息；原始错误在服务端日志和「请求日志」里按该 request id 可查。
 
@@ -730,9 +839,9 @@ sudo mkdir -p /opt/quick2api
 sudo cp quick2api-linux-amd64 /opt/quick2api/quick2api
 sudo chmod 0755 /opt/quick2api/quick2api
 
-# 放置 config.yaml 并建立账号目录（之后通过控制台登录或导入添加账号）
+# 放置 config.yaml 并建立数据目录 data/（账号与自动生成的 API Key 都在其中，之后通过控制台登录或导入添加账号）
 sudo cp config.example.yaml /opt/quick2api/config.yaml
-sudo install -d -m 0700 /opt/quick2api/accounts
+sudo install -d -m 0700 /opt/quick2api/data
 
 # 使用独立环境文件存放管理密码，避免明文写入 systemd unit 或 config.yaml
 cat <<'EOF' | sudo tee /opt/quick2api/quick2api.env >/dev/null
@@ -740,7 +849,7 @@ QUICK2API_ADMIN_PASSWORD=请替换为高强度随机密码
 EOF
 
 # 严格收紧凭证文件权限
-sudo chown -R root:root /opt/quick2api/{config.yaml,accounts,quick2api.env}
+sudo chown -R root:root /opt/quick2api/{config.yaml,data,quick2api.env}
 sudo chmod 0600 /opt/quick2api/{config.yaml,quick2api.env}
 ```
 
@@ -781,6 +890,8 @@ sudo systemctl status quick2api
 # 验证本机健康检查
 curl -fsS http://127.0.0.1:18082/healthz
 ```
+
+`config.example.yaml` 里的 `api_keys` 是空数组：首次启动会生成 `sk-q2a-` 开头的随机 Key，写入 `/opt/quick2api/data/api_key.txt`（`0600`），也只打印一次到服务日志（`journalctl -u quick2api`）。把这个 Key 交给客户端即可；自己指定 Key 时不要保留占位符，含 `replace`、`change-me` 等字样的值会让启动失败。
 
 ### 3. 配置 Nginx + Let's Encrypt HTTPS 反向代理
 
@@ -869,7 +980,7 @@ tls_key_file:  /etc/letsencrypt/live/quick.example.com/privkey.pem
 
 ### 4. Docker 部署（可选）
 
-仓库根目录的 `Dockerfile` 构建一个非 root 运行的静态镜像（`linux/amd64` / `linux/arm64`），`compose.yaml` 给出可直接启动的配置；推送 `v` 开头的版本标签后，`.github/workflows/docker.yml` 会把镜像发布到 `ghcr.io/<仓库>`。
+仓库根目录的 `Dockerfile` 构建一个非 root 运行的静态镜像（`linux/amd64` / `linux/arm64`），`compose.yaml` 给出可直接启动的配置；推送 `v` 开头的版本标签后，`.github/workflows/docker.yml` 会把镜像发布到 `ghcr.io/<仓库>`。最短步骤见[快速开始](#快速开始)的方式 A，这里补充配置文件、账号文件与反向代理的细节。
 
 ```bash
 # 宿主机 ./data 即容器的 /data：config.yaml、accounts/、logs/ 和状态文件都直接放在这里
@@ -877,7 +988,8 @@ mkdir -p data
 # Linux 上把目录交给容器内的用户（UID/GID 10001），否则程序无法写入
 sudo chown -R 10001:10001 data
 
-# 可选：放入配置文件与账号文件；不放则使用默认值与环境变量
+# 可选：放入配置文件与账号文件；不放则使用默认值与环境变量。
+# config.example.yaml 的 api_keys 是空数组，首次启动会自动生成 Key 到 data/api_key.txt
 cp config.example.yaml data/config.yaml
 mkdir -p data/accounts && cp accounts.example.json data/accounts/my-account.json
 
@@ -901,7 +1013,7 @@ curl -fsS http://127.0.0.1:18082/healthz
 
 | 方法与路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- |
-| `GET /healthz` | 无 | 返回服务状态、可用账号数、活跃连接数与复用中的云端会话数 |
+| `GET /healthz` | 无（输出按调用方不同） | 匿名的远程调用者只得到 `{"status","service"}`。完整信息（版本、可用账号数 `enabled_accounts`、活跃连接数、复用中的云端会话数与上游状态）只返回给：直接来自本机回环地址、且不带转发头的请求；已登录的控制台会话；带管理 Key（`admin_api_keys`）的请求。经反向代理转发的匿名请求带有转发头，同样只得到精简输出 |
 | `GET /v1/models` | `Bearer <api_key>` | 返回可用模型列表 |
 | `GET /v1/models/{id}` | `Bearer <api_key>` | 查询单个模型信息 |
 | `GET /v1/key` | `Bearer <api_key>` | 查询**本 Key** 的限额与用量：模型白名单、到期时间、日请求数、Token 配额、并发与 RPM、实际生效的计费方式（`billing_mode`），以及今日 / 本月用量。没有策略的 Key，各项 limit 为 `null`（不限）；不会返回 Key 本身或其他 Key |
@@ -918,40 +1030,13 @@ curl -fsS http://127.0.0.1:18082/healthz
 
 Quick 拒绝登记请求里的工具时（`putOutpost` 返回 401、403、429 以外的 4xx），网关换一个账号再试一次；还被拒绝就返回 400（`invalid_request`，提示工具定义被拒），不再继续换号。Quick 给出的原因记在服务端日志和请求日志里。
 
-### 客户端接入
+### 客户端兼容说明
 
-**Claude Code**（`~/.claude/settings.json` 或环境变量）：
+Claude Code 与 Codex 的接入配置见[快速开始](#接入-claude-code-与-codex)。下面是网关为这两类客户端做的兼容处理。
 
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18082",
-    "ANTHROPIC_AUTH_TOKEN": "sk-your-key",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "quick-sonnet-5.5",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "quick-opus-5.5",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "quick-haiku-5.5"
-  }
-}
-```
+**Claude Code**（新版本）：对话中的 `role: "system"` 消息会以 `<system-reminder>` 文本并入相邻的 user 轮（位于 `tool_result` 之后），不改动系统提示词以保持会话复用；带 `clear_at: "next_user_message"` 且之后已有 user 轮的会被丢弃，剩余运行预算（`<total_tokens>…`）提示被忽略，`tool_addition` 声明的工具会追加注册。`cache_control`、`context_management`、`mcp_servers`、`container` 等第一方字段被忽略；纯文本 `document` 转为正文，PDF 等无法读取的文档保留占位提示；`thinking` / `redacted_thinking` 与服务端工具块（`server_tool_use`、`web_search_tool_result` 等）不回放。
 
-Claude Code 的默认模型名（`claude-*-sonnet-*` 等）也会按家族映射到 `balanced` / `smart` / `fast`，不配置模型别名也能用。
-
-Claude Code 新版本的兼容处理：对话中的 `role: "system"` 消息会以 `<system-reminder>` 文本并入相邻的 user 轮（位于 `tool_result` 之后），不改动系统提示词以保持会话复用；带 `clear_at: "next_user_message"` 且之后已有 user 轮的会被丢弃，剩余运行预算（`<total_tokens>…`）提示被忽略，`tool_addition` 声明的工具会追加注册。`cache_control`、`context_management`、`mcp_servers`、`container` 等第一方字段被忽略；纯文本 `document` 转为正文，PDF 等无法读取的文档保留占位提示；`thinking` / `redacted_thinking` 与服务端工具块（`server_tool_use`、`web_search_tool_result` 等）不回放。
-
-**Codex**（`~/.codex/config.toml`）：
-
-```toml
-model_provider = "quick2api"
-model = "quick-opus-5.5"
-
-[model_providers.quick2api]
-name = "Quick2API"
-base_url = "http://127.0.0.1:18082/v1"
-wire_api = "responses"
-env_key = "QUICK2API_API_KEY"
-```
-
-启动 Codex 前设置 `QUICK2API_API_KEY` 为 `api_keys` 中的值（未配置时为 `api_key.txt` 中自动生成的 Key）。`previous_response_id` 现在可用：网关在内存里保留响应，只记录本轮新增的输入并指向上一轮，按需回溯整条链；保留期是最后一次使用后 1 小时，每次回溯或 GET 都把整条链重新计时，所以进行中的 agent 不会丢掉根响应。总量 64 MB，单个 Key 最多 16 MB；超出时先丢该 Key 最旧的条目，仍超出再按全局最旧丢。单个响应超过一个 Key 的份额（16 MB）时不存储，它的 id 当作不存在：`previous_response_id` 返回 400 `previous_response_not_found`，GET 返回 404，该 Key 的其他条目不受影响。回溯没有固定的跳数上限，只受存储的条目数限制。条目只对创建它的 Key 可见，过期、被淘汰或祖先已被淘汰时同样返回 400 `previous_response_not_found`，此时请重发完整输入。`conversation` / `prompt` 这类需要服务端状态的字段仍返回 400。
+**Codex**：`previous_response_id` 现在可用：网关在内存里保留响应，只记录本轮新增的输入并指向上一轮，按需回溯整条链；保留期是最后一次使用后 1 小时，每次回溯或 GET 都把整条链重新计时，所以进行中的 agent 不会丢掉根响应。总量 64 MB，单个 Key 最多 16 MB；超出时先丢该 Key 最旧的条目，仍超出再按全局最旧丢。单个响应超过一个 Key 的份额（16 MB）时不存储，它的 id 当作不存在：`previous_response_id` 返回 400 `previous_response_not_found`，GET 返回 404，该 Key 的其他条目不受影响。回溯没有固定的跳数上限，只受存储的条目数限制。条目只对创建它的 Key 可见，过期、被淘汰或祖先已被淘汰时同样返回 400 `previous_response_not_found`，此时请重发完整输入。`conversation` / `prompt` 这类需要服务端状态的字段仍返回 400。
 
 Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工具（如 MCP 服务器）中的每个子工具扁平化为 `<namespace>__<name>`（命名空间以 `_` 结尾时直接拼接；含非法字符或超过 64 字符的名字会替换字符并追加哈希后缀），模型发起的调用会还原为原始的 `name` + `namespace` 与 `function_call` / `custom_tool_call` 类型；`custom`（自由格式）工具改为单个 `input` 字符串参数，其 `format` 中的语法（如 lark grammar）会写入工具描述供模型遵循。`web_search`、`file_search` 等托管工具由 OpenAI 服务端执行，会被直接忽略；扁平化后名字冲突、嵌套命名空间返回 400。
 
@@ -1018,9 +1103,13 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 ## 注意事项与许可证
 
 - **凭证安全**：`config.yaml`、数据目录（`data/`，含账号令牌与自动生成的 API Key）、`quick2api.env` 均包含敏感密钥或账号令牌，请务必保持 `0600`（目录 `0700`）权限，切勿提交到公开代码仓库。
+- **`/v1` 的访问控制**：
+  - **鉴权失败限流**：推理 Key 缺失、错误或已吊销的请求按客户端 IP 计数，同一地址 5 分钟内失败 20 次后，该地址收到 `429` 并带 `Retry-After`，持续 5 分钟；锁定期间该地址的请求在校验 Key 之前就被拒绝，带正确的 Key 也一样。成功的请求不受影响。客户端地址的取法见「反向代理与客户端 IP」：反代没有加入 `trusted_proxies` 时，所有客户端会被当成同一个地址，一个出错的客户端就可能锁住所有人。
+  - **占位符 Key**：`api_keys` / `admin_api_keys` 里看起来像占位符的值（含 `replace`、`change-me` / `changeme`、`your-key` / `your_key` / `your-api-key`、`<…>`，或全是 `x` / `*`）会让启动直接报错，控制台保存配置时同样拒绝；短于 16 个字符的 Key 只在启动日志里给出弱 Key 警告。默认的 `api_keys: []` 会在首次启动生成随机 Key。
+  - **`/healthz` 的输出量**：匿名的远程调用者只得到 `{"status","service"}`；版本、可用账号数、活跃会话与上游状态只给本机回环直连的调用者、控制台会话和管理 Key，见「HTTP 接口速查」。
 - **上游系统提示词说明**：Amazon Quick 服务端会在每次会话中由云端自动注入其内置系统指令与环境定义，因此上游返回的 `prompt_tokens` 基准会高于用户实际发送的消息长度，这是 Amazon Quick 服务端的固有行为，通常会被上游提示词缓存命中（可在控制台或响应 `cached_tokens` 中观察到较高缓存命中率）。
 - **网关自己加的提示词都在一个文件里**：`internal/prompts/prompts.go`。每轮都附加的有“客户端展示说明”（约 270 token）和“身份说明”（约 320 token），带工具时再加“工具路由说明”；`tool_choice`、`response_format`、分段发送、占位符和附件说明等只在对应情况下出现。想看或想改措辞，只改这个文件；一个测试会在别处再出现同样的文字时失败。
-- **免责声明**：本项目仅供个人学习、协议研究与自用接口适配，请遵守相关服务条款与当地法律法规。
+- **免责声明**：见页首的合规声明。本项目仅供个人学习、协议研究与自用接口适配，请遵守相关服务条款与当地法律法规。
 
 ### 许可证与致谢
 
