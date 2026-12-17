@@ -51,7 +51,7 @@ cp config.example.yaml config.yaml    # 按需编辑；api_keys 保持空数组�
 | 管理员密码（用户名固定为 `root`） | stderr 里的 `generated random admin password -> …`。它不会落盘，没有设置时每次启动都会重新生成；想固定，就设置环境变量 `QUICK2API_ADMIN_PASSWORD`（Compose 里取消 `compose.yaml` 中对应行的注释）或 `config.yaml` 的 `admin_password`。 |
 | 推理 API Key（`sk-q2a-` 开头） | stderr 里的 `generated API key -> …`，同时写入 `data/api_key.txt`（`0600`），之后每次启动复用，随时可以 `cat data/api_key.txt`（Docker 方式下该文件属于容器用户，用 `sudo cat`）。 |
 
-只有 `api_keys` 为空（环境变量 `QUICK2API_API_KEYS` 与 `config.yaml` 都没设置）时才会自动生成；`/v1/*` 永远不会在没有 Key 的情况下对外开放。自己指定 Key 时不要保留示例里的占位符：`api_keys` / `admin_api_keys` 里含 `replace`、`change-me` 等字样的值会让启动直接报错；短于 16 个字符的 Key 只给出弱 Key 警告。
+只有 `api_keys` 为空（环境变量 `QUICK2API_API_KEYS` 与 `config.yaml` 都没设置）时才会自动生成；`/v1/*` 永远不会在没有 Key 的情况下对外开放。自己指定 Key 时，短于 16 个字符的 Key 只给出弱 Key 警告。
 
 ## 添加第一个账号
 

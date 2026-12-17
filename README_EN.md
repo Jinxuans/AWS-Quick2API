@@ -34,7 +34,7 @@
 - **Updates without downtime.** One-click update from GitHub Releases with `SHA256SUMS` verification. On Linux / macOS the new process takes over from the old one, requests are not rejected, and the process ID stays the same.
 - **One file to run.** Static binaries for 6 platforms (Linux / macOS / Windows × amd64 / arm64) and Docker images for `linux/amd64` and `linux/arm64`. The console is compiled in; the first start needs no config file, and the admin password and API key are generated for you.
 - **A console included.** Pool status bar, first-run guide, a dedicated API Key page, a request drawer, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
-- **Conservative defaults.** Listens on loopback only; `/v1/*` is never open without a key; placeholder keys refuse to start.
+- **Conservative defaults.** Listens on loopback only; `/v1/*` is never open without a key.
 
 ## Works with
 
@@ -157,7 +157,7 @@ The detailed documentation is in Chinese; the [docs index](docs/README.md) lists
 
 ## Security notes
 
-- **Placeholder keys refuse to start.** A value containing `replace`, `change-me`, `your-key` and similar in `api_keys` / `admin_api_keys` is a startup error; keys shorter than 16 characters get a weak-key warning.
+- **Weak-key warning.** Keys shorter than 16 characters in `api_keys` / `admin_api_keys` get a weak-key warning.
 - **`/v1` auth throttling.** 20 missing or wrong keys from one client IP within 5 minutes earns a `429` and a 5-minute lock. Behind a reverse proxy, add the proxy to `trusted_proxies`; see [reverse proxy and client IP](docs/configuration.md#反向代理与客户端-ip).
 - **Trimmed `/healthz`.** Anonymous remote callers only get `{"status","service"}`; version and account counts go to direct loopback callers, console sessions and admin keys.
 - **Loopback by default.** `listen_addrs` defaults to `127.0.0.1:18082` and Compose publishes to host loopback only. Put Nginx or another reverse proxy in front for public use; see [production deployment](docs/deployment.md#生产环境部署指南).

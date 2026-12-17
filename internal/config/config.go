@@ -299,16 +299,6 @@ func Parse(data []byte, name string) (Config, error) {
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return cfg, errors.New("tls_cert_file and tls_key_file must both be set")
 	}
-	for _, list := range []struct {
-		name string
-		keys []string
-	}{{"api_keys", cfg.APIKeys}, {"admin_api_keys", cfg.AdminAPIKeys}} {
-		for _, k := range list.keys {
-			if PlaceholderKey(k) {
-				return cfg, fmt.Errorf("%s holds the placeholder %q: it is published and guessable; remove it (an empty api_keys generates a random key) or put a real secret there", list.name, k)
-			}
-		}
-	}
 	cfg.resolvePaths(name)
 	for _, use := range uses {
 		if err := use.check(cfg); err != nil {

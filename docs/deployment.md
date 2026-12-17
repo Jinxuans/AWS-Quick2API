@@ -170,7 +170,7 @@ sudo systemctl status quick2api
 curl -fsS http://127.0.0.1:18082/healthz
 ```
 
-`config.example.yaml` 里的 `api_keys` 是空数组：首次启动会生成 `sk-q2a-` 开头的随机 Key，写入 `/opt/quick2api/data/api_key.txt`（`0600`），也只打印一次到服务日志（`journalctl -u quick2api`）。把这个 Key 交给客户端即可；自己指定 Key 时不要保留占位符，含 `replace`、`change-me` 等字样的值会让启动失败。
+`config.example.yaml` 里的 `api_keys` 是空数组：首次启动会生成 `sk-q2a-` 开头的随机 Key，写入 `/opt/quick2api/data/api_key.txt`（`0600`），也只打印一次到服务日志（`journalctl -u quick2api`）。把这个 Key 交给客户端即可；也可以自己指定 Key。
 
 ### 3. 配置 Nginx + Let's Encrypt HTTPS 反向代理
 

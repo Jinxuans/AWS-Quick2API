@@ -42,7 +42,7 @@ data_dir: data
 # 访问 /v1/* 的 API Key（推理 Key），不能用于管理 API。
 # 留空时使用 data_dir 下 api_key.txt 里的 Key：文件不存在则首次启动生成随机 Key 写入（0600），并只打印到 stderr。
 # 每个 Key 的限制（可用模型、过期时间、每日请求数、总 Token 数、来源 IP）在控制台「设置」里编辑。
-# 自己填写时用足够长的随机串（如 openssl rand -hex 24）；sk-replace-…、change-me、<your-key> 这类占位符会被拒绝启动，
+# 留空则首次启动生成随机 Key；自己填写时用足够长的随机串（如 openssl rand -hex 24），
 # 短于 16 个字符的 Key 启动时会告警。
 api_keys: []
 
