@@ -20,7 +20,7 @@ import (
 // Every conversation, with or without tools, leaves a device record in its
 // Quick account, and Quick keeps it after the session ends. Accounts that
 // carry thousands of these fail to load the client-tool skill far more often
-// (docs/preload-miss-investigation.md, sections 16-18). The janitor removes
+// (docs/internal/preload-miss-investigation.md, sections 16-18). The janitor removes
 // the records that are certainly dead.
 
 const (

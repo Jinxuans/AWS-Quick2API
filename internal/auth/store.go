@@ -270,7 +270,7 @@ type PreloadInfo struct {
 // OutpostInfo is what the gateway last read of an account's device records:
 // every conversation leaves one in the Quick account, and accounts holding
 // thousands of them fail to load the client-tool skill far more often
-// (docs/preload-miss-investigation.md, sections 16-18). The kinds are
+// (docs/internal/preload-miss-investigation.md, sections 16-18). The kinds are
 // exclusive: Gateway carry this gateway's connector capability (older ones
 // are named "Quick2API ..."), Empty are named after their own id and have no
 // tools, Official are Quick's own clients ("device" without that connector),
@@ -1178,7 +1178,7 @@ func (s *Store) SetPreloadHalfLife(d time.Duration) {
 // NotePreload records a watched first turn: confirmed when Quick loaded the
 // client-tool skill before the model started, a miss when it did not.
 // Accounts that keep missing get fewer new conversations until the misses
-// decay (docs/preload-miss-investigation.md, sections 16-17: on such
+// decay (docs/internal/preload-miss-investigation.md, sections 16-17: on such
 // accounts nearly every first turn missed).
 func (s *Store) NotePreload(id string, confirmed bool) {
 	halfLife := time.Duration(s.preloadHalfLife.Load())

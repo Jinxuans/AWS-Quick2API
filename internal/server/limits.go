@@ -6,7 +6,7 @@ import (
 	"quick2api/internal/replycache"
 )
 
-// The gateway's fixed request limits and timings (README「固定行为」).
+// The gateway's fixed request limits and timings (docs/configuration.md「固定行为」).
 const (
 	// requestTimeout bounds a request's turns, and maxEffortTimeout those at
 	// reasoning effort max, whose thinking can run past ten minutes (14 of

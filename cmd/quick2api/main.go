@@ -174,7 +174,7 @@ func main() {
 	}
 	defer dirLock.Release()
 	if len(cfg.Retired) > 0 {
-		log.Printf("[quick2api] WARNING: %d retired setting(s) have no effect any more and can be removed (README「固定行为」): %s",
+		log.Printf("[quick2api] WARNING: %d retired setting(s) have no effect any more and can be removed (docs/configuration.md「固定行为」): %s",
 			len(cfg.Retired), strings.Join(cfg.Retired, ", "))
 	}
 	adminPass, generatedPass := cfg.EnsureAdminPassword()
@@ -653,7 +653,7 @@ func (h workerHandoff) run() {
 // process to exit before it gives up.
 const dirLockWait = 15 * time.Second
 
-// The gateway's fixed background timings (README「固定行为」).
+// The gateway's fixed background timings (docs/configuration.md「固定行为」).
 const (
 	// warmSpareIdle is how long an unused pre-dialed socket is kept.
 	warmSpareIdle = 5 * time.Minute

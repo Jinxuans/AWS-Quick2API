@@ -37,7 +37,7 @@ const deviceDisplayName = "device"
 // the connector name without its "mcp__" prefix. Until the skill is loaded
 // the model's first call to a device tool fails with "Unknown tool" and it
 // must call load_skill; in a fresh or imported session it often gives up
-// instead and replies with text (docs/preload-skills-experiment.md).
+// instead and replies with text (docs/internal/preload-skills-experiment.md).
 var preloadedSkills = []string{strings.TrimPrefix(connectorName, "mcp__")}
 
 const (
@@ -82,7 +82,7 @@ func (m *Manager) noteRequestMiss(id string) int {
 // one whose preload_skills Quick acts on: a fresh or imported session that
 // has client tools. Quick confirms with aqe_preload_complete before the model
 // starts and sends no confirmation for a session whose preload failed
-// (docs/preload-miss-investigation.md), so a model reply that starts first is
+// (docs/internal/preload-miss-investigation.md), so a model reply that starts first is
 // a miss. The check never stands down: a reply let through without the tools
 // is a text-only "tools unavailable" answer that clients take as final. On
 // 2026-12-02 the old global stand-down (20 misses in a row, counted per

@@ -7,7 +7,7 @@ services:
     # SIGTERM gets the gateway's 60 s drain plus the flush.
     stop_grace_period: 90s
     # The port is published to the host loopback only; put Nginx in front for
-    # HTTPS (README, 生产环境部署指南). Use "18082:18082" to expose it on the LAN:
+    # HTTPS (docs/deployment.md, 生产环境部署指南). Use "18082:18082" to expose it on the LAN:
     # trusting the gateway is then safe only while the host's nginx is the only
     # thing that reaches the container through it. Where docker forwards
     # published ports through a userland proxy (Docker Desktop, rootless
