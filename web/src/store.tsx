@@ -12,6 +12,7 @@ import { api, errMessage, isAbort, setUnauthorizedHandler } from "./api";
 import type { PoolSummary, StatusInfo } from "./types";
 import { Modal } from "./components/Modal";
 import { Button } from "./components/ui";
+import { t } from "./i18n";
 
 /* ───────── theme ───────── */
 
@@ -121,7 +122,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAuth((cur) => {
-        if (cur === "in") setAuthNote("登录会话已过期，请重新登录。");
+        if (cur === "in") setAuthNote(t("登录会话已过期，请重新登录。"));
         return "out";
       });
     });
@@ -222,9 +223,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
             </div>
             {asking.body && <div className="dialog-body">{asking.body}</div>}
             <div className="dialog-foot">
-              <Button onClick={() => settle(false)}>取消</Button>
+              <Button onClick={() => settle(false)}>{t("取消")}</Button>
               <Button variant={asking.danger ? "danger" : "primary"} onClick={() => settle(true)} autoFocus>
-                {asking.confirmLabel ?? "确定"}
+                {asking.confirmLabel ?? t("确定")}
               </Button>
             </div>
           </>

@@ -4,6 +4,7 @@ import { useApp, usePoll } from "../store";
 import type { Metrics } from "../types";
 import { fmtCompact, fmtDateTime, fmtDuration, fmtLatency, fmtNum, shortAccountId } from "../format";
 import { Link } from "react-router-dom";
+import { t } from "../i18n";
 import { Button, Empty, ErrorLine, Segmented } from "../components/ui";
 import { UsageByAccount, UsageReconcile } from "./UsageAccounts";
 
@@ -17,11 +18,11 @@ export function Usage() {
   const [view, setView] = useState<View>("overview");
 
   const reset = async () => {
-    const ok = await confirm({ title: "重置统计", body: "清空请求数、Token、模型与账号用量统计、趋势图和最近请求，并从现在重新计。不影响账号与配置。", confirmLabel: "重置", danger: true });
+    const ok = await confirm({ title: t("重置统计"), body: t("清空请求数、Token、模型与账号用量统计、趋势图和最近请求，并从现在重新计。不影响账号与配置。"), confirmLabel: t("重置"), danger: true });
     if (!ok) return;
     try {
       await api("/admin/metrics/reset", { method: "POST" });
-      toast("统计已重置");
+      toast(t("统计已重置"));
       metrics.reload();
     } catch (e) {
       toast(errMessage(e), "err");
@@ -30,34 +31,34 @@ export function Usage() {
 
   if (!m) return metrics.error ? <ErrorLine onRetry={metrics.reload}>{metrics.error}</ErrorLine> : <div className="skeleton" style={{ height: 320 }} />;
 
-  const t = m.totals;
+  const tot = m.totals;
   const accounts = allAccounts ? m.by_account : m.by_account.slice(0, 15);
 
   return (
     <>
       <div className="page-head">
-        <p className="page-sub">自 {fmtDateTime(m.counting_since)} 起的统计（重启后保留，重置后重新计）· 本次已运行 {fmtDuration(m.uptime_sec)}</p>
+        <p className="page-sub">{t("自 {since} 起的统计（重启后保留，重置后重新计）· 本次已运行 {uptime}", { since: fmtDateTime(m.counting_since), uptime: fmtDuration(m.uptime_sec) })}</p>
         <div className="btn-row">
-          <Link className="btn btn-secondary btn-md" to="/requests">查看请求记录</Link>
-          <Button variant="danger-ghost" icon="trash" onClick={() => void reset()}>重置统计</Button>
+          <Link className="btn btn-secondary btn-md" to="/requests">{t("查看请求记录")}</Link>
+          <Button variant="danger-ghost" icon="trash" onClick={() => void reset()}>{t("重置统计")}</Button>
         </div>
       </div>
 
-      <section className="card statstrip" aria-label="累计">
-        <Cell label="请求" value={fmtNum(t.requests)} sub={`成功率 ${t.requests ? t.success_rate_percent.toFixed(1) + "%" : "--"} · 失败 ${fmtNum(t.errors)}`} />
-        <Cell label="输入 / 输出 Token" value={`${fmtCompact(t.input_tokens)} / ${fmtCompact(t.output_tokens)}`} sub={`流式 ${fmtNum(t.stream_requests)} · 带工具 ${fmtNum(t.tool_call_requests)}`} />
-        <Cell label="缓存读 / 写" value={`${fmtCompact(t.cache_read_tokens)} / ${fmtCompact(t.cache_write_tokens)}`} sub={`命中率 ${t.total_tokens ? t.cache_hit_rate_percent.toFixed(1) + "%" : "--"}`} />
-        <Cell label="平均耗时" value={fmtLatency(t.avg_latency_ms)} sub={t.cost_usd > 0 ? `成本 $${t.cost_usd.toFixed(4)}` : `限流 ${fmtNum(t.rate_limited)} 次`} />
+      <section className="card statstrip" aria-label={t("累计")}>
+        <Cell label={t("请求")} value={fmtNum(tot.requests)} sub={t("成功率 {rate} · 失败 {n}", { rate: tot.requests ? tot.success_rate_percent.toFixed(1) + "%" : "--", n: fmtNum(tot.errors) })} />
+        <Cell label={t("输入 / 输出 Token")} value={`${fmtCompact(tot.input_tokens)} / ${fmtCompact(tot.output_tokens)}`} sub={t("流式 {stream} · 带工具 {tools}", { stream: fmtNum(tot.stream_requests), tools: fmtNum(tot.tool_call_requests) })} />
+        <Cell label={t("缓存读 / 写")} value={`${fmtCompact(tot.cache_read_tokens)} / ${fmtCompact(tot.cache_write_tokens)}`} sub={t("命中率 {rate}", { rate: tot.total_tokens ? tot.cache_hit_rate_percent.toFixed(1) + "%" : "--" })} />
+        <Cell label={t("平均耗时")} value={fmtLatency(tot.avg_latency_ms)} sub={tot.cost_usd > 0 ? t("成本 {cost}", { cost: "$" + tot.cost_usd.toFixed(4) }) : t("限流 {n} 次", { n: fmtNum(tot.rate_limited) })} />
       </section>
       <div className="btn-row">
         <Segmented<View>
-          label="统计视图"
+          label={t("统计视图")}
           value={view}
           onChange={setView}
           options={[
-            { value: "overview", label: "总览" },
-            { value: "accounts", label: "账号 × 模型", title: "每个账号用了哪些模型，以及模型输出的耗时" },
-            { value: "reconcile", label: "配额对照", title: "Quick 的配额消耗和耗时是否对得上" },
+            { value: "overview", label: t("总览") },
+            { value: "accounts", label: t("账号 × 模型"), title: t("每个账号用了哪些模型，以及模型输出的耗时") },
+            { value: "reconcile", label: t("配额对照"), title: t("Quick 的配额消耗和耗时是否对得上") },
           ]}
         />
       </div>
@@ -65,11 +66,11 @@ export function Usage() {
       {view === "overview" && (<>
 
       <section className="card" aria-labelledby="by-model">
-        <div className="card-head"><div><h2 className="card-title" id="by-model">按模型</h2><p className="card-desc">{m.by_model.length} 个模型</p></div></div>
-        {m.by_model.length === 0 ? <Empty title="暂无模型使用数据" /> : (
+        <div className="card-head"><div><h2 className="card-title" id="by-model">{t("按模型")}</h2><p className="card-desc">{m.by_model.length === 1 ? t("1 个模型") : t("{n} 个模型", { n: m.by_model.length })}</p></div></div>
+        {m.by_model.length === 0 ? <Empty title={t("暂无模型使用数据")} /> : (
           <div className="table-wrap">
             <table className="data">
-              <thead><tr><th>模型</th><th className="num">请求</th><th className="num">成功率</th><th className="num col-hide-md">输入</th><th className="num col-hide-md">缓存读</th><th className="num">缓存命中</th><th className="num col-hide-md">输出</th><th className="num col-hide-md">工具调用</th><th className="num">平均耗时</th><th className="num col-hide-md">成本</th></tr></thead>
+              <thead><tr><th>{t("模型")}</th><th className="num">{t("请求")}</th><th className="num">{t("成功率")}</th><th className="num col-hide-md">{t("输入")}</th><th className="num col-hide-md">{t("缓存读")}</th><th className="num">{t("缓存命中")}</th><th className="num col-hide-md">{t("输出")}</th><th className="num col-hide-md">{t("工具调用次数")}</th><th className="num">{t("平均耗时")}</th><th className="num col-hide-md">{t("成本")}</th></tr></thead>
               <tbody>
                 {m.by_model.map((x) => (
                   <tr key={x.model}>
@@ -92,13 +93,13 @@ export function Usage() {
       </section>
 
       <section className="card" aria-labelledby="by-acct">
-        <div className="card-head"><div><h2 className="card-title" id="by-acct">按账号</h2><p className="card-desc">{m.by_account.length} 个账号处理过请求，按请求数排序</p></div>
-          {m.by_account.length > 15 && <Button size="sm" variant="ghost" onClick={() => setAllAccounts((v) => !v)}>{allAccounts ? "收起" : `显示全部 ${m.by_account.length} 个`}</Button>}
+        <div className="card-head"><div><h2 className="card-title" id="by-acct">{t("按账号")}</h2><p className="card-desc">{m.by_account.length === 1 ? t("1 个账号处理过请求，按请求数排序") : t("{n} 个账号处理过请求，按请求数排序", { n: m.by_account.length })}</p></div>
+          {m.by_account.length > 15 && <Button size="sm" variant="ghost" onClick={() => setAllAccounts((v) => !v)}>{allAccounts ? t("收起") : t("显示全部 {n} 个", { n: m.by_account.length })}</Button>}
         </div>
-        {m.by_account.length === 0 ? <Empty title="暂无账号用量" /> : (
+        {m.by_account.length === 0 ? <Empty title={t("暂无账号用量")} /> : (
           <div className="table-wrap">
             <table className="data">
-              <thead><tr><th>账号</th><th className="num">请求</th><th className="num col-hide-md">成功</th><th className="num">失败</th><th className="num col-hide-md">限流</th><th className="num">Token</th><th className="num col-hide-md">平均耗时</th><th className="num col-hide-md">最近使用</th></tr></thead>
+              <thead><tr><th>{t("账号")}</th><th className="num">{t("请求")}</th><th className="num col-hide-md">{t("成功")}</th><th className="num">{t("失败")}</th><th className="num col-hide-md">{t("限流")}</th><th className="num">Token</th><th className="num col-hide-md">{t("平均耗时")}</th><th className="num col-hide-md">{t("最近使用")}</th></tr></thead>
               <tbody>
                 {accounts.map((x) => (
                   <tr key={x.account_id}>

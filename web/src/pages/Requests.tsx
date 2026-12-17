@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { useApp, usePoll } from "../store";
 import type { Metrics } from "../types";
+import { t } from "../i18n";
 import { RequestsTable } from "../components/RequestsTable";
 import { Button, Empty, ErrorLine, SearchInput, Segmented } from "../components/ui";
 import { ContentSearch } from "./ContentSearch";
@@ -46,20 +47,20 @@ export function Requests() {
     <div className="page-head">
       <p className="page-sub">
         {mode === "search"
-          ? "在已记录的对话正文里搜索，点击结果打开对应请求并定位到那段文字。"
+          ? t("在已记录的对话正文里搜索，点击结果打开对应请求并定位到那段文字。")
           : !m
             ? "\u00a0"
             : logOn
-              ? `最新 ${m.recent.length} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。`
-              : `最新 ${m.recent.length} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。`}
+              ? t("最新 {n} 条请求（重启后保留，重置统计后清空）。点击一行查看处理过程和所在会话；点击会话标签只看该会话的请求。", { n: m.recent.length })
+              : t("最新 {n} 条请求（重启后保留，重置统计后清空）。请求日志不可用，所以无法查看处理过程和会话记录。", { n: m.recent.length })}
       </p>
       <Segmented
-        label="请求记录视图"
+        label={t("请求记录视图")}
         value={mode}
         onChange={setMode}
         options={[
-          { value: "recent", label: "近期请求" },
-          { value: "search", label: "搜索对话内容" },
+          { value: "recent", label: t("近期请求") },
+          { value: "search", label: t("搜索对话内容") },
         ]}
       />
     </div>
@@ -86,28 +87,28 @@ export function Requests() {
   return (
     <>
       {head}
-      <section className="card table-card" aria-label="请求记录">
+      <section className="card table-card" aria-label={t("请求记录")}>
         <div className="toolbar">
-          <SearchInput value={q} onChange={setQ} placeholder="搜索请求 ID、账号、会话、模型" label="搜索请求" />
-          <select className="select sm" name="model" value={model} onChange={(e) => setModel(e.target.value)} aria-label="按模型筛选">
-            <option value="">全部模型</option>
+          <SearchInput value={q} onChange={setQ} placeholder={t("搜索请求 ID、账号、会话、模型")} label={t("搜索请求")} />
+          <select className="select sm" name="model" value={model} onChange={(e) => setModel(e.target.value)} aria-label={t("按模型筛选")}>
+            <option value="">{t("全部模型")}</option>
             {m.by_model.map((x) => <option key={x.model} value={x.model}>{x.model}</option>)}
           </select>
-          <select className="select sm" name="status" value={status} onChange={(e) => setStatus(e.target.value as "" | "ok" | "err")} aria-label="按状态筛选">
-            <option value="">全部状态</option>
-            <option value="ok">成功</option>
-            <option value="err">失败</option>
+          <select className="select sm" name="status" value={status} onChange={(e) => setStatus(e.target.value as "" | "ok" | "err")} aria-label={t("按请求状态筛选")}>
+            <option value="">{t("全部状态")}</option>
+            <option value="ok">{t("成功")}</option>
+            <option value="err">{t("失败")}</option>
           </select>
           {session && (
             <span className="filter-chip">
-              会话 <span className="mono">{session.slice(-6)}</span>
-              <button type="button" aria-label="取消会话筛选" onClick={() => setSession("")}>×</button>
+              {t("会话")} <span className="mono">{session.slice(-6)}</span>
+              <button type="button" aria-label={t("取消会话筛选")} onClick={() => setSession("")}>×</button>
             </span>
           )}
-          {filtering && <Button size="sm" variant="ghost" onClick={() => { setModel(""); setStatus(""); setSession(""); setQ(""); }}>清除筛选</Button>}
-          <span className="toolbar-meta">{rows.length} / {m.recent.length} 条</span>
+          {filtering && <Button size="sm" variant="ghost" onClick={() => { setModel(""); setStatus(""); setSession(""); setQ(""); }}>{t("清除筛选")}</Button>}
+          <span className="toolbar-meta">{t("{shown} / {total} 条", { shown: rows.length, total: m.recent.length })}</span>
         </div>
-        {rows.length === 0 ? <Empty title={filtering ? "无匹配的请求记录" : "还没有请求"} /> : <RequestsTable rows={rows} detailed onSession={setSession} />}
+        {rows.length === 0 ? <Empty title={filtering ? t("无匹配的请求记录") : t("还没有请求")} /> : <RequestsTable rows={rows} detailed onSession={setSession} />}
       </section>
     </>
   );

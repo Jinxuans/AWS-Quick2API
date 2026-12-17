@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { HourlyBucket } from "../types";
 import { fmtCompact, fmtHourMinute, fmtNum } from "../format";
 import { Segmented } from "./ui";
+import { t } from "../i18n";
 
 type Mode = "requests" | "tokens";
 const W = 640, H = 200, PL = 40, PR = 8, PT = 14, PB = 24;
@@ -29,24 +30,24 @@ export function HourlyChart({ data }: { data: HourlyBucket[] }) {
     <div className="card chart-card">
       <div className="card-head">
         <div>
-          <h2 className="card-title">24 小时流量</h2>
-          <p className="card-desc">{mode === "requests" ? "按小时的请求数，红色为失败请求" : "按小时的 Token，浅色为缓存读取"}</p>
+          <h2 className="card-title">{t("24 小时流量")}</h2>
+          <p className="card-desc">{mode === "requests" ? t("按小时的请求数，红色为失败请求") : t("按小时的 Token，浅色为缓存读取")}</p>
         </div>
         <Segmented
-          label="图表指标"
+          label={t("图表指标")}
           value={mode}
           onChange={setMode}
           options={[
-            { value: "requests", label: "请求" },
+            { value: "requests", label: t("请求") },
             { value: "tokens", label: "Token" },
           ]}
         />
       </div>
       <div className="chart-wrap" ref={wrap}>
         {data.length === 0 || empty ? (
-          <div className="empty"><p className="empty-title">最近 24 小时没有请求</p></div>
+          <div className="empty"><p className="empty-title">{t("最近 24 小时没有请求")}</p></div>
         ) : (
-          <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="24 小时流量柱状图" className="chart">
+          <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={t("24 小时流量柱状图")} className="chart">
             {[0, 0.5, 1].map((f) => {
               const y = PT + plotH * (1 - f);
               return (
@@ -91,8 +92,12 @@ export function HourlyChart({ data }: { data: HourlyBucket[] }) {
         {tip && hover && (
           <div className="chart-tip" style={{ left: Math.min(hover.x + 12, (wrap.current?.clientWidth ?? 400) - 200), top: Math.max(0, hover.y - 64) }}>
             <strong>{fmtHourMinute(tip.hour_unix)}</strong>
-            <span>请求 {fmtNum(tip.requests)}{tip.errors > 0 ? ` · 失败 ${fmtNum(tip.errors)}` : ""}</span>
-            <span>Token {fmtCompact(bucketTokens(tip))}（缓存读 {fmtCompact(tip.cache_read_tokens)}）</span>
+            <span>
+              {tip.errors > 0
+                ? t("请求 {n} · 失败 {err}", { n: fmtNum(tip.requests), err: fmtNum(tip.errors) })
+                : t("请求 {n}", { n: fmtNum(tip.requests) })}
+            </span>
+            <span>{t("Token {n}（缓存读 {cache}）", { n: fmtCompact(bucketTokens(tip)), cache: fmtCompact(tip.cache_read_tokens) })}</span>
           </div>
         )}
       </div>

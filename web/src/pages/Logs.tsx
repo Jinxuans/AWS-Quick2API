@@ -4,11 +4,12 @@ import { api, errMessage } from "../api";
 import { useApp } from "../store";
 import type { LogEntry, LogPage } from "../types";
 import { fmtISOClock } from "../format";
+import { t } from "../i18n";
 import { useRequestLink } from "../requestLink";
 import { Button, Empty, Segmented, SearchInput, copyText } from "../components/ui";
 
 const LEVELS = [
-  { value: "all", label: "全部" },
+  { value: "all", label: t("全部") },
   { value: "info", label: "INFO" },
   { value: "warn", label: "WARN" },
   { value: "error", label: "ERROR" },
@@ -68,11 +69,11 @@ export function Logs() {
   }, [shown, autoscroll]);
 
   const clear = async () => {
-    if (!(await confirm({ title: "清空运行日志", body: "清空内存里的日志缓冲，不影响磁盘上的请求日志。", confirmLabel: "清空", danger: true }))) return;
+    if (!(await confirm({ title: t("清空运行日志"), body: t("清空内存里的日志缓冲，不影响磁盘上的请求日志。"), confirmLabel: t("清空"), danger: true }))) return;
     try {
       await api("/admin/logs/clear", { method: "POST" });
       setEntries([]);
-      toast("日志已清空");
+      toast(t("日志已清空"));
     } catch (e) {
       toast(errMessage(e), "err");
     }
@@ -80,7 +81,7 @@ export function Logs() {
 
   const copy = async () => {
     const text = shown.map((e) => `#${e.seq} ${e.time} ${e.level} [${e.tag}] ${e.message}`).join("\n");
-    toast((await copyText(text)) ? `已复制 ${shown.length} 行` : "剪贴板不可用，请手动复制", "ok");
+    toast((await copyText(text)) ? (shown.length === 1 ? t("已复制 1 行") : t("已复制 {n} 行", { n: shown.length })) : t("剪贴板不可用，请手动复制"), "ok");
   };
 
   const errors = entries.filter((e) => e.level === "error").length;
@@ -88,28 +89,30 @@ export function Logs() {
   return (
     <>
       <div className="page-head">
-        <p className="page-sub">内存缓冲最近 {CAP} 条 · 当前缓冲 {buffered} 条，显示 {shown.length} 条{errors > 0 ? ` · ${errors} 条错误` : ""} · 已自动脱敏 Token 与代理凭据</p>
+        <p className="page-sub">{errors > 0
+          ? t("内存缓冲最近 {cap} 条 · 当前缓冲 {buffered} 条，显示 {shown} 条 · {errors} 条错误 · 已自动脱敏 Token 与代理凭据", { cap: CAP, buffered, shown: shown.length, errors })
+          : t("内存缓冲最近 {cap} 条 · 当前缓冲 {buffered} 条，显示 {shown} 条 · 已自动脱敏 Token 与代理凭据", { cap: CAP, buffered, shown: shown.length })}</p>
         <div className="btn-row">
-          <Button icon={paused ? "play" : "pause"} onClick={() => setPaused((p) => !p)}>{paused ? "继续跟踪" : "暂停跟踪"}</Button>
-          <Button icon="copy" onClick={() => void copy()}>复制</Button>
-          <a className="btn btn-secondary btn-md" href="/admin/logs/export" download>导出</a>
-          <Button variant="danger-ghost" icon="trash" onClick={() => void clear()}>清空</Button>
+          <Button icon={paused ? "play" : "pause"} onClick={() => setPaused((p) => !p)}>{paused ? t("继续跟踪") : t("暂停跟踪")}</Button>
+          <Button icon="copy" onClick={() => void copy()}>{t("复制")}</Button>
+          <a className="btn btn-secondary btn-md" href="/admin/logs/export" download>{t("导出")}</a>
+          <Button variant="danger-ghost" icon="trash" onClick={() => void clear()}>{t("清空")}</Button>
         </div>
       </div>
 
       <section className="card table-card">
         <div className="toolbar">
-          <Segmented label="日志级别" value={level} onChange={setLevel} options={LEVELS.map((l) => ({ value: l.value, label: l.label }))} />
-          <select className="select sm" name="tag" value={tag} onChange={(e) => setTag(e.target.value)} aria-label="模块">
-            <option value="all">全部模块</option>
-            {tags.map((t) => <option key={t} value={t}>{t}</option>)}
+          <Segmented label={t("日志级别")} value={level} onChange={setLevel} options={LEVELS.map((l) => ({ value: l.value, label: l.label }))} />
+          <select className="select sm" name="tag" value={tag} onChange={(e) => setTag(e.target.value)} aria-label={t("模块")}>
+            <option value="all">{t("全部模块")}</option>
+            {tags.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
-          <SearchInput value={search} onChange={setSearch} placeholder="搜索日志或请求 ID" label="搜索日志" />
-          <label className="check"><input type="checkbox" name="autoscroll" checked={autoscroll} onChange={(e) => setAutoscroll(e.target.checked)} />自动滚动</label>
+          <SearchInput value={search} onChange={setSearch} placeholder={t("搜索日志或请求 ID")} label={t("搜索日志")} />
+          <label className="check"><input type="checkbox" name="autoscroll" checked={autoscroll} onChange={(e) => setAutoscroll(e.target.checked)} />{t("自动滚动")}</label>
         </div>
         {error && <div className="card-body"><div className="error-line" role="alert">{error}</div></div>}
         <div className="logview" ref={viewer} role="log" aria-live="off" tabIndex={0}>
-          {shown.length === 0 ? <Empty title="没有符合条件的日志" /> : shown.map((e) => (
+          {shown.length === 0 ? <Empty title={t("没有符合条件的日志")} /> : shown.map((e) => (
             <div key={e.seq} className={`logrow lvl-${e.level}`}>
               <span className="log-seq">#{e.seq}</span>
               <span className="log-time">{fmtISOClock(e.time)}</span>

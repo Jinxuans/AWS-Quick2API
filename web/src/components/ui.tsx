@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import type { AccountState } from "../types";
 import { STATE_HINT, STATE_LABEL } from "../format";
 import { Icon, type IconName } from "./Icon";
+import { t } from "../i18n";
 
 /* ───────── buttons ───────── */
 
@@ -140,7 +141,7 @@ export function ErrorLine({ children, onRetry }: { children: ReactNode; onRetry?
     <div className="error-line" role="alert">
       <Icon name="alert" size={15} />
       <span>{children}</span>
-      {onRetry && <Button size="sm" variant="ghost" onClick={onRetry}>重试</Button>}
+      {onRetry && <Button size="sm" variant="ghost" onClick={onRetry}>{t("重试")}</Button>}
     </div>
   );
 }

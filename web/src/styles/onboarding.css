@@ -2,8 +2,6 @@
 
 /* ───── sign-in ───── */
 .login { position: relative; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 56px 16px 24px; }
-.login-theme { position: absolute; top: 14px; right: 14px; }
-.login-theme.theme-switch button { flex: none; width: 32px; height: 32px; }
 .login-card {
   width: min(400px, 100%); display: flex; flex-direction: column; gap: 16px; padding: 28px;
   background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg);

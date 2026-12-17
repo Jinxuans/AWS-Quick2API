@@ -1,4 +1,6 @@
+import { Fragment, type ReactNode } from "react";
 import { useApp } from "../store";
+import { t } from "../i18n";
 import { Modal } from "./Modal";
 import { Button, copyText } from "./ui";
 
@@ -23,24 +25,36 @@ export interface KeyList {
 
 /** The billing modes of billing_mode and of a key's limits. */
 export const BILLING_MODES: [string, string][] = [
-  ["upstream", "上游用量"],
-  ["local", "本地计数"],
+  ["upstream", t("上游用量")],
+  ["local", t("本地计数")],
 ];
+
+/**
+ * Fills the {name} placeholders of an already translated sentence with elements, so a sentence
+ * that carries a link or a styled span still stays one translatable key:
+ * rich(t(<sentence with {path}>), { path: <span className="mono">/admin/*</span> }).
+ */
+export function rich(text: string, parts: Record<string, ReactNode>): ReactNode {
+  return text.split(/(\{\w+\})/).map((seg, i) => {
+    const name = /^\{(\w+)\}$/.exec(seg)?.[1];
+    return name !== undefined && name in parts ? <Fragment key={i}>{parts[name]}</Fragment> : seg;
+  });
+}
 
 /** The one time a freshly generated key is shown in full. */
 export function NewKeyDialog({ value, onClose }: { value: string; onClose: () => void }) {
   const { toast } = useApp();
   return (
-    <Modal open={!!value} onClose={onClose} className="dialog dialog-sm" label="新 Key 已生成">
-      <div className="dialog-head"><h2 className="t-section">新 Key 已生成</h2></div>
+    <Modal open={!!value} onClose={onClose} className="dialog dialog-sm" label={t("新 Key 已生成")}>
+      <div className="dialog-head"><h2 className="t-section">{t("新 Key 已生成")}</h2></div>
       <div className="dialog-body">
-        <p>这是完整 Key <strong>唯一一次</strong>显示，关闭后只能看到打码形式。请现在复制保存。</p>
+        <p>{rich(t("这是完整 Key {once}显示，关闭后只能看到打码形式。请现在复制保存。"), { once: <strong>{t("唯一一次")}</strong> })}</p>
         <div className="copy-row">
-          <input id="new-key" name="new_key" className="mono-input" readOnly value={value} aria-label="新 Key" onFocus={(e) => e.target.select()} autoFocus />
-          <Button onClick={async () => toast((await copyText(value)) ? "已复制" : "剪贴板不可用，请手动复制")}>复制</Button>
+          <input id="new-key" name="new_key" className="mono-input" readOnly value={value} aria-label={t("新 Key")} onFocus={(e) => e.target.select()} autoFocus />
+          <Button onClick={async () => toast((await copyText(value)) ? t("已复制") : t("剪贴板不可用，请手动复制"))}>{t("复制")}</Button>
         </div>
       </div>
-      <div className="dialog-foot"><Button variant="primary" onClick={onClose}>我已保存</Button></div>
+      <div className="dialog-foot"><Button variant="primary" onClick={onClose}>{t("我已保存")}</Button></div>
     </Modal>
   );
 }

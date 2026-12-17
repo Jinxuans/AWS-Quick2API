@@ -5,6 +5,7 @@ import type { AccountUseResponse, AccountUseRow, ReconcileAccountRow, ReconcileK
 import { fmtCompact, fmtClock, fmtDateTime, fmtLatency, fmtMs, fmtNum, shortAccountId } from "../format";
 import { Button, Empty, ErrorLine, Meter, Pill, SearchInput, Segmented, useDebounced } from "../components/ui";
 import { Icon } from "../components/Icon";
+import { t } from "../i18n";
 
 const fmtSec = (s: number): string => (s > 0 ? s.toFixed(2) : "--");
 const fmtCost = (c: number): string => (c > 0 ? "$" + c.toFixed(4) : "--");
@@ -26,6 +27,10 @@ function AccountCell({ row, open, onToggle }: { row: { account_id: string; email
       </span>
     </button>
   );
+}
+
+function accountsLabel(n: number): string {
+  return n === 1 ? t("1 个账号") : t("{n} 个账号", { n: fmtNum(n) });
 }
 
 function useToggleSet() {
@@ -64,47 +69,47 @@ export function UsageByAccount() {
     <section className="card" aria-labelledby="acct-model">
       <div className="card-head">
         <div>
-          <h2 className="card-title" id="acct-model">按账号看模型</h2>
+          <h2 className="card-title" id="acct-model">{t("按账号看模型")}</h2>
           <p className="card-desc">
-            展开账号看它用了哪些模型。耗时分两段：首字延迟是从请求到第一个字，输出耗时是从第一个字到回复结束；Quick 按模型工作的时间计量，输出耗时更接近它。
+            {t("展开账号看它用了哪些模型。耗时分两段：首字延迟是从请求到第一个字，输出耗时是从第一个字到回复结束；Quick 按模型工作的时间计量，输出耗时更接近它。")}
           </p>
         </div>
       </div>
-      {hasLegacy && <p className="field-hint" style={{ padding: "0 16px 10px" }}>按模型的记录从 {fmtDateTime(d.breakdown_since)} 开始。更早的请求只有账号合计，展开账号能看到「升级前的累计」一行，Token 和账号总计都还在，只是没有模型、成本和耗时拆分。</p>}
+      {hasLegacy && <p className="field-hint" style={{ padding: "0 16px 10px" }}>{t("按模型的记录从 {since} 开始。更早的请求只有账号合计，展开账号能看到「升级前的累计」一行，Token 和账号总计都还在，只是没有模型、成本和耗时拆分。", { since: fmtDateTime(d.breakdown_since) })}</p>}
       <div className="toolbar">
-        <SearchInput value={text} onChange={(v) => { setText(v); setLimit(PAGE); }} placeholder="搜索邮箱、名称或账号 ID" label="搜索账号" />
+        <SearchInput value={text} onChange={(v) => { setText(v); setLimit(PAGE); }} placeholder={t("搜索邮箱、名称或账号 ID")} label={t("搜索账号")} />
         <Segmented<UseSort>
-          label="排序"
+          label={t("排序")}
           value={sort}
           onChange={(v) => { setSort(v); setLimit(PAGE); }}
           options={[
-            { value: "output_ms", label: "输出总时长", title: "模型输出的时间合计，最长的在前" },
-            { value: "avg_output_ms", label: "平均输出", title: "每个请求平均的输出耗时" },
-            { value: "requests", label: "请求数" },
+            { value: "output_ms", label: t("输出总时长"), title: t("模型输出的时间合计，最长的在前") },
+            { value: "avg_output_ms", label: t("平均输出"), title: t("每个请求平均的输出耗时") },
+            { value: "requests", label: t("请求数") },
             { value: "tokens", label: "Token" },
-            { value: "cost", label: "成本" },
-            { value: "errors", label: "失败" },
+            { value: "cost", label: t("成本") },
+            { value: "errors", label: t("失败") },
           ]}
         />
-        <span className="toolbar-meta">{fmtNum(d.total)} 个账号{d.models.length > 0 ? ` · ${d.models.length} 个模型` : ""}</span>
+        <span className="toolbar-meta">{accountsLabel(d.total)}{d.models.length > 0 ? ` · ${d.models.length === 1 ? t("1 个模型") : t("{n} 个模型", { n: d.models.length })}` : ""}</span>
       </div>
       {d.accounts.length === 0 ? (
-        <Empty title={q ? "没有匹配的账号" : "还没有按模型的记录"}>{q ? "换个关键词试试。" : "有请求经过网关后，这里会按账号和模型分开统计。"}</Empty>
+        <Empty title={q ? t("没有匹配的账号") : t("还没有按模型的记录")}>{q ? t("换个关键词试试。") : t("有请求经过网关后，这里会按账号和模型分开统计。")}</Empty>
       ) : (
         <div className="table-wrap">
           <table className="data">
             <thead>
               <tr>
-                <th>账号</th>
-                <th className="num">请求</th>
-                <th className="num">失败</th>
-                <th className="num" title="输入 / 输出 Token">输入 / 输出</th>
-                <th className="num col-hide-md" title="缓存读 Token 和它占提示词的比例">缓存读</th>
-                <th className="num" title="只含按模型记录之后的请求">成本</th>
-                <th className="num" title="从请求到第一个字的平均时间">首字延迟</th>
-                <th className="num" title="从第一个字到回复结束的平均时间">平均输出</th>
-                <th>输出总时长</th>
-                <th className="num col-hide-md">最近使用</th>
+                <th>{t("账号")}</th>
+                <th className="num">{t("请求")}</th>
+                <th className="num">{t("失败")}</th>
+                <th className="num" title={t("输入 / 输出 Token")}>{t("输入 / 输出")}</th>
+                <th className="num col-hide-md" title={t("缓存读 Token 和它占提示词的比例")}>{t("缓存读")}</th>
+                <th className="num" title={t("只含按模型记录之后的请求")}>{t("成本")}</th>
+                <th className="num" title={t("从请求到第一个字的平均时间")}>{t("首字延迟")}</th>
+                <th className="num" title={t("从第一个字到回复结束的平均时间")}>{t("平均输出")}</th>
+                <th>{t("输出总时长")}</th>
+                <th className="num col-hide-md">{t("最近使用")}</th>
               </tr>
             </thead>
             <tbody>
@@ -116,8 +121,8 @@ export function UsageByAccount() {
                       <td><AccountCell row={a} open={isOpen} onToggle={() => toggle(a.account_id)} /></td>
                       <td className="num mono">{fmtNum(a.requests)}</td>
                       <td className={`num mono${a.errors ? " t-err" : ""}`}>{fmtNum(a.errors)}</td>
-                      <td className="num mono" title={`合计 ${fmtNum(a.total_tokens)}`}>{fmtCompact(a.input_tokens)} / {fmtCompact(a.output_tokens)}</td>
-                      <td className="num mono col-hide-md" title="缓存读 Token；括号内是占提示词的比例">
+                      <td className="num mono" title={t("合计 {n}", { n: fmtNum(a.total_tokens) })}>{fmtCompact(a.input_tokens)} / {fmtCompact(a.output_tokens)}</td>
+                      <td className="num mono col-hide-md" title={t("缓存读 Token；括号内是占提示词的比例")}>
                         <span className="cache-tok">{fmtCompact(a.cache_read_tokens)}</span> <span className="t-muted">({a.total_tokens ? a.cache_hit_rate_percent.toFixed(0) + "%" : "--"})</span>
                       </td>
                       <td className="num mono">{fmtCost(a.cost_usd)}</td>
@@ -125,7 +130,7 @@ export function UsageByAccount() {
                       <td className="num mono">{fmtLatency(a.avg_output_ms)}</td>
                       <td style={{ minWidth: 120 }}>
                         <div className="mono">{fmtMs(a.output_ms)}</div>
-                        <Meter value={(a.output_ms / maxOutput) * 100} label="输出总时长（相对本页最长的账号）" tone="ok" />
+                        <Meter value={(a.output_ms / maxOutput) * 100} label={t("输出总时长（相对本页最长的账号）")} tone="ok" />
                       </td>
                       <td className="num mono col-hide-md">{fmtDateTime(a.last_used_at)}</td>
                     </tr>
@@ -139,9 +144,9 @@ export function UsageByAccount() {
       )}
       {d.total > d.accounts.length && (
         <div className="row-between" style={{ padding: "10px 16px", borderTop: "1px solid var(--border)" }}>
-          <span className="t-caption">显示 {fmtNum(d.accounts.length)} / {fmtNum(d.total)} 个账号</span>
+          <span className="t-caption">{t("显示 {shown} / {total} 个账号", { shown: fmtNum(d.accounts.length), total: fmtNum(d.total) })}</span>
           <Button size="sm" variant="ghost" loading={res.loading} onClick={() => setLimit((n) => Math.min(n + 150, 500))} disabled={limit >= 500}>
-            {limit >= 500 ? "最多显示 500 个，请用搜索缩小范围" : "显示更多"}
+            {limit >= 500 ? t("最多显示 500 个，请用搜索缩小范围") : t("显示更多")}
           </Button>
         </div>
       )}
@@ -153,27 +158,27 @@ function ModelRows({ account }: { account: AccountUseRow }) {
   return (
     <tr>
       <td colSpan={10} className="subcell">
-        <table className="data subtable" aria-label={`${rowName(account)} 的模型用量`}>
+        <table className="data subtable" aria-label={t("{name} 的模型用量", { name: rowName(account) })}>
           <thead>
             <tr>
-              <th>模型</th>
-              <th className="num">请求</th>
-              <th className="num">失败</th>
-              <th className="num" title="输入 / 输出 Token">输入 / 输出</th>
-              <th className="num col-hide-md">缓存读</th>
-              <th className="num col-hide-md">命中</th>
-              <th className="num">成本</th>
-              <th className="num">首字延迟</th>
-              <th className="num">平均输出</th>
-              <th className="num">输出总时长</th>
-              <th className="num col-hide-md">占该账号</th>
+              <th>{t("模型")}</th>
+              <th className="num">{t("请求")}</th>
+              <th className="num">{t("失败")}</th>
+              <th className="num" title={t("输入 / 输出 Token")}>{t("输入 / 输出")}</th>
+              <th className="num col-hide-md">{t("缓存读")}</th>
+              <th className="num col-hide-md">{t("命中")}</th>
+              <th className="num">{t("成本")}</th>
+              <th className="num">{t("首字延迟")}</th>
+              <th className="num">{t("平均输出")}</th>
+              <th className="num">{t("输出总时长")}</th>
+              <th className="num col-hide-md">{t("占该账号")}</th>
             </tr>
           </thead>
           <tbody>
             {account.models.map((m) => (
               <tr key={m.model}>
                 <td className="mono cell-main">
-                  {m.legacy ? <span className="t-muted" title="这些请求是按模型记录上线前处理的，只有账号合计，没有模型、成本和耗时拆分。">升级前的累计（未按模型）</span> : m.model}
+                  {m.legacy ? <span className="t-muted" title={t("这些请求是按模型记录上线前处理的，只有账号合计，没有模型、成本和耗时拆分。")}>{t("升级前的累计（未按模型）")}</span> : m.model}
                 </td>
                 <td className="num mono">{fmtNum(m.requests)}</td>
                 <td className={`num mono${m.errors ? " t-err" : ""}`}>{fmtNum(m.errors)}</td>
@@ -199,7 +204,7 @@ function ModelRows({ account }: { account: AccountUseRow }) {
 type Counter = "monthly" | "session";
 type ReconSort = "units" | "ratio" | "windows" | "outside";
 
-const COUNTER_LABEL: Record<Counter, string> = { monthly: "月度配额", session: "会话配额" };
+const COUNTER_LABEL: Record<Counter, string> = { monthly: t("月度配额"), session: t("会话配额") };
 
 export function UsageReconcile() {
   const [text, setText] = useState("");
@@ -224,42 +229,42 @@ export function UsageReconcile() {
       <section className="card" aria-labelledby="recon-how">
         <div className="card-head">
           <div>
-            <h2 className="card-title" id="recon-how">配额与耗时对得上吗</h2>
+            <h2 className="card-title" id="recon-how">{t("配额与耗时对得上吗")}</h2>
             <p className="card-desc">
-              每次拉到配额，网关就看已用量涨了多少，并把这段时间里请求的输出耗时、总耗时和 Token 记在一起。涨得越稳定地对应其中一项，说明 Quick 就是按它计量的。
-              只统计窗口内有请求、且已用量上涨的区间；窗口数不到 {d.min_windows} 的账号不参与比较。
+              {t("每次拉到配额，网关就看已用量涨了多少，并把这段时间里请求的输出耗时、总耗时和 Token 记在一起。涨得越稳定地对应其中一项，说明 Quick 就是按它计量的。")}{" "}
+              {t("只统计窗口内有请求、且已用量上涨的区间；窗口数不到 {min} 的账号不参与比较。", { min: d.min_windows })}
             </p>
           </div>
           <Segmented<Counter>
-            label="配额类型"
+            label={t("配额类型")}
             value={counter}
             onChange={setCounter}
             options={[{ value: "monthly", label: COUNTER_LABEL.monthly }, { value: "session", label: COUNTER_LABEL.session }]}
           />
         </div>
-        <section className="statstrip" aria-label={`${COUNTER_LABEL[counter]}汇总`} style={{ borderTop: "1px solid var(--border)" }}>
-          <Stat label="参与比较的账号" value={`${fmtNum(sum.enough)} / ${fmtNum(sum.accounts)}`} sub={`窗口 ≥ ${d.min_windows} 才算`} />
-          <Stat label="窗口 / 配额单位" value={`${fmtNum(sum.windows)} / ${fmtNum(sum.units)}`} sub={sum.outside_units > 0 ? `另有 ${fmtNum(sum.outside_units)} 单位不是经本网关用掉的` : "没有网关之外的用量"} />
-          <Stat label="输出秒 / 单位" value={fmtSec(sum.output_sec_per_unit)} sub={`合计输出 ${fmtMs(sum.output_sec * 1000)}`} />
+        <section className="statstrip" aria-label={t("{counter}汇总", { counter: COUNTER_LABEL[counter] })} style={{ borderTop: "1px solid var(--border)" }}>
+          <Stat label={t("参与比较的账号")} value={`${fmtNum(sum.enough)} / ${fmtNum(sum.accounts)}`} sub={t("窗口 ≥ {min} 才算", { min: d.min_windows })} />
+          <Stat label={t("窗口 / 配额单位")} value={`${fmtNum(sum.windows)} / ${fmtNum(sum.units)}`} sub={sum.outside_units > 0 ? t("另有 {n} 单位不是经本网关用掉的", { n: fmtNum(sum.outside_units) }) : t("没有网关之外的用量")} />
+          <Stat label={t("输出秒 / 单位")} value={fmtSec(sum.output_sec_per_unit)} sub={t("合计输出 {time}", { time: fmtMs(sum.output_sec * 1000) })} />
         </section>
         <Spreads sum={sum} />
       </section>
 
       <section className="card" aria-labelledby="recon-models">
         <div className="card-head">
-          <div><h2 className="card-title" id="recon-models">按模型</h2><p className="card-desc">只有一个模型的窗口才能算进来，所以模型之间的差别比账号之间的更能看出计量方式。</p></div>
+          <div><h2 className="card-title" id="recon-models">{t("按模型")}</h2><p className="card-desc">{t("只有一个模型的窗口才能算进来，所以模型之间的差别比账号之间的更能看出计量方式。")}</p></div>
         </div>
-        {d.models.length === 0 ? <Empty title="还没有只用了一个模型的窗口" /> : (
+        {d.models.length === 0 ? <Empty title={t("还没有只用了一个模型的窗口")} /> : (
           <div className="table-wrap">
             <table className="data">
               <thead>
                 <tr>
-                  <th>模型</th>
-                  <th className="num">账号</th>
-                  <th className="num">窗口</th>
-                  <th className="num">配额单位</th>
-                  <th className="num">输出秒 / 单位</th>
-                  <th className="num">耗时秒 / 单位</th>
+                  <th>{t("模型")}</th>
+                  <th className="num">{t("账号")}</th>
+                  <th className="num">{t("窗口")}</th>
+                  <th className="num">{t("配额单位")}</th>
+                  <th className="num">{t("输出秒 / 单位")}</th>
+                  <th className="num">{t("耗时秒 / 单位")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -281,38 +286,38 @@ export function UsageReconcile() {
 
       <section className="card" aria-labelledby="recon-accts">
         <div className="card-head">
-          <div><h2 className="card-title" id="recon-accts">按账号</h2><p className="card-desc">「对中位数」是这个账号每单位的输出秒数除以所有账号的中位数；明显偏离 1 的账号，可能走了不同的计费方式。</p></div>
+          <div><h2 className="card-title" id="recon-accts">{t("按账号")}</h2><p className="card-desc">{t("「对中位数」是这个账号每单位的输出秒数除以所有账号的中位数；明显偏离 1 的账号，可能走了不同的计费方式。")}</p></div>
         </div>
         <div className="toolbar">
-          <SearchInput value={text} onChange={(v) => { setText(v); setLimit(PAGE); }} placeholder="搜索邮箱、名称或账号 ID" label="搜索账号" />
+          <SearchInput value={text} onChange={(v) => { setText(v); setLimit(PAGE); }} placeholder={t("搜索邮箱、名称或账号 ID")} label={t("搜索账号")} />
           <Segmented<ReconSort>
-            label="排序"
+            label={t("排序")}
             value={sort}
             onChange={(v) => { setSort(v); setLimit(PAGE); }}
             options={[
-              { value: "units", label: "配额单位" },
-              { value: "ratio", label: "输出秒/单位", title: "每单位的输出秒数，高的在前" },
-              { value: "windows", label: "窗口数" },
-              { value: "outside", label: "网关外用量", title: "配额涨了但没有请求经过本网关的用量" },
+              { value: "units", label: t("配额单位") },
+              { value: "ratio", label: t("输出秒/单位"), title: t("每单位的输出秒数，高的在前") },
+              { value: "windows", label: t("窗口数") },
+              { value: "outside", label: t("网关外用量"), title: t("配额涨了但没有请求经过本网关的用量") },
             ]}
           />
-          <span className="toolbar-meta">{fmtNum(d.total)} 个账号</span>
+          <span className="toolbar-meta">{accountsLabel(d.total)}</span>
         </div>
         {d.accounts.length === 0 ? (
-          <Empty title={q ? "没有匹配的账号" : "还没有可比较的配额读数"}>{q ? "换个关键词试试。" : "账号拉取配额两次以上、且期间有请求，才会出现在这里。"}</Empty>
+          <Empty title={q ? t("没有匹配的账号") : t("还没有可比较的配额读数")}>{q ? t("换个关键词试试。") : t("账号拉取配额两次以上、且期间有请求，才会出现在这里。")}</Empty>
         ) : (
           <div className="table-wrap">
             <table className="data">
               <thead>
                 <tr>
-                  <th>账号</th>
-                  <th className="num">窗口</th>
-                  <th className="num">配额单位</th>
-                  <th className="num">输出秒 / 单位</th>
-                  <th className="num col-hide-md">耗时秒 / 单位</th>
-                  <th className="num col-hide-md">Token / 单位</th>
-                  <th className="num">对中位数</th>
-                  <th className="num col-hide-md" title="配额涨了，但期间没有请求经过本网关">网关外用量</th>
+                  <th>{t("账号")}</th>
+                  <th className="num">{t("窗口")}</th>
+                  <th className="num">{t("配额单位")}</th>
+                  <th className="num">{t("输出秒 / 单位")}</th>
+                  <th className="num col-hide-md">{t("耗时秒 / 单位")}</th>
+                  <th className="num col-hide-md">{t("Token / 单位")}</th>
+                  <th className="num">{t("对中位数")}</th>
+                  <th className="num col-hide-md" title={t("配额涨了，但期间没有请求经过本网关")}>{t("网关外用量")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -341,9 +346,9 @@ export function UsageReconcile() {
         )}
         {d.total > d.accounts.length && (
           <div className="row-between" style={{ padding: "10px 16px", borderTop: "1px solid var(--border)" }}>
-            <span className="t-caption">显示 {fmtNum(d.accounts.length)} / {fmtNum(d.total)} 个账号</span>
+            <span className="t-caption">{t("显示 {shown} / {total} 个账号", { shown: fmtNum(d.accounts.length), total: fmtNum(d.total) })}</span>
             <Button size="sm" variant="ghost" loading={res.loading} onClick={() => setLimit((n) => Math.min(n + 150, 500))} disabled={limit >= 500}>
-              {limit >= 500 ? "最多显示 500 个，请用搜索缩小范围" : "显示更多"}
+              {limit >= 500 ? t("最多显示 500 个，请用搜索缩小范围") : t("显示更多")}
             </Button>
           </div>
         )}
@@ -365,9 +370,9 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
 /** How tight each measure's per-unit ratio is across accounts; the tightest is the one the quota follows most closely. */
 function Spreads({ sum }: { sum: ReconcileSummary }) {
   const rows: { key: string; label: string; unit: string; s: Spread; digits: number }[] = [
-    { key: "output", label: "输出耗时", unit: "秒 / 单位", s: sum.output, digits: 2 },
-    { key: "latency", label: "总耗时", unit: "秒 / 单位", s: sum.latency, digits: 2 },
-    { key: "tokens", label: "Token", unit: "个 / 单位", s: sum.tokens, digits: 0 },
+    { key: "output", label: t("输出耗时"), unit: t("秒 / 单位"), s: sum.output, digits: 2 },
+    { key: "latency", label: t("总耗时"), unit: t("秒 / 单位"), s: sum.latency, digits: 2 },
+    { key: "tokens", label: "Token", unit: t("个 / 单位"), s: sum.tokens, digits: 0 },
   ];
   // Spread relative to the median, so seconds and tokens can be compared.
   const rel = (s: Spread) => (s.median > 0 ? (s.p75 - s.p25) / s.median : Infinity);
@@ -375,17 +380,17 @@ function Spreads({ sum }: { sum: ReconcileSummary }) {
   const tightest = comparable ? rows.reduce((a, b) => (rel(b.s) < rel(a.s) ? b : a)).key : "";
 
   if (!comparable) {
-    return <p className="field-hint" style={{ padding: "12px 16px", borderTop: "1px solid var(--border)" }}>至少要有 2 个账号的窗口数够了，才能比较哪一项最接近配额的计量。</p>;
+    return <p className="field-hint" style={{ padding: "12px 16px", borderTop: "1px solid var(--border)" }}>{t("至少要有 2 个账号的窗口数够了，才能比较哪一项最接近配额的计量。")}</p>;
   }
   return (
     <div className="table-wrap" style={{ borderTop: "1px solid var(--border)" }}>
       <table className="data">
         <thead>
           <tr>
-            <th>计量口径</th>
-            <th className="num">中位数</th>
-            <th className="num">中间一半账号的范围</th>
-            <th className="num" title="范围宽度除以中位数；越小，各账号之间越一致">离散度</th>
+            <th>{t("计量口径")}</th>
+            <th className="num">{t("中位数")}</th>
+            <th className="num">{t("中间一半账号的范围")}</th>
+            <th className="num" title={t("范围宽度除以中位数；越小，各账号之间越一致")}>{t("离散度")}</th>
             <th />
           </tr>
         </thead>
@@ -396,7 +401,7 @@ function Spreads({ sum }: { sum: ReconcileSummary }) {
               <td className="num mono">{r.s.median.toFixed(r.digits)}</td>
               <td className="num mono">{r.s.p25.toFixed(r.digits)} – {r.s.p75.toFixed(r.digits)}</td>
               <td className="num mono">{Math.round(rel(r.s) * 100)}%</td>
-              <td>{r.key === tightest && <Pill tone="ok" title="各账号的比值最一致，Quick 的计量最可能跟它走">最一致</Pill>}</td>
+              <td>{r.key === tightest && <Pill tone="ok" title={t("各账号的比值最一致，Quick 的计量最可能跟它走")}>{t("最一致")}</Pill>}</td>
             </tr>
           ))}
         </tbody>
@@ -406,7 +411,7 @@ function Spreads({ sum }: { sum: ReconcileSummary }) {
 }
 
 function Ratio({ k, min }: { k: ReconcileKind; min: number }) {
-  if (!k.enough || !k.ratio_to_median) return <span className="t-muted" title={`窗口 ${k.windows} / ${min}，还不够比较`}>样本不足</span>;
+  if (!k.enough || !k.ratio_to_median) return <span className="t-muted" title={t("窗口 {windows} / {min}，还不够比较", { windows: k.windows, min })}>{t("样本不足")}</span>;
   const off = k.ratio_to_median > 1.5 || k.ratio_to_median < 1 / 1.5;
   return <span className={`mono${off ? " t-warn" : ""}`}>×{k.ratio_to_median.toFixed(2)}</span>;
 }
@@ -418,13 +423,13 @@ function WindowRows({ account, kind }: { account: ReconcileAccountRow; kind: Rec
     <tr>
       <td colSpan={8} className="subcell">
         {models.length === 0 && recent.length === 0 ? (
-          <p className="field-hint" style={{ padding: "10px 16px" }}>这个账号还没有可展示的窗口。</p>
+          <p className="field-hint" style={{ padding: "10px 16px" }}>{t("这个账号还没有可展示的窗口。")}</p>
         ) : (
           <div className="subgrid">
             {models.length > 0 && (
-              <table className="data subtable" aria-label={`${rowName(account)} 各模型的窗口`}>
+              <table className="data subtable" aria-label={t("{name} 各模型的窗口", { name: rowName(account) })}>
                 <thead>
-                  <tr><th>只用一个模型的窗口</th><th className="num">窗口</th><th className="num">单位</th><th className="num">输出秒 / 单位</th></tr>
+                  <tr><th>{t("只用一个模型的窗口")}</th><th className="num">{t("窗口")}</th><th className="num">{t("单位")}</th><th className="num">{t("输出秒 / 单位")}</th></tr>
                 </thead>
                 <tbody>
                   {models.map((m) => (
@@ -439,9 +444,9 @@ function WindowRows({ account, kind }: { account: ReconcileAccountRow; kind: Rec
               </table>
             )}
             {recent.length > 0 && (
-              <table className="data subtable" aria-label={`${rowName(account)} 最近的窗口`}>
+              <table className="data subtable" aria-label={t("{name} 最近的窗口", { name: rowName(account) })}>
                 <thead>
-                  <tr><th>最近的窗口</th><th className="num">单位</th><th className="num">请求</th><th className="num">输出秒</th><th className="num col-hide-md">耗时秒</th><th className="col-hide-md">模型</th></tr>
+                  <tr><th>{t("最近的窗口")}</th><th className="num">{t("单位")}</th><th className="num">{t("请求")}</th><th className="num">{t("输出秒")}</th><th className="num col-hide-md">{t("耗时秒")}</th><th className="col-hide-md">{t("模型")}</th></tr>
                 </thead>
                 <tbody>
                   {[...recent].reverse().map((w) => (
@@ -451,7 +456,7 @@ function WindowRows({ account, kind }: { account: ReconcileAccountRow; kind: Rec
                       <td className="num mono">{fmtNum(w.requests)}</td>
                       <td className="num mono">{fmtSec(w.output_sec)}</td>
                       <td className="num mono col-hide-md">{fmtSec(w.latency_sec)}</td>
-                      <td className="mono col-hide-md">{w.model || <span className="t-muted">多个</span>}</td>
+                      <td className="mono col-hide-md">{w.model || <span className="t-muted">{t("多个")}</span>}</td>
                     </tr>
                   ))}
                 </tbody>

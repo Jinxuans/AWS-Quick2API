@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "./ui";
+import { t } from "../i18n";
 
 interface Props {
   children: ReactNode;
@@ -32,10 +33,10 @@ export class ErrorBoundary extends Component<Props, State> {
     return (
       <section className="card" role="alert">
         <div className="card-body stack">
-          <p><strong>该区块加载失败</strong>{this.props.title ? ` · ${this.props.title}` : ""}</p>
+          <p><strong>{t("该区块加载失败")}</strong>{this.props.title ? ` · ${this.props.title}` : ""}</p>
           <p className="cell-sub mono">{this.state.error.message || String(this.state.error)}</p>
           <div className="row-end">
-            <Button onClick={() => window.location.reload()}>重新加载</Button>
+            <Button onClick={() => window.location.reload()}>{t("重新加载")}</Button>
           </div>
         </div>
       </section>

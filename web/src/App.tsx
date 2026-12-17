@@ -8,6 +8,7 @@ import { Overview } from "./pages/Overview";
 import { Accounts } from "./pages/Accounts";
 import { Requests } from "./pages/Requests";
 import { Logs } from "./pages/Logs";
+import { t } from "./i18n";
 
 // The heavier pages load on first visit; the shell and the landing pages stay in the main bundle.
 const Keys = lazy(() => import("./pages/Keys").then((m) => ({ default: m.Keys })));
@@ -32,14 +33,14 @@ export function App() {
     <HashRouter>
       <Routes>
         <Route element={<Layout />}>
-          <Route index element={<ErrorBoundary title="概览"><Overview /></ErrorBoundary>} />
-          <Route path="accounts" element={<ErrorBoundary title="账号池"><Accounts /></ErrorBoundary>} />
+          <Route index element={<ErrorBoundary title={t("概览")}><Overview /></ErrorBoundary>} />
+          <Route path="accounts" element={<ErrorBoundary title={t("账号池")}><Accounts /></ErrorBoundary>} />
           <Route path="keys" element={<Page title="API Key"><Keys /></Page>} />
-          <Route path="requests" element={<ErrorBoundary title="请求记录"><Requests /></ErrorBoundary>} />
-          <Route path="usage" element={<Page title="用量统计"><Usage /></Page>} />
-          <Route path="logs" element={<ErrorBoundary title="运行日志"><Logs /></ErrorBoundary>} />
-          <Route path="playground" element={<Page title="调试"><Playground /></Page>} />
-          <Route path="settings" element={<Page title="设置"><Settings /></Page>} />
+          <Route path="requests" element={<ErrorBoundary title={t("请求记录")}><Requests /></ErrorBoundary>} />
+          <Route path="usage" element={<Page title={t("用量统计")}><Usage /></Page>} />
+          <Route path="logs" element={<ErrorBoundary title={t("运行日志")}><Logs /></ErrorBoundary>} />
+          <Route path="playground" element={<Page title={t("调试")}><Playground /></Page>} />
+          <Route path="settings" element={<Page title={t("设置")}><Settings /></Page>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

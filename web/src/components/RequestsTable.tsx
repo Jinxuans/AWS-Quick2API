@@ -1,5 +1,6 @@
 import type { RequestRecord, TokenCount } from "../types";
 import { fmtClock, fmtCompact, fmtElapsed, fmtLatency, fmtNum, sessionHue, shortAccountId } from "../format";
+import { t } from "../i18n";
 import { useRequestLink } from "../requestLink";
 import { Empty, Pill } from "./ui";
 
@@ -17,54 +18,62 @@ function SessionChip({ r, onSession }: { r: RequestRecord; onSession?: (id: stri
   const body = (
     <>
       {id.slice(-6)}
-      {r.session_new && <span className="sess-new">新</span>}
+      {r.session_new && <span className="sess-new">{t("新")}</span>}
     </>
   );
   if (!onSession) return <span className="sess-chip" style={style} title={id}>{body}</span>;
   return (
-    <button type="button" className="sess-chip sess-btn" style={style} title={"只看会话 " + id} onClick={(e) => { e.stopPropagation(); onSession(id); }}>
+    <button type="button" className="sess-chip sess-btn" style={style} title={t("只看会话 {id}", { id })} onClick={(e) => { e.stopPropagation(); onSession(id); }}>
       {body}
     </button>
   );
 }
 
-function breakdown(label: string, t: TokenCount, billed: boolean): string {
-  return `${label}${billed ? "（计费）" : ""}：输入 ${fmtNum(t.input_tokens)} · 缓存读 ${fmtNum(t.cache_read_tokens)} · 缓存写 ${fmtNum(t.cache_write_tokens)} · 输出 ${fmtNum(t.output_tokens)}`;
+function breakdown(kind: "upstream" | "local", tc: TokenCount, billed: boolean): string {
+  const v = { input: fmtNum(tc.input_tokens), read: fmtNum(tc.cache_read_tokens), write: fmtNum(tc.cache_write_tokens), output: fmtNum(tc.output_tokens) };
+  if (kind === "upstream") {
+    return billed
+      ? t("Quick 上游报告（计费）：输入 {input} · 缓存读 {read} · 缓存写 {write} · 输出 {output}", v)
+      : t("Quick 上游报告：输入 {input} · 缓存读 {read} · 缓存写 {write} · 输出 {output}", v);
+  }
+  return billed
+    ? t("本地计数（计费）：输入 {input} · 缓存读 {read} · 缓存写 {write} · 输出 {output}", v)
+    : t("本地计数：输入 {input} · 缓存读 {read} · 缓存写 {write} · 输出 {output}", v);
 }
 
-function TokensCell({ t }: { t: TokenCount }) {
+function TokensCell({ tc }: { tc: TokenCount }) {
   return (
     <>
-      {fmtCompact(t.total_tokens)}
-      {t.cache_read_tokens > 0 && <span className="cache-tok"> / {fmtCompact(t.cache_read_tokens)}</span>}
+      {fmtCompact(tc.total_tokens)}
+      {tc.cache_read_tokens > 0 && <span className="cache-tok"> / {fmtCompact(tc.cache_read_tokens)}</span>}
     </>
   );
 }
 
 function StatusCell({ r }: { r: RequestRecord }) {
-  if (r.status === "ok") return r.cached ? <Pill tone="info" title="回复缓存命中，未发给 Quick">缓存</Pill> : <Pill tone="ok">{r.http_status || 200}</Pill>;
+  if (r.status === "ok") return r.cached ? <Pill tone="info" title={t("回复缓存命中，未发给 Quick")}>{t("缓存")}</Pill> : <Pill tone="ok">{r.http_status || 200}</Pill>;
   return <Pill tone="err" title={r.status}>{r.http_status || r.status}</Pill>;
 }
 
 export function RequestsTable({ rows, limit, detailed, onSession }: { rows: RequestRecord[]; limit?: number; detailed?: boolean; onSession?: (id: string) => void }) {
   const link = useRequestLink();
   const list = limit ? rows.slice(0, limit) : rows;
-  if (list.length === 0) return <Empty title="没有请求记录" />;
+  if (list.length === 0) return <Empty title={t("没有请求记录")} />;
   return (
     <div className="table-wrap">
       <table className="data">
         <thead>
           <tr>
-            <th>时间</th>
-            <th>模型</th>
-            <th className="col-hide-sm">账号</th>
-            <th className="col-hide-md">会话</th>
-            <th className="num">{detailed ? "上游 Token / 缓存" : "Token / 缓存"}</th>
-            {detailed && <th className="num col-hide-sm" title="网关按客户端请求自己数的量，每个 Key 都记；标「计费」的请求按它计费">本地 Token / 缓存</th>}
-            <th className="num col-hide-sm">首字 / 总耗时</th>
-            {detailed && <th className="num col-hide-md">速度</th>}
-            {detailed && <th className="col-hide-md">标记</th>}
-            <th>状态</th>
+            <th>{t("时间")}</th>
+            <th>{t("模型")}</th>
+            <th className="col-hide-sm">{t("账号")}</th>
+            <th className="col-hide-md">{t("会话")}</th>
+            <th className="num">{detailed ? t("上游 Token / 缓存") : t("Token / 缓存")}</th>
+            {detailed && <th className="num col-hide-sm" title={t("网关按客户端请求自己数的量，每个 Key 都记；标「计费」的请求按它计费")}>{t("本地 Token / 缓存")}</th>}
+            <th className="num col-hide-sm">{t("首字 / 总耗时")}</th>
+            {detailed && <th className="num col-hide-md">{t("速度")}</th>}
+            {detailed && <th className="col-hide-md">{t("标记")}</th>}
+            <th>{t("请求状态")}</th>
           </tr>
         </thead>
         <tbody>
@@ -75,7 +84,7 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                 key={r.id + r.timestamp}
                 className={clickable ? "row-link" : ""}
                 tabIndex={clickable ? 0 : undefined}
-                title={clickable ? "查看请求详情" : undefined}
+                title={clickable ? t("查看请求详情") : undefined}
                 onClick={clickable ? () => link.open(r.id) : undefined}
                 onKeyDown={clickable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); link.open(r.id); } } : undefined}
               >
@@ -88,13 +97,13 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                 <td className="col-hide-md">
                   {r.session_id ? <SessionChip r={r} onSession={onSession} /> : "-"}
                 </td>
-                <td className="num mono" title={detailed ? breakdown("Quick 上游报告", r, !!r.local && !r.billed_local) : undefined}>
-                  <TokensCell t={r} />
+                <td className="num mono" title={detailed ? breakdown("upstream", r, !!r.local && !r.billed_local) : undefined}>
+                  <TokensCell tc={r} />
                 </td>
                 {detailed && (
-                  <td className="num mono col-hide-sm" title={r.local ? breakdown("本地计数", r.local, !!r.billed_local) : "没有本地计数：Quick 没报用量，或请求早于本地计数"}>
-                    {r.billed_local && <><span className="tag">计费</span> </>}
-                    {r.local ? <TokensCell t={r.local} /> : "-"}
+                  <td className="num mono col-hide-sm" title={r.local ? breakdown("local", r.local, !!r.billed_local) : t("没有本地计数：Quick 没报用量，或请求早于本地计数")}>
+                    {r.billed_local && <><span className="tag">{t("计费")}</span> </>}
+                    {r.local ? <TokensCell tc={r.local} /> : "-"}
                   </td>
                 )}
                 <td className="num mono col-hide-sm">{r.ttft_ms ? fmtLatency(r.ttft_ms) : "--"} / {fmtElapsed(r.latency_ms)}</td>
@@ -104,7 +113,7 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
                     <span className="tags">
                       {r.stream && <span className="tag">SSE</span>}
                       {(r.tool_calls ?? 0) > 0 && <span className="tag">tools:{r.tool_calls}</span>}
-                      {r.warm && <span className="tag" title="使用了提前拨好的备用连接">热连接</span>}
+                      {r.warm && <span className="tag" title={t("使用了提前拨好的备用连接")}>{t("热连接")}</span>}
                     </span>
                   </td>
                 )}

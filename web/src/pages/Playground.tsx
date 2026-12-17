@@ -3,6 +3,7 @@ import { api, errMessage } from "../api";
 import { useApp } from "../store";
 import { fmtLatency, fmtNum } from "../format";
 import { useRequestLink } from "../requestLink";
+import { t } from "../i18n";
 import { Button, Field } from "../components/ui";
 
 interface Usage { prompt_tokens: number; completion_tokens: number }
@@ -18,7 +19,7 @@ interface Outcome { id: string; text: string }
 
 /** Quick's thinking efforts, weakest first; a model runs those up to its max_reasoning_effort. */
 const EFFORTS = [
-  { value: "off", label: "关闭" },
+  { value: "off", label: t("关闭思考") },
   { value: "low", label: "low" },
   { value: "medium", label: "medium" },
   { value: "high", label: "high" },
@@ -53,7 +54,7 @@ export function Playground() {
         setModels(list);
         setModel((cur) => cur || list[0]?.id || "");
       },
-      (e) => toast("获取模型失败：" + errMessage(e), "err"),
+      (e) => toast(t("获取模型失败：{error}", { error: errMessage(e) }), "err"),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -69,7 +70,7 @@ export function Playground() {
 
   const send = async () => {
     if (!model || !user.trim()) {
-      toast("先选模型、填用户消息", "err");
+      toast(t("先选模型、填用户消息"), "err");
       return;
     }
     const messages = [...(system.trim() ? [{ role: "system", content: system.trim() }] : []), { role: "user", content: user }];
@@ -86,8 +87,8 @@ export function Playground() {
     let reqId = "";
     // Only text the model produced starts the first-token clock.
     const mark = () => { if (!first) first = performance.now(); };
-    const addText = (t: string) => { if (!t) return; mark(); setOut((o) => o + t); };
-    const addThink = (t: string) => { if (!t) return; mark(); setThinking((o) => o + t); };
+    const addText = (s: string) => { if (!s) return; mark(); setOut((o) => o + s); };
+    const addThink = (s: string) => { if (!s) return; mark(); setThinking((o) => o + s); };
     try {
       const resp = await fetch("/admin/playground/chat", {
         method: "POST",
@@ -128,7 +129,7 @@ export function Playground() {
               if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
               let ev: Reply;
               try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-              if (ev.error) throw new Error(ev.error.message || "上游错误");
+              if (ev.error) throw new Error(ev.error.message || t("上游错误"));
               if (ev.usage) usage = ev.usage;
               const choice = ev.choices?.[0];
               if (!choice) continue;
@@ -143,15 +144,15 @@ export function Playground() {
       }
     } catch (e) {
       const aborted = e instanceof DOMException && e.name === "AbortError";
-      setOut((o) => o + (o ? "\n\n" : "") + (aborted ? "[已停止]" : "[错误] " + errMessage(e)));
+      setOut((o) => o + (o ? "\n\n" : "") + (aborted ? t("[已停止]") : t("[错误] {error}", { error: errMessage(e) })));
       finish = finish || (aborted ? "stopped" : "error");
     } finally {
       const parts = [];
       // Without streaming the whole reply arrives at once: there is no first token to time.
-      if (stream) parts.push(`首字 ${first ? fmtLatency(first - started) : "--"}`);
-      parts.push(`总计 ${fmtLatency(performance.now() - started)}`);
-      if (finish) parts.push(`结束 ${finish}`);
-      if (usage) parts.push(`Token 入 ${fmtNum((usage as Usage).prompt_tokens)} / 出 ${fmtNum((usage as Usage).completion_tokens)}`);
+      if (stream) parts.push(t("首字 {time}", { time: first ? fmtLatency(first - started) : "--" }));
+      parts.push(t("总计 {time}", { time: fmtLatency(performance.now() - started) }));
+      if (finish) parts.push(t("结束 {reason}", { reason: finish }));
+      if (usage) parts.push(t("Token 入 {input} / 出 {output}", { input: fmtNum((usage as Usage).prompt_tokens), output: fmtNum((usage as Usage).completion_tokens) }));
       setOutcome({ id: reqId, text: parts.join(" · ") });
       setRunning(false);
       abort.current = null;
@@ -161,34 +162,34 @@ export function Playground() {
   return (
     <>
       <div className="page-head">
-        <p className="page-sub">用管理员会话直接发一轮对话，不需要推理 Key。请求会计入统计和日志。</p>
+        <p className="page-sub">{t("用管理员会话直接发一轮对话，不需要推理 Key。请求会计入统计和日志。")}</p>
       </div>
       <div className="split split-even pg-split">
         <section className="card">
-          <div className="card-head"><h2 className="card-title">请求</h2></div>
+          <div className="card-head"><h2 className="card-title">{t("请求")}</h2></div>
           <div className="card-body stack">
             <div className="form-row">
-              <Field label="模型" htmlFor="pg-model">
+              <Field label={t("模型")} htmlFor="pg-model">
                 <select id="pg-model" value={model} onChange={(e) => pickModel(e.target.value)} disabled={!models.length}>
-                  {!models.length && <option value="">没有可用的模型</option>}
+                  {!models.length && <option value="">{t("没有可用的模型")}</option>}
                   {models.map((m) => <option key={m.id} value={m.id}>{m.id}</option>)}
                 </select>
               </Field>
-              <Field label="思考强度" htmlFor="pg-effort">
+              <Field label={t("思考强度")} htmlFor="pg-effort">
                 <select id="pg-effort" value={effort} onChange={(e) => setEffort(e.target.value)}>
                   {efforts.map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
                 </select>
               </Field>
             </div>
-            <Field label="系统提示（可选）" htmlFor="pg-system"><textarea id="pg-system" rows={3} value={system} onChange={(e) => setSystem(e.target.value)} /></Field>
-            <Field label="用户消息" htmlFor="pg-user" hint="Ctrl + Enter 发送">
+            <Field label={t("系统提示（可选）")} htmlFor="pg-system"><textarea id="pg-system" rows={3} value={system} onChange={(e) => setSystem(e.target.value)} /></Field>
+            <Field label={t("用户消息")} htmlFor="pg-user" hint={t("Ctrl + Enter 发送")}>
               <textarea id="pg-user" rows={7} value={user} onChange={(e) => setUser(e.target.value)} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !running) void send(); }} />
             </Field>
             <div className="pg-actions">
-              <label className="check"><input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />流式输出</label>
+              <label className="check"><input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />{t("流式输出")}</label>
               <div className="btn-row">
-                <Button disabled={!running} icon="stop" onClick={() => abort.current?.abort()}>停止</Button>
-                <Button variant="primary" icon="send" loading={running} disabled={!model} aria-keyshortcuts="Control+Enter" onClick={() => void send()}>发送</Button>
+                <Button disabled={!running} icon="stop" onClick={() => abort.current?.abort()}>{t("停止")}</Button>
+                <Button variant="primary" icon="send" loading={running} disabled={!model} aria-keyshortcuts="Control+Enter" onClick={() => void send()}>{t("发送")}</Button>
               </div>
             </div>
           </div>
@@ -196,28 +197,28 @@ export function Playground() {
         <section className="card">
           <div className="card-head">
             <div>
-              <h2 className="card-title">回复</h2>
+              <h2 className="card-title">{t("回复")}</h2>
               <p className="card-desc mono">
                 {outcome ? (
                   <>
                     {outcome.id && (link.enabled
-                      ? <button type="button" className="req-link" title="打开这次请求的详情：哪个账号接的、各阶段耗时和记录的对话" onClick={() => link.open(outcome.id)}>{outcome.id}</button>
+                      ? <button type="button" className="req-link" title={t("打开这次请求的详情：哪个账号接的、各阶段耗时和记录的对话")} onClick={() => link.open(outcome.id)}>{outcome.id}</button>
                       : outcome.id)}
                     {outcome.id && " · "}
                     {outcome.text}
                   </>
-                ) : running ? "请求中…" : "还没有发送"}
+                ) : running ? t("请求中…") : t("还没有发送")}
               </p>
             </div>
           </div>
           <div className="card-body stack">
             {thinking && (
               <details className="think" open>
-                <summary>思考过程</summary>
+                <summary>{t("思考过程")}</summary>
                 <pre>{thinking}</pre>
               </details>
             )}
-            <pre className="reply" ref={outRef} aria-live="polite">{out || <span className="t-muted">回复会显示在这里。</span>}</pre>
+            <pre className="reply" ref={outRef} aria-live="polite">{out || <span className="t-muted">{t("回复会显示在这里。")}</span>}</pre>
           </div>
         </section>
       </div>

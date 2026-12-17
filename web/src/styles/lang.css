@@ -1,0 +1,18 @@
+/* Language picker (components/LangSwitch.tsx). */
+.lang-switch { display: inline-flex; border: 1px solid var(--border-2); border-radius: 8px; padding: 2px; background: var(--card); gap: 2px; }
+.lang-switch-btn { min-width: 32px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2, var(--text)); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.lang-switch-btn:hover { background: var(--hover); }
+.lang-switch-btn.active { background: var(--primary-8); color: var(--primary); }
+.lang-switch-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+@media (pointer: coarse) { .lang-switch-btn { min-height: 36px; } }
+
+/* Sidebar and sign-in: the picker sits beside the theme control and matches its size and look. */
+.sidebar-tools, .login-tools { display: flex; align-items: center; gap: 8px; }
+.sidebar-tools .theme-switch { flex: 1; min-width: 0; }
+.login-tools { position: absolute; top: 14px; right: 14px; }
+.login-tools .theme-switch button { flex: none; width: 32px; height: 32px; }
+.sidebar-tools .lang-switch, .login-tools .lang-switch { border: 0; border-radius: var(--radius); background: var(--muted-bg); }
+.sidebar-tools .lang-switch-btn { height: 28px; border: 1px solid transparent; }
+.login-tools .lang-switch-btn { height: 32px; border: 1px solid transparent; }
+.sidebar-tools .lang-switch-btn.active, .login-tools .lang-switch-btn.active { background: var(--card); color: var(--primary); border-color: var(--border); }
+@media (pointer: coarse) { .sidebar-tools .lang-switch-btn, .login-tools .lang-switch-btn { min-height: 0; } }

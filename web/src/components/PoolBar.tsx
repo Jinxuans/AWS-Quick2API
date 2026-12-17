@@ -1,5 +1,6 @@
 import type { AccountState, PoolSummary } from "../types";
 import { STATE_HINT, STATE_LABEL, STATE_ORDER, fmtNum } from "../format";
+import { t } from "../i18n";
 
 interface Props {
   summary: PoolSummary;
@@ -14,17 +15,28 @@ export function PoolBar({ summary, selected = [], onToggle, compact }: Props) {
   const total = summary.total || 1;
   const active = selected.length > 0;
   const items = STATE_ORDER.map((s) => ({ s, n: summary.states[s] ?? 0 }));
-  const label = (s: AccountState, n: number) => `${STATE_LABEL[s]}：${fmtNum(n)} 个（${((n / total) * 100).toFixed(n / total < 0.1 ? 1 : 0)}%）· ${STATE_HINT[s]}`;
+  const label = (s: AccountState, n: number) =>
+    t("{state}：{n} 个（{pct}%）· {hint}", {
+      state: STATE_LABEL[s],
+      n: fmtNum(n),
+      pct: ((n / total) * 100).toFixed(n / total < 0.1 ? 1 : 0),
+      hint: STATE_HINT[s],
+    });
   const available = summary.states.available ?? 0;
   const exhausted = summary.states.monthly_quota ?? 0;
+  // One sentence per language; the emphasised part is cut out at the "|" marker so word order stays translatable.
+  const lead = t("可用 {a}| / 共 {n}", { a: fmtNum(available), n: fmtNum(summary.total) }).split("|");
 
   return (
     <div className={`poolbar${compact ? " compact" : ""}`}>
       <p className="poolbar-headline">
-        <span className="poolbar-lead"><span className="poolbar-lead-n">可用 {fmtNum(available)}</span> / 共 {fmtNum(summary.total)}</span>
-        {exhausted > 0 && <span className="t-muted"> · {fmtNum(exhausted)} 已用完额度</span>}
+        <span className="poolbar-lead">
+          <span className="poolbar-lead-n">{lead[0]}</span>
+          {lead[1]}
+        </span>
+        {exhausted > 0 && <span className="t-muted"> · {t("{n} 已用完额度", { n: fmtNum(exhausted) })}</span>}
       </p>
-      <div className="poolbar-track" role="img" aria-label={items.filter((i) => i.n > 0).map((i) => `${STATE_LABEL[i.s]} ${i.n}`).join("，")}>
+      <div className="poolbar-track" role="img" aria-label={items.filter((i) => i.n > 0).map((i) => `${STATE_LABEL[i.s]} ${i.n}`).join(t("，"))}>
         {summary.total === 0 && <div className="poolbar-empty" />}
         {items
           .filter((i) => i.n > 0)

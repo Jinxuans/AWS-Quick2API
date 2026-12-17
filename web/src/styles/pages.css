@@ -87,6 +87,8 @@ button.legend-item:hover { background: var(--hover); }
 .toolbar .search { flex: 1 1 260px; max-width: 380px; }
 .toolbar .select.sm { width: auto; min-width: 120px; }
 .toolbar-meta { margin-left: auto; font-size: 12px; color: var(--text-3); }
+.toolbar > .segmented { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.toolbar > .segmented button { flex: none; white-space: nowrap; }
 
 /* Expandable rows: an account opens into its models or windows. */
 .expander { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 2px 4px 2px 0; border: 0; border-radius: var(--radius); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
@@ -204,7 +206,7 @@ table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 
 .req-summary dt { font-size: 12px; color: var(--text-3); }
 .req-summary dd { margin: 2px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .timeline { display: flex; flex-direction: column; margin-top: 8px; }
-.tl-row { display: grid; grid-template-columns: 72px 48px 1fr; gap: 10px; padding: 6px 0; font-size: 13px; align-items: baseline; border-bottom: 1px dashed var(--border); }
+.tl-row { display: grid; grid-template-columns: 72px 64px 1fr; gap: 10px; padding: 6px 0; font-size: 13px; align-items: baseline; border-bottom: 1px dashed var(--border); }
 .tl-time { color: var(--text-3); font-size: 12px; text-align: right; }
 .tl-type { font-weight: 600; font-size: 12px; color: var(--text-2); }
 .tl-type.ok { color: var(--success); }

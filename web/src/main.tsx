@@ -10,6 +10,7 @@ import "./styles/pages.css";
 import "./styles/keys.css";
 import "./styles/onboarding.css";
 import "./styles/accounts.css";
+import "./styles/lang.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
