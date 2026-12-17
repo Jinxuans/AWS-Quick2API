@@ -33,7 +33,7 @@
 - **Every request is traceable.** One JSONL log per conversation records routing, session reuse path, usage and latency. Optionally the conversation text and images are recorded and searchable in the console, and the request drawer shows which account served a request and how long each stage took.
 - **Updates without downtime.** One-click update from GitHub Releases with `SHA256SUMS` verification. On Linux / macOS the new process takes over from the old one, requests are not rejected, and the process ID stays the same.
 - **One file to run.** Static binaries for 6 platforms (Linux / macOS / Windows × amd64 / arm64) and Docker images for `linux/amd64` and `linux/arm64`. The console is compiled in; the first start needs no config file, and the admin password and API key are generated for you.
-- **A console included.** Pool status bar, first-run guide, an API Key page with ready-made Claude Code / Codex snippets, a request drawer, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
+- **A console included.** Pool status bar, first-run guide, a dedicated API Key page, a request drawer, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
 - **Conservative defaults.** Listens on loopback only; `/v1/*` is never open without a key; placeholder keys refuse to start.
 
 ## Works with
@@ -45,14 +45,14 @@
 | Cherry Studio, OpenAI SDKs, etc. | OpenAI Chat Completions: `http://127.0.0.1:18082/v1` | Enter the base URL and key in the client |
 | new-api, One API and similar gateways | Channel type OpenAI Compatible | See [gateways](docs/billing-and-gateways.md#接入-new-api-等聚合网关) (Chinese) |
 
-The console's API Key page also generates ready-made snippets for Claude Code, Codex CLI, OpenAI-compatible clients and CC Switch. Model IDs are three tiers: `quick-fast`, `quick-balanced`, `quick-smart`; reasoning effort is set with `reasoning_effort` or a model-name suffix, see [models](docs/models.md#支持的模型与推理控制) (Chinese).
+Model IDs are three tiers: `quick-fast`, `quick-balanced`, `quick-smart`; reasoning effort is set with `reasoning_effort` or a model-name suffix, see [models](docs/models.md#支持的模型与推理控制) (Chinese).
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/accounts.png" alt="Accounts: status bar, filters, quota meters and bulk actions"><br><sub><b>Accounts</b>: the status bar is segmented by real counts and filters the list; quota, cooldown countdowns and bulk actions are in the table.</sub></td>
-    <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key page: per-key limits, usage and client snippets"><br><sub><b>API keys</b>: one key per client, each with its own model, quota and IP limits, plus ready-made client config.</sub></td>
+    <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key page: base URL, per-key limits and usage"><br><sub><b>API keys</b>: one key per client, each with its own model, quota and IP limits, revocable at any time.</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/requests.png" alt="Requests: list and request detail drawer"><br><sub><b>Requests</b>: upstream and local token counts side by side; open a row for the processing steps, or search conversation text.</sub></td>

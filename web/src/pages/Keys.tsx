@@ -5,7 +5,6 @@ import { useApp, usePoll } from "../store";
 import { t } from "../i18n";
 import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
 import { Modal } from "../components/Modal";
-import { OnboardingSection } from "../components/Onboarding";
 import { BILLING_MODES, NewKeyDialog, rich, type KeyLimits, type KeyList } from "../components/KeyParts";
 import { Button, Empty, ErrorLine, Field, IconButton, Pill, copyText } from "../components/ui";
 
@@ -91,8 +90,8 @@ export function Keys() {
   // The list only carries masked keys; the full secret comes from an explicit copy request.
   const copyKey = async (id: string) => {
     try {
-      const full = await api<{ snippets: { openai: { api_key: string } } }>("/admin/onboarding", { body: { id } });
-      const ok = await copyText(full.snippets.openai.api_key);
+      const full = await api<{ key: string }>("/admin/keys/copy", { body: { id } });
+      const ok = await copyText(full.key);
       toast(ok ? t("已复制完整 Key") : t("剪贴板不可用，请手动复制"), ok ? "ok" : "err");
     } catch (e) {
       toast(t("复制失败：{error}", { error: errMessage(e) }), "err");
@@ -132,7 +131,7 @@ export function Keys() {
         </div>
         {list.keys.length === 0 ? (
           <Empty title={t("还没有 Key")}>
-            <p>{t("生成第一个 Key，再把它填进下面的客户端配置。")}</p>
+            <p>{t("生成第一个 Key，再把它填进你的客户端。")}</p>
             <div className="kp-empty-action"><Button variant="primary" icon="plus" disabled={locked} loading={busy} onClick={() => void create()}>{t("生成新 Key")}</Button></div>
           </Empty>
         ) : (
@@ -151,8 +150,6 @@ export function Keys() {
           </div>
         )}
       </section>
-
-      <OnboardingSection keys={list.keys} />
 
       <p className="field-hint">{rich(t("脚本调用 {path} 用的管理 Key 在 {link} 里。"), { path: <span className="mono">/admin/*</span>, link: <Link to="/settings">{t("设置")}</Link> })}</p>
 

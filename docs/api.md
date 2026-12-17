@@ -90,8 +90,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/auth/logout` | 退出登录并吊销当前会话 |
 | `GET /admin/auth/me` | 查询当前登录状态 |
 | `GET /admin/status` | 获取账号池实时状态与配额快照（附加 `?usage=1` 立即向远端拉取最新配额） |
-| `GET /admin/onboarding?key=<id>` | 客户端接入片段：基础地址、该 Key 的打码信息与可用模型，以及 Claude Code / Codex / OpenAI / CC Switch 的模板（Key 位置是占位符） |
-| `POST /admin/onboarding` | `{"id":"<key id>"}`，返回同一份片段但填入完整 Key 与 CC Switch 导入链接；仅在管理员点「复制」时调用 |
+| `POST /admin/keys/copy` | `{"id":"<key id>"}`，返回 `{"key":"…"}` 完整推理 Key；仅限控制台登录会话（管理 Key 会被拒绝），仅在点「复制」时调用 |
 | `GET /admin/info` | 控制台用的常量：版本、提交、`request_log`、`request_log_content`、`request_log_content_days`、是否管理员会话；不含账号列表，几乎没有开销 |
 | `GET /admin/accounts` | 账号列表，服务端筛选/排序/分页：`q`（邮箱、名称、ID、代理、区域、错误的子串）、`state`（逗号分隔：`available` `rate_limited` `session_quota` `monthly_quota` `subscription_expired` `auth` `disabled`）、`region`、`sort`（`email` `state` `monthly_percent` `session_percent` `cooldown` `access_expires` `preload_miss`）、`order`、`page`、`page_size`（默认 50，最大 500）。每项带派生的 `state`，不含租户、内置技能、设备记录（用 `/detail` 取）；同时返回全池 `summary` |
 | `GET /admin/accounts/detail?id=` | 单个账号的完整状态，含租户、内置技能、设备记录 |

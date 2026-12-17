@@ -33,7 +33,7 @@
 - **每次请求都查得到。** 每段对话一个 JSONL 日志，记录路由、复用路径、用量和延迟；可选记录对话正文与图片，在控制台里按内容搜索，打开请求详情看到它由哪个账号处理、每个阶段花了多久。
 - **更新不断线。** 控制台一键从 GitHub Release 更新并校验 `SHA256SUMS`；Linux / macOS 上新旧进程交接，更新期间不拒绝请求，进程号也不变。
 - **一个文件就能跑。** Linux / macOS / Windows × amd64 / arm64 共 6 个平台的静态二进制，另有 `linux/amd64`、`linux/arm64` 的 Docker 镜像；控制台编译进程序，首次启动不需要任何配置文件，管理密码和 API Key 自动生成。
-- **自带控制台。** 账号池状态条、首次使用引导、API Key 页（带 Claude Code / Codex 配置片段）、请求详情抽屉、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
+- **自带控制台。** 账号池状态条、首次使用引导、独立的 API Key 页、请求详情抽屉、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
 - **默认保守。** 只监听本机回环地址；`/v1/*` 永远不会在没有 Key 时开放；占位符 Key 直接拒绝启动。
 
 ## 和什么一起用
@@ -45,14 +45,14 @@
 | Cherry Studio、OpenAI SDK 等 | OpenAI Chat Completions：`http://127.0.0.1:18082/v1` | 在客户端填 Base URL 与 Key，示例见 [curl 与 Python 示例](docs/api.md#客户端调用示例) |
 | new-api、One API 等聚合网关 | 渠道类型 OpenAI Compatible | 建议设置见[接入聚合网关](docs/billing-and-gateways.md#接入-new-api-等聚合网关) |
 
-控制台的 API Key 页还会按 Claude Code、Codex CLI、OpenAI 兼容和 CC Switch 生成现成的配置片段。模型 ID 是三个档位：`quick-fast`、`quick-balanced`、`quick-smart`，思考强度可以用 `reasoning_effort` 或模型名后缀控制，详见[模型与推理控制](docs/models.md#支持的模型与推理控制)。
+模型 ID 是三个档位：`quick-fast`、`quick-balanced`、`quick-smart`，思考强度可以用 `reasoning_effort` 或模型名后缀控制，详见[模型与推理控制](docs/models.md#支持的模型与推理控制)。
 
 ## 界面一览
 
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/accounts.png" alt="账号池：状态条、筛选、配额进度与批量操作"><br><sub><b>账号池</b>：状态条按真实数量分段，点击筛选；配额、冷却倒计时、批量操作都在列表里。</sub></td>
-    <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key 页：每个 Key 的限制与用量，以及客户端配置片段"><br><sub><b>API Key</b>：每个客户端一个 Key，分别限制模型、额度与来源 IP，并给出现成的客户端配置。</sub></td>
+    <td width="50%"><img src="docs/screenshots/keys.png" alt="API Key 页：Base URL 与每个 Key 的限制和用量"><br><sub><b>API Key</b>：每个客户端一个 Key，分别限制模型、额度与来源 IP，随时吊销。</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/requests.png" alt="请求记录：列表与请求详情抽屉"><br><sub><b>请求记录</b>：上游 Token 与本地 Token 并列；点开一行看处理过程，也可搜索对话内容。</sub></td>

@@ -177,15 +177,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/v1/messages/count_tokens", s.withKeyAuth(s.handleCountTokens))
 	s.mux.HandleFunc("/v1/responses", s.withRequestLog(s.withKeyAuth(s.handleResponses)))
 	s.mux.HandleFunc("/v1/responses/", s.withKeyAuth(s.handleResponseItem))
-	// The masked view may be read with an admin API key; resolving a key for a
-	// copy may not, so the two methods carry different guards on one path.
-	s.mux.HandleFunc("/admin/onboarding", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			s.withAdminAuth(s.handleAdminOnboardingRead)(w, r)
-			return
-		}
-		s.withAdminSession(s.handleAdminOnboardingCopy)(w, r)
-	})
+	s.mux.HandleFunc("/admin/keys/copy", s.withAdminSession(s.handleAdminKeyCopy))
 	s.mux.HandleFunc("/admin/status", s.withAdminAuth(s.handleAdminStatus))
 	s.mux.HandleFunc("/admin/metrics", s.withAdminAuth(s.handleAdminMetrics))
 	s.mux.HandleFunc("/admin/metrics/reset", s.withAdminAuth(s.handleAdminMetricsReset))

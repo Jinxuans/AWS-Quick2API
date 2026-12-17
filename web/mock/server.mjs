@@ -391,23 +391,6 @@ function keyList() {
     return { id: k.id, masked: maskKey(k.full), limits: { ...(k.policy ? { policy: k.policy } : {}), usage: k.usage, ...(blocked ? { blocked } : {}) } };
   });
 }
-function onboardingFor(id, full) {
-  const k = apiKeys.find((x) => x.id === id) || apiKeys[0];
-  const key = full ? k.full : "{{API_KEY}}";
-  const base = "http://127.0.0.1:18082/v1";
-  return {
-    base_url: base,
-    key: { id: k.id, masked: maskKey(k.full) },
-    models: k.policy?.models?.length ? k.policy.models : ["quick-fast", "quick-balanced", "quick-smart"],
-    snippets: {
-      claude_code: { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18082", ANTHROPIC_AUTH_TOKEN: key, ANTHROPIC_MODEL: "quick-smart" }, settings_json: JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18082", ANTHROPIC_AUTH_TOKEN: key } }, null, 2) },
-      codex: { config_toml: `model = "quick-smart"\nmodel_provider = "quick2api"\n\n[model_providers.quick2api]\nname = "quick2api"\nbase_url = "${base}"\nexperimental_bearer_token = "${key}"\nwire_api = "responses"\n` },
-      openai: { base_url: base, model: "quick-smart", api_key: key },
-      ccswitch: { import_url: full ? `ccswitch://v1/import?resource=provider&app=claude&name=quick2api&endpoint=${encodeURIComponent(base)}&apiKey=${key}` : "" },
-    },
-  };
-}
-
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
@@ -581,9 +564,10 @@ const server = http.createServer(async (req, res) => {
     else if (b.action === "reset_usage") k.usage = { day_requests: 0, requests: 0, tokens: 0 };
     return json(res, 200, { status: "ok" });
   }
-  if (p === "/admin/onboarding") {
-    if (req.method === "POST") return json(res, 200, onboardingFor((await readBody(req)).id, true));
-    return json(res, 200, onboardingFor(url.searchParams.get("key") || "", false));
+  if (p === "/admin/keys/copy" && req.method === "POST") {
+    const b = await readBody(req);
+    const k = apiKeys.find((x) => x.id === b.id);
+    return k ? json(res, 200, { key: k.full }) : fail(res, 404, "key_not_found", "no such key");
   }
   if (/^\/admin\/keys\/[^/]+\/usage\.csv$/.test(p)) {
     res.writeHead(200, { "Content-Type": "text/csv" });
