@@ -117,8 +117,8 @@ func TestServerAuthModelsAndHealth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Data) != 3 || list.Data[0].ID != "quick-fast" || list.Data[1].ID != "quick-balanced" || list.Data[2].ID != "quick-smart" {
-		t.Fatalf("expected the 3 tier IDs, got %+v", list.Data)
+	if len(list.Data) != 3+len(models.DefaultRoutes()) || list.Data[0].ID != "quick-fast" || list.Data[1].ID != "quick-balanced" || list.Data[2].ID != "quick-smart" {
+		t.Fatalf("expected the 3 tier IDs plus the built-in routes, got %+v", list.Data)
 	}
 	if list.Data[0].ContextLength != models.Catalog[0].ContextWindow || list.Data[0].MaxOutputTokens != 64000 || !list.Data[0].SupportsToolCall {
 		t.Fatalf("expected rich model metadata, got %+v", list.Data[0])

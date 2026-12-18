@@ -230,6 +230,19 @@ const dict: Record<string, string> = {
   "有问题或建议？提一个 Issue": "Questions or suggestions? Open an issue",
   "这个版本不再自动弹出": "Don't show this automatically again for this version",
   "去 GitHub 点个 Star": "Star us on GitHub",
+  "模型名称映射": "Model name mapping",
+  "把客户端发来的模型名换成下面三档里的一档；三档本身（fast / balanced / smart）固定不能改，这里只决定哪些名字指向哪一档。每个名字也会同时列进 {endpoint}。": "Maps a model name a client sends onto one of the three tiers below; the tiers themselves (fast / balanced / smart) are fixed and cannot change. This only decides which names point to which tier. Each name is also listed on {endpoint}.",
+  "恢复出厂": "Restore defaults",
+  "新增一行": "Add a row",
+  "客户端发来的模型名": "Model name from the client",
+  "对应档位": "Tier",
+  "固定强度": "Pinned effort",
+  "没有任何规则：客户端只能用三档自己的 ID（quick-fast / quick-balanced / quick-smart）调用。": "No rules: clients can only call the three tiers by their own IDs (quick-fast / quick-balanced / quick-smart).",
+  "例如 claude-opus-4-5 或 gpt-5": "e.g. claude-opus-4-5 or gpt-5",
+  "不固定": "Unpinned",
+  "删除这一行": "Delete this row",
+  "已保存模型路由。": "Model routes saved.",
+  "保存模型路由失败：{error}": "Couldn't save model routes: {error}",
 };
 
 export default dict;

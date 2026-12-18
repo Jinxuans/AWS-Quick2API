@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"quick2api/internal/config"
+	"quick2api/internal/models"
 )
 
 // The console edits config.yaml, the only source of configuration: a change
@@ -193,12 +194,20 @@ func (s *Server) commitConfig(data []byte, write bool) (configChange, error) {
 func (s *Server) applyConfig(next config.Config) []string {
 	cur := s.conf()
 	changed := config.ChangedFields(*cur, next)
+	// model_routes is a []models.Route, excluded from the generic
+	// Fields()/ChangedFields() reflection (its own endpoint edits it, not
+	// the field-by-field editor), so its diff is checked by hand.
+	if !reflect.DeepEqual(cur.ModelRoutes, next.ModelRoutes) {
+		changed = append(changed, "model_routes")
+	}
 	if len(changed) == 0 {
 		return []string{}
 	}
 	s.cfg.Store(&next)
 	for _, key := range changed {
 		switch key {
+		case "model_routes":
+			models.SetRoutes(next.ModelRoutes)
 		case "debug":
 			s.manager.SetDebug(next.Debug)
 		case "max_concurrent_turns":
@@ -365,6 +374,7 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		},
 		"admin_api_keys": keyListView{Keys: keyViews(running.AdminAPIKeys), LockedBy: locked["admin_api_keys"]},
 		"admin_password": map[string]any{"locked_by": locked["admin_password"]},
+		"model_routes":   file.ModelRoutes,
 	}
 	if len(file.Retired) > 0 {
 		retired := make([]retiredView, 0, len(file.Retired))
@@ -586,6 +596,51 @@ func (s *Server) handleAdminConfigKeys(w http.ResponseWriter, r *http.Request) {
 		resp["id"] = keyID(created)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleAdminModelRoutes replaces the whole model_routes table: the console
+// edits the rows together, not one setting at a time, and a table is
+// validated as a whole (duplicate patterns, a route shadowing a tier ID
+// depend on every row, not just the one that changed).
+func (s *Server) handleAdminModelRoutes(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"routes":   s.conf().ModelRoutes,
+			"defaults": models.DefaultRoutes(),
+			"tiers":    models.Catalog,
+		})
+	case http.MethodPut:
+		s.putModelRoutes(w, r)
+	default:
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET and PUT are allowed.")
+	}
+}
+
+func (s *Server) putModelRoutes(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Hash   string         `json:"hash"`
+		Routes []models.Route `json:"routes"`
+	}
+	if err := decodeStrictJSON(r, 1<<20, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
+		return
+	}
+	if err := models.ValidateRoutes(req.Routes); err != nil {
+		writeConfigError(w, badConfig("%v", err))
+		return
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	change, err := s.editConfig(req.Hash, func([]byte) (map[string]any, error) {
+		return map[string]any{"model_routes": req.Routes}, nil
+	})
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
+	log.Printf("[admin] model_routes: %d routes saved", len(req.Routes))
+	writeJSON(w, http.StatusOK, change)
 }
 
 // handleAdminConfigPassword changes the admin password after checking the

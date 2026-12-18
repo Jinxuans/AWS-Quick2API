@@ -20,6 +20,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"quick2api/internal/models"
 	"quick2api/internal/netproxy"
 	"quick2api/internal/tempfiles"
 )
@@ -108,6 +109,17 @@ type Config struct {
 	// (Linux and macOS; other systems ignore it). On by default.
 	SeamlessUpdate bool `yaml:"seamless_update"`
 	Debug          bool `yaml:"debug"`
+	// ModelRoutes maps the model names a client may send onto the three
+	// fixed tiers (internal/models.Catalog), which this cannot add to or
+	// replace: each row names an exact pattern, the tier it resolves to, and
+	// an optional pinned thinking effort. A row's pattern is also the name
+	// it is advertised under on /v1/models. The console edits this through
+	// its own endpoint, not the generic settings field editor, so it
+	// carries no "yaml,omitempty" default-equality trick: Parse installs
+	// models.DefaultRoutes() when this is unset, so an existing config.yaml
+	// behaves exactly as before upgrading until an admin opens the editor
+	// and changes something.
+	ModelRoutes []models.Route `yaml:"model_routes"`
 
 	// The files and directories the gateway keeps in DataDir, set by Parse.
 	AccountsDir       string `yaml:"-"`
@@ -177,6 +189,7 @@ func Default() Config {
 		TrustedProxies:        []string{"127.0.0.1/32", "::1/128"},
 		ClientIPHeader:        DefaultClientIPHeader,
 		SeamlessUpdate:        true,
+		ModelRoutes:           models.DefaultRoutes(),
 	}
 }
 
@@ -298,6 +311,12 @@ func Parse(data []byte, name string) (Config, error) {
 	cfg.TLSKeyFile = strings.TrimSpace(cfg.TLSKeyFile)
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return cfg, errors.New("tls_cert_file and tls_key_file must both be set")
+	}
+	if cfg.ModelRoutes == nil {
+		cfg.ModelRoutes = models.DefaultRoutes()
+	}
+	if err := models.ValidateRoutes(cfg.ModelRoutes); err != nil {
+		return cfg, fmt.Errorf("model_routes: %w", err)
 	}
 	cfg.resolvePaths(name)
 	for _, use := range uses {

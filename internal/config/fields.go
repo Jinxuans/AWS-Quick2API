@@ -82,7 +82,10 @@ var fields = func() []Field {
 	for i := range t.NumField() {
 		f := t.Field(i)
 		key := strings.Split(f.Tag.Get("yaml"), ",")[0]
-		if key == "" || key == "-" {
+		// model_routes is a []models.Route, not a scalar or []string: it is
+		// edited through its own endpoint (config_admin.go), never through
+		// this reflection-based field editor, so it is not one of these Fields.
+		if key == "" || key == "-" || key == "model_routes" {
 			continue
 		}
 		kind := ""

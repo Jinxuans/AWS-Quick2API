@@ -64,16 +64,16 @@
 
 ### 思考强度
 
-优先级：**模型名里写死的 > 请求参数 > `off`**。超过档位上限的值降为上限，例如 `quick-balanced` 收到 `max` 按 `high` 发送。
+优先级：**路由自己钉的强度 > 请求参数 > `off`**。超过档位上限的值降为上限，例如 `quick-balanced` 收到 `max` 按 `high` 发送。
 
-1. **模型名写死**：括号后缀 `quick-smart(max)`，或连字符后缀 `-off` / `-none` / `-low` / `-minimal` / `-medium` / `-high` / `-thinking`（= `high`）/ `-max` / `-xhigh`（= `max`）。写死后客户端发来的思考强度一律忽略。
-2. **请求参数**（模型名没写死时生效）：
+1. **路由钉死**：控制台"模型名称映射"里每一行可以配一个固定强度，命中这一行时客户端发来的思考强度一律忽略，按这一行写的强度跑。
+2. **请求参数**（命中的路由没配固定强度时生效）：
    - OpenAI 风格：`reasoning_effort`（`none`/`off`、`minimal`/`low`、`medium`、`high`、`max`/`xhigh`）或 `reasoning: { "effort": "high" }`。
    - Anthropic / 兼容风格：`thinking: { "type": "enabled", "budget_tokens": 16384 }`（按预算映射：≤4096 `low`，≤16384 `medium`，≤32768 `high`，更大 `max`）。
 
 ### 其他可用的模型名
 
-- 旧 ID 仍可请求（不再出现在 `/v1/models`）：`quick-haiku-5.5` → `quick-fast`，`quick-sonnet-5.5` → `quick-balanced`，`quick-opus-5.5` → `quick-smart`；`quick-sonnet-5.5-thinking`、`quick-opus-5.5-thinking` 写死 `high`，`quick-opus-5.5-max` 写死 `max`。
-- `fast` / `balanced` / `smart`，以及 `quick/`、`amazon-quick/`、`[quick]-`、`[aws]-` 前缀。
-- 含 `haiku` / `sonnet` / `opus` 的名字（如 Anthropic 客户端发的 `claude-opus-4-5`）分别映射到 fast / balanced / smart。
+- 控制台"模型名称映射"里的客户端模型名，出厂自带 `claude-haiku-5.5` → `quick-fast`、`claude-sonnet-5.5` → `quick-balanced`、`claude-opus-5.5` → `quick-smart` 三行，会同时出现在 `/v1/models`；这张表可以增删改，不写代码，也可以给每一行单独配固定强度（见上面"思考强度"一节）。比如想让 `claude-opus-5.5-max` 永远跑 `max`，加一行映射到 `quick-smart`、强度填 `max` 即可，不用改代码。
+- `quick/`、`amazon-quick/`、`[quick]-`、`[aws]-` 前缀会被剥掉再匹配。
+- 含 `haiku` / `sonnet` / `opus` 的名字（如 Anthropic 客户端发的 `claude-opus-4-5`，或映射表被删掉后的 `claude-haiku-5.5`）分别落回 fast / balanced / smart 档位；含 `fable`（Claude Code 内部用于最高难度任务的模型名）落回 smart。这条回退不受映射表配置影响，删不掉。
 - 其他名字返回 400 `model_not_found`。

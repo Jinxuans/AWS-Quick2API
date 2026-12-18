@@ -223,6 +223,13 @@ table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 
 .key-limits { font-size: 12px; color: var(--text-3); }
 .key-limits.is-blocked { color: var(--danger); }
 .pass-form { max-width: 560px; }
+/* Pattern | tier | effort | delete; the head row mirrors it so labels line up. */
+.route-row, .route-head { display: grid; grid-template-columns: minmax(160px, 1.8fr) 140px 104px 32px; gap: 8px; align-items: center; }
+.route-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.route-row:last-child { border-bottom: 0; }
+.route-head { padding-bottom: 6px; font-size: 12px; color: var(--text-3); }
+.routes-savebar { padding-top: 0; }
+@media (max-width: 900px) { .route-row, .route-head { grid-template-columns: 1fr; } .route-head { display: none; } }
 
 /* ───── add account ───── */
 .login-progress { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-2); }

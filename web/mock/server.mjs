@@ -150,7 +150,7 @@ function metrics() {
     const errors = rnd() < 0.3 ? Math.floor(rnd() * 5) : 0;
     hourly.push({ hour_unix: t, label: String(d.getHours()).padStart(2, "0") + ":00", requests, errors, input_tokens: requests * 2400, cache_read_tokens: requests * 21000, cache_write_tokens: requests * 900, output_tokens: requests * 700 });
   }
-  const models = ["quick-smart(high)", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
+  const models = ["claude-opus-5.5", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
   const by_model = models.map((m, i) => {
     const requests = Math.floor(1800 / (i + 1) + rnd() * 100);
     return { model: m, requests, success: requests - i * 4, errors: i * 4, stream_requests: Math.floor(requests * 0.8), tool_call_requests: Math.floor(requests * 0.5), input_tokens: requests * 2300, output_tokens: requests * 650, cache_read_tokens: requests * 20000, cache_write_tokens: requests * 800, total_tokens: requests * 23750, cache_hit_rate_percent: 84.5 - i * 6, avg_latency_ms: 4200 + i * 900, cost_usd: 0, last_used_at: now() - i * 120 };
@@ -175,7 +175,7 @@ function metrics() {
 
 // What each account did with each model, and how the quota compares. Derived
 // from the account's position so the numbers hold still between polls.
-const USE_MODELS = ["quick-smart(high)", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
+const USE_MODELS = ["claude-opus-5.5", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
 
 function useStats(requests, errors, ttft, output) {
   const timed = Math.max(0, requests - errors);
@@ -408,6 +408,14 @@ const configFields = [
   { key: "user_locale", type: "string", value: "zh-CN", apply: "new_sessions", in_file: true, comment: "新会话使用的语言。" },
 ];
 
+const modelTiers = [{ id: "quick-fast" }, { id: "quick-balanced" }, { id: "quick-smart" }];
+const defaultModelRoutes = [
+  { pattern: "claude-haiku-5.5", tier: "quick-fast" },
+  { pattern: "claude-sonnet-5.5", tier: "quick-balanced" },
+  { pattern: "claude-opus-5.5", tier: "quick-smart" },
+];
+let modelRoutes = defaultModelRoutes.map((r) => ({ ...r }));
+
 // A cleanup the console started: it removes 40 records a second here, so the
 // drawer's progress can be seen without waiting for a real gateway.
 const outpostJobs = new Map();
@@ -473,7 +481,7 @@ const history = (() => {
     s = (s * 1664525 + 1013904223) >>> 0;
     return s / 2 ** 32;
   };
-  const models = ["quick-smart(high)", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
+  const models = ["claude-opus-5.5", "quick-fast", "quick-smart", "claude-sonnet-4-5"];
   const live = accounts.filter((a) => a.state === "available");
   const out = [];
   let ts = now() - 30;
@@ -500,7 +508,7 @@ for (const [pos, n] of [[3, 1], [18, 2]]) {
   const sess = "sess-" + String(n).repeat(6);
   const ts = history[pos - 1].timestamp - 20;
   const rec = {
-    id: `chatcmpl-int${n}`, timestamp: ts, model: n === 1 ? "quick-smart(high)" : "quick-fast", account_id: history[pos].account_id, stream: n === 1,
+    id: `chatcmpl-int${n}`, timestamp: ts, model: n === 1 ? "quick-smart" : "quick-fast", account_id: history[pos].account_id, stream: n === 1,
     status: "interrupted", http_status: 0, latency_ms: 41000 + n * 9000, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0,
     session_id: sess, session_new: false,
   };
@@ -555,7 +563,7 @@ function historyPage(sp) {
 const BOOT = Date.now();
 const FLIGHT = [
   { id: "chatcmpl-run-young", age: 5, model: "quick-fast", stream: true, session_id: "sess-aaaaaa", acct: 0, finishAfter: 20 },
-  { id: "chatcmpl-run-mid", age: 47, model: "quick-smart(high)", stream: true, session_id: "sess-bbbbbb", acct: 1 },
+  { id: "chatcmpl-run-mid", age: 47, model: "quick-smart", stream: true, session_id: "sess-bbbbbb", acct: 1 },
   { id: "chatcmpl-run-stuck", age: 190, model: "quick-smart", stream: false, session_id: "sess-cccccc", acct: 2 },
 ];
 let flightState = "normal";
@@ -756,7 +764,15 @@ const server = http.createServer(async (req, res) => {
   if (p === "/admin/logs/clear") return json(res, 200, { status: "ok" });
   if (p === "/admin/config") {
     if (req.method === "PUT") return json(res, 200, { status: "ok", applied: ["debug"], restart: [] });
-    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: keyList() }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {} });
+    return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: keyList() }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {}, model_routes: modelRoutes });
+  }
+  if (p === "/admin/config/model-routes") {
+    if (req.method === "PUT") {
+      const b = await readBody(req);
+      modelRoutes = (b.routes || []).map((r) => ({ ...r }));
+      return json(res, 200, { hash: "h" + Math.floor(Math.random() * 1e6), applied: ["model_routes"], restart: [] });
+    }
+    return json(res, 200, { routes: modelRoutes, defaults: defaultModelRoutes, tiers: modelTiers });
   }
   if (p === "/admin/config/keys" && req.method === "POST") {
     const b = await readBody(req);
@@ -821,8 +837,8 @@ const server = http.createServer(async (req, res) => {
     if (live === undefined) return fail(res, 404, "request_not_found", "Request not found in the log.");
     if (live) return json(res, 200, live);
     const t = Date.now();
-    return json(res, 200, { sid: "sess-aaaaaa", file: "2026-12-05/sess-aaaaaa.jsonl", req: id, session: { protocol: "openai", client: "claude-code/2.0" }, earlier_turns: 0, turns: [{ req: id, t, model: "quick-smart(high)", latency_ms: 6200, attempts: 1, status: "ok" }],
-      events: [{ type: "turn_start", t, model: "quick-smart(high)", mode: "smart", effort: "high", stream: true, msgs: 12, tools: 18 }, { type: "message", t: t + 1, role: "user", blocks: [{ type: "text", chars: 98 }] }, { type: "message", t: t + 6100, role: "assistant", blocks: [{ type: "text", chars: 100 }, { type: "tool_use", name: "Bash", id: "toolu_01", bytes: 40 }] }, { type: "attempt", t: t + 5, n: 1, account: accounts[0].id, path: "reuse", reason: "hit", warm: true }, { type: "attempt_end", t: t + 6000, n: 1, ok: true, frames: 14 }, { type: "turn_end", t: t + 6200, status: "ok", http: 200, latency_ms: 6200, ttft_ms: 1700, attempts: 1, stop: "stop", close: "pooled", usage: { input: 2400, cache_read: 21000, cache_write: 900, output: 700 }, served_model: "claude-sonnet-4-5" }] });
+    return json(res, 200, { sid: "sess-aaaaaa", file: "2026-12-05/sess-aaaaaa.jsonl", req: id, session: { protocol: "openai", client: "claude-code/2.0" }, earlier_turns: 0, turns: [{ req: id, t, model: "quick-smart", latency_ms: 6200, attempts: 1, status: "ok" }],
+      events: [{ type: "turn_start", t, model: "quick-smart", mode: "smart", effort: "high", stream: true, msgs: 12, tools: 18 }, { type: "message", t: t + 1, role: "user", blocks: [{ type: "text", chars: 98 }] }, { type: "message", t: t + 6100, role: "assistant", blocks: [{ type: "text", chars: 100 }, { type: "tool_use", name: "Bash", id: "toolu_01", bytes: 40 }] }, { type: "attempt", t: t + 5, n: 1, account: accounts[0].id, path: "reuse", reason: "hit", warm: true }, { type: "attempt_end", t: t + 6000, n: 1, ok: true, frames: 14 }, { type: "turn_end", t: t + 6200, status: "ok", http: 200, latency_ms: 6200, ttft_ms: 1700, attempts: 1, stop: "stop", close: "pooled", usage: { input: 2400, cache_read: 21000, cache_write: 900, output: 700 }, served_model: "claude-sonnet-4-5" }] });
   }
   if (p === "/admin/requests/search") {
     const q = (url.searchParams.get('q') || '').trim();

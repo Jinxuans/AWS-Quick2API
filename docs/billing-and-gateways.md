@@ -14,7 +14,7 @@
 - **渠道类型**：OpenAI Compatible
 - **Base URL**：`http://127.0.0.1:18082/v1`（若聚合网关运行在 Docker 容器内，可在 `listen_addrs` 中增加宿主机在 docker 默认网桥 `docker0` 上的地址如 `172.17.0.1:18082`，或直接填公网 HTTPS 地址；这与 `compose.yaml` 里本服务自己的网段无关，网关在自己的 compose 网络里时用 `docker network inspect <网络名>` 查到的网关地址）
 - **API Key**：网关的推理 Key（`data/api_key.txt` 里自动生成的值，或 `api_keys` 中配置的值）
-- **模型列表**：可直接拉取 `/v1/models`，或按需映射 `quick-fast`、`quick-balanced`、`quick-smart`，以及带思考强度后缀的名字（如 `quick-smart(max)`，见[「思考强度」](models.md#思考强度)）
+- **模型列表**：可直接拉取 `/v1/models`，或按需映射 `quick-fast`、`quick-balanced`、`quick-smart`；想让某个名字固定跑某个思考强度，在控制台"模型名称映射"里给对应行配一个固定强度即可（见[「思考强度」](models.md#思考强度)）
 
 > 响应里的 `model` 是上游实际模型（如 `us.anthropic.claude-opus-5-5`），不是请求的 `quick-smart`。若聚合网关按响应的 `model` 计费或做模型映射，需要为这些名字配置对应规则，或改用请求的模型名计费。
 

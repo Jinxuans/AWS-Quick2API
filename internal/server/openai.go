@@ -145,6 +145,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		OnSent:      s.prom.countAlert,
 	})
 	s.cfg.Store(&cfg)
+	models.SetRoutes(cfg.ModelRoutes)
 	s.replies.SetConfig(replyCacheConfig)
 	s.update.restart = make(chan struct{})
 	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
@@ -227,6 +228,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/config/retired", s.withAdminAuth(s.handleAdminConfigRetired))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
 	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
+	s.mux.HandleFunc("/admin/config/model-routes", s.withAdminSession(s.handleAdminModelRoutes))
 	s.mux.HandleFunc("/admin/keys/", s.withAdminAuth(s.handleAdminKeyUsageCSV))
 	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))
 	return s
@@ -794,6 +796,31 @@ func anthropicDisplayName(id string) string {
 	return "Quick " + strings.ToUpper(rest[:1]) + rest[1:]
 }
 
+// listedRouteEntries is every model_routes row's own entry on /v1/models,
+// besides the three tiers which are always listed: a route both resolves a
+// name a client sends and advertises it. A route not naming a valid tier
+// (stale state between an edit and its validation) is skipped rather than
+// shown broken; duplicate IDs collapse to the first.
+func listedRouteEntries(created int64) []map[string]any {
+	seen := map[string]bool{}
+	var out []map[string]any
+	for _, route := range models.Routes() {
+		id := strings.TrimSpace(route.Pattern)
+		if id == "" || seen[id] {
+			continue
+		}
+		spec, ok := models.LookupCatalog(route.Tier)
+		if !ok {
+			continue
+		}
+		seen[id] = true
+		entry := modelCatalogEntry(spec, created)
+		entry["id"] = id
+		out = append(out, entry)
+	}
+	return out
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET is allowed.")
@@ -804,6 +831,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	for _, m := range models.Catalog {
 		data = append(data, modelCatalogEntry(m, now))
 	}
+	data = append(data, listedRouteEntries(now)...)
 	data = s.filterModels(r, data)
 	if anthropicModels(r) {
 		writeAnthropicModelList(w, data)

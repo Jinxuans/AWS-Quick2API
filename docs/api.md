@@ -16,7 +16,8 @@ curl -N http://127.0.0.1:18082/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "quick-smart(high)",
+    "model": "quick-smart",
+    "reasoning_effort": "high",
     "stream": true,
     "stream_options": {"include_usage": true},
     "messages": [

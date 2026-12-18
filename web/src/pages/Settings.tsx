@@ -4,7 +4,7 @@ import { useApp, usePoll } from "../store";
 import { t, locale } from "../i18n";
 import { fmtFullDateTime } from "../format";
 import { Icon } from "../components/Icon";
-import { Button, ErrorLine, Field, Pill, SearchInput } from "../components/ui";
+import { Button, ErrorLine, Field, IconButton, Pill, SearchInput } from "../components/ui";
 import { BILLING_MODES, NewKeyDialog, rich, type KeyList } from "../components/KeyParts";
 import { AboutModal, useAboutModal } from "../components/AboutModal";
 import type { UpdateInfo } from "../types";
@@ -21,6 +21,8 @@ interface ConfigField {
   in_file?: boolean;
   comment?: string;
 }
+/** One model_routes row: maps a model name a client may send onto a fixed tier; the same name is also how it is listed on /v1/models. */
+interface ModelRoute { pattern: string; tier: string; effort?: string }
 interface ConfigView {
   path: string;
   hash: string;
@@ -29,6 +31,7 @@ interface ConfigView {
   retired?: RetiredKey[];
   admin_api_keys: KeyList;
   admin_password?: { locked_by?: string };
+  model_routes: ModelRoute[];
 }
 /** A retired key config.yaml still sets, or a retired environment variable still set (env). */
 interface RetiredKey { key: string; note: string; env?: boolean }
@@ -182,6 +185,8 @@ export function Settings() {
         </div>
       </section>
 
+      <ModelRoutesCard view={view} onDone={() => cfg.reload()} onError={onError} />
+
       <KeyCard title={t("管理 API Key")} desc={rich(t("脚本调用 {admin}，不能访问 {v1}。推理 Key 在「API Key」页。"), { admin: <span className="mono">/admin/*</span>, v1: <span className="mono">/v1/*</span> })} list={view.admin_api_keys}
         onCreate={() => void keyAction("create")} onRevoke={(id) => void keyAction("revoke", id)} />
 
@@ -283,6 +288,103 @@ function ConfigControl({ f, value, onChange }: { f: ConfigField; value: unknown;
       }
       return <input className="input sm mono-input" name={label} aria-label={label} disabled={disabled} value={String(value ?? "")} placeholder={EMPTY_MEANS[f.key]} onChange={(e) => onChange(e.target.value)} />;
   }
+}
+
+/* ───────── model routes ───────── */
+
+/** The pinned thinking_effort a route may carry; "" leaves it unpinned. */
+const ROUTE_EFFORTS = ["", "off", "low", "medium", "high", "max"] as const;
+
+function ModelRoutesCard({ view, onDone, onError }: {
+  view: ConfigView; onDone: () => void; onError: (e: unknown, failed: (error: string) => string) => Promise<void>;
+}) {
+  const { toast } = useApp();
+  const [rows, setRows] = useState<ModelRoute[]>(view.model_routes);
+  const [tiers, setTiers] = useState<string[]>([]);
+  const [defaults, setDefaults] = useState<ModelRoute[] | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => setRows(view.model_routes), [view.model_routes]);
+  useEffect(() => {
+    void api<{ tiers: { id: string }[]; defaults: ModelRoute[] }>("/admin/config/model-routes")
+      .then((r) => { setTiers(r.tiers.map((x) => x.id)); setDefaults(r.defaults); })
+      .catch(() => {});
+  }, []);
+
+  const dirty = JSON.stringify(rows) !== JSON.stringify(view.model_routes);
+  const tierOptions = tiers.length ? tiers : Array.from(new Set(rows.map((r) => r.tier)));
+
+  const update = (i: number, patch: Partial<ModelRoute>) =>
+    setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
+  const remove = (i: number) => setRows((rs) => rs.filter((_, idx) => idx !== i));
+  const add = () => setRows((rs) => [...rs, { pattern: "", tier: tierOptions[0] ?? "quick-fast" }]);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api<ConfigResult>("/admin/config/model-routes", { method: "PUT", body: { hash: view.hash, routes: rows } });
+      toast(t("已保存模型路由。"));
+      onDone();
+    } catch (e) {
+      await onError(e, (error) => t("保存模型路由失败：{error}", { error }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="card" aria-labelledby="routes-title">
+      <div className="card-head">
+        <div>
+          <h2 className="card-title" id="routes-title">{t("模型名称映射")}</h2>
+          <p className="card-desc">
+            {rich(t("把客户端发来的模型名换成下面三档里的一档；三档本身（fast / balanced / smart）固定不能改，这里只决定哪些名字指向哪一档。每个名字也会同时列进 {endpoint}。"), { endpoint: <span className="mono">/v1/models</span> })}
+          </p>
+        </div>
+        <div className="btn-row">
+          {defaults && <Button size="sm" variant="ghost" onClick={() => setRows(defaults)}>{t("恢复出厂")}</Button>}
+          <Button size="sm" icon="plus" onClick={add}>{t("新增一行")}</Button>
+        </div>
+      </div>
+      <div className="card-body">
+        <div className="route-head">
+          <span>{t("客户端发来的模型名")}</span>
+          <span>{t("对应档位")}</span>
+          <span>{t("固定强度")}</span>
+          <span />
+        </div>
+        {rows.length === 0 && (
+          <p className="field-hint">{t("没有任何规则：客户端只能用三档自己的 ID（quick-fast / quick-balanced / quick-smart）调用。")}</p>
+        )}
+        {rows.map((r, i) => (
+          <div className="route-row" key={i}>
+            <input
+              className="input sm mono-input"
+              value={r.pattern}
+              placeholder={t("例如 claude-opus-4-5 或 gpt-5")}
+              aria-label={t("客户端发来的模型名")}
+              onChange={(e) => update(i, { pattern: e.target.value })}
+            />
+            <select className="select sm" aria-label={t("对应档位")} value={r.tier} onChange={(e) => update(i, { tier: e.target.value })}>
+              {(tierOptions.includes(r.tier) ? tierOptions : [r.tier, ...tierOptions]).map((id) => <option key={id} value={id}>{id}</option>)}
+            </select>
+            <select className="select sm" aria-label={t("固定强度")} value={r.effort ?? ""} onChange={(e) => update(i, { effort: e.target.value || undefined })}>
+              {ROUTE_EFFORTS.map((eff) => <option key={eff} value={eff}>{eff || t("不固定")}</option>)}
+            </select>
+            <IconButton icon="trash" label={t("删除这一行")} onClick={() => remove(i)} />
+          </div>
+        ))}
+      </div>
+      {dirty && (
+        <div className="card-body routes-savebar">
+          <div className="btn-row" style={{ justifyContent: "flex-end" }}>
+            <Button size="sm" variant="ghost" onClick={() => setRows(view.model_routes)}>{t("放弃")}</Button>
+            <Button size="sm" variant="primary" loading={saving} onClick={() => void save()}>{t("保存")}</Button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 /* ───────── admin keys ───────── */

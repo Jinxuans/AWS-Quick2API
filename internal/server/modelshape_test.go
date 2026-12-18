@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"quick2api/internal/apikeys"
+	"quick2api/internal/models"
 )
 
 // anthropicModelList decodes GET /v1/models in Anthropic's shape.
@@ -36,8 +37,9 @@ func TestModelListShapes(t *testing.T) {
 	if err := json.Unmarshal(anthropic.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Data) != 3 {
-		t.Fatalf("anthropic listing has %d models: %s", len(list.Data), anthropic.Body.String())
+	wantCount := 3 + len(models.DefaultRoutes())
+	if len(list.Data) != wantCount {
+		t.Fatalf("anthropic listing has %d models, want %d: %s", len(list.Data), wantCount, anthropic.Body.String())
 	}
 	for _, m := range list.Data {
 		if m.Type != "model" || m.ID == "" || m.DisplayName == "" {
@@ -64,7 +66,7 @@ func TestModelListShapes(t *testing.T) {
 	if err := json.Unmarshal(openai.Body.Bytes(), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.Object != "list" || len(legacy.Data) != 3 || legacy.Data[0]["object"] != "model" || legacy.HasMore != nil {
+	if legacy.Object != "list" || len(legacy.Data) != 3+len(models.DefaultRoutes()) || legacy.Data[0]["object"] != "model" || legacy.HasMore != nil {
 		t.Fatalf("openai listing = %s", openai.Body.String())
 	}
 	if _, ok := legacy.Data[0]["display_name"]; ok {

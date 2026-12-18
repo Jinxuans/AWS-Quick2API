@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"quick2api/internal/models"
 )
 
 // SetFields returns src with the given top-level keys set, rewriting only the
@@ -216,6 +218,10 @@ func renderField(key string, value any) ([]string, error) {
 	switch v := value.(type) {
 	case int, bool, string:
 	case []string:
+		if len(v) == 0 {
+			return []string{key + ": []"}, nil
+		}
+	case []models.Route:
 		if len(v) == 0 {
 			return []string{key + ": []"}, nil
 		}
