@@ -8,10 +8,7 @@
 ![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows%20%7C%20docker-blue)
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-    <img src="docs/screenshots/overview-light.png" alt="quick2api console overview: pool status bar, quota, 24-hour traffic and recent requests" width="860">
-  </picture>
+  <img src="docs/screenshots/hero.png" alt="quick2api console overview: pool status bar, quota, quota runway, 24-hour traffic and model mix" width="860">
 </p>
 
 > [!IMPORTANT]
