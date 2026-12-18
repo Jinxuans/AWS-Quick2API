@@ -350,6 +350,9 @@ type accountRuntime struct {
 	// turns counts completed turns since quota was last recorded, so busy
 	// accounts are re-measured sooner than idle ones.
 	turns int
+	// activeAt is when the account last ran an attempt (NoteQuotaActivity);
+	// it is not persisted.
+	activeAt time.Time
 	// failures is a decaying count of attempts that failed on the account's
 	// connection, as of failedAt.
 	failures float64
@@ -1202,6 +1205,21 @@ func (s *Store) NotePreload(id string, confirmed bool) {
 	rt.dirty = true
 }
 
+// quotaSettle is how long after an account's last attempt its quota reading
+// is complete: Quick posts use minutes late and in batches (a probe saw the
+// monthly reading go 2, then 10, then 13 within ten minutes of the traffic).
+const quotaSettle = 10 * time.Minute
+
+// NoteQuotaActivity records that an attempt ran on the account, so its quota
+// is read again once Quick has posted what the attempt used.
+func (s *Store) NoteQuotaActivity(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rt, ok := s.runtime[id]; ok {
+		rt.activeAt = time.Now()
+	}
+}
+
 // monthlyReread is how often a monthly-exhausted account is re-read while its
 // reset time is still in the future: enough to notice an early reset, rare
 // enough not to waste reads on a pool that cannot serve until the new month.
@@ -1213,7 +1231,10 @@ const monthlyReread = 6 * time.Hour
 // the future is read at most once every monthlyReread; one whose reset has
 // passed (the reading predates it) is read at once. A session window whose
 // reset has passed is likewise read at once rather than on the periodic
-// timer. Never-measured accounts come first, then the oldest readings.
+// timer. An account is also due once quotaSettle has passed since its last
+// attempt, unless it was read after that: a reading taken during a burst,
+// which the turn count asks for, misses what Quick posts late. Never-measured
+// accounts come first, then the oldest readings.
 func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []string {
 	type due struct {
 		id      string
@@ -1246,7 +1267,9 @@ func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []st
 			list = append(list, due{id: a.ID, updated: updated})
 			continue
 		}
-		if updated == 0 || age >= maxAge || (maxTurns > 0 && rt.turns >= maxTurns) {
+		settled := !rt.activeAt.IsZero() && now.Sub(rt.activeAt) >= quotaSettle &&
+			updated < rt.activeAt.Add(quotaSettle).Unix()
+		if updated == 0 || age >= maxAge || (maxTurns > 0 && rt.turns >= maxTurns) || settled {
 			list = append(list, due{id: a.ID, updated: updated})
 		}
 	}

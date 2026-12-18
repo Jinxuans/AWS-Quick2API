@@ -38,6 +38,25 @@ func TestQuotaDueOrderAndResetReads(t *testing.T) {
 	}
 }
 
+// A reading taken during a burst misses the use Quick posts late, so the
+// account is read once more after quotaSettle, and only once.
+func TestQuotaDueReadsAgainOnceTheBurstSettles(t *testing.T) {
+	store := newPickStore(t, "busy")
+	now := time.Now()
+	store.NoteQuotaActivity("busy")
+	store.UpdateQuota("busy", &QuotaInfo{MonthlyPercent: 10, UpdatedAt: now.Unix()})
+	if due := store.QuotaDue(now.Add(5*time.Minute), time.Hour, 0); len(due) != 0 {
+		t.Fatalf("due = %v: the burst has not settled yet", due)
+	}
+	settled := now.Add(quotaSettle + time.Second)
+	if due := store.QuotaDue(settled, time.Hour, 0); !slices.Equal(due, []string{"busy"}) {
+		t.Fatalf("due = %v, want the account read once its late use is posted", due)
+	}
+	store.UpdateQuota("busy", &QuotaInfo{MonthlyPercent: 12, UpdatedAt: settled.Unix()})
+	if due := store.QuotaDue(settled.Add(time.Minute), time.Hour, 0); len(due) != 0 {
+		t.Fatalf("due = %v: the settled reading is taken, nothing more to wait for", due)
+	}
+}
 // An exhausted monthly account is read at most every six hours while the
 // reset is in the future, even when it is far past the refresh interval.
 func TestQuotaDueMonthlyExhaustedReread(t *testing.T) {
