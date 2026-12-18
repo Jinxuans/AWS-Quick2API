@@ -283,8 +283,18 @@ func (h *harness) waitMasterLog(substr string, count int) {
 	h.t.Fatalf("master log never had %d x %q:\n%s\nevents:\n%s", count, substr, h.read("master.log"), h.read("events.log"))
 }
 
+// usr2 asks the master for a handoff. A worker logs "serving" as it tells the
+// master, so the master may not know yet: wait until it has logged every
+// serving worker the events show, or the signal finds no worker serving.
 func (h *harness) usr2() {
 	h.t.Helper()
+	serving := 0
+	for _, l := range h.events() {
+		if strings.HasSuffix(l, " serving") {
+			serving++
+		}
+	}
+	h.waitMasterLog(" is serving", serving)
 	if err := h.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
 		h.t.Fatal(err)
 	}

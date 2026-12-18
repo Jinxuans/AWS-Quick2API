@@ -631,6 +631,7 @@ func (m *master) onServing(w *proc) {
 		m.maybeReexec()
 	case m.h == nil && w == m.cur && w.state == wTaking:
 		w.state = wServing
+		m.logf("worker %d is serving", w.pid)
 	default:
 		m.logf("worker %d sent SERVING out of turn", w.pid)
 	}
