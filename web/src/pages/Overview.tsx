@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api";
 import { usePoll, useApp } from "../store";
-import type { AccountState, Metrics, StatusInfo } from "../types";
-import { fmtCompact, fmtDateTime, fmtDuration, fmtFullDateTime, fmtLatency, fmtNum, pct } from "../format";
+import type { AccountState, Metrics, ServedAccountModel, ServedMode, StatusInfo } from "../types";
+import { fmtCompact, fmtDateTime, fmtDuration, fmtFullDateTime, fmtLatency, fmtNum, pct, shortAccountId } from "../format";
 import { Alerts } from "../components/Alerts";
 import { PoolBar } from "../components/PoolBar";
 import { HourlyChart } from "../components/HourlyChart";
@@ -217,7 +217,7 @@ export function Overview() {
         <div className="card-head">
           <div>
             <h2 className="card-title" id="served-title">{t("实际服务模型")}</h2>
-            <p className="card-desc">{t("近 24 小时各档位实际由哪个模型服务 · 与多数不一致的账号排在最前")}</p>
+            <p className="card-desc">{t("近 24 小时各档位实际由哪个模型服务 · 最近上报与多数不一致的账号可展开查看")}</p>
           </div>
         </div>
         <div className="card-body">
@@ -226,27 +226,7 @@ export function Overview() {
           ) : servedModes.length === 0 ? (
             <Empty title={t("还没有模型报告")}>{rich(t("请求完成后 Quick 会报告实际服务的模型；可以先去 {page} 发一条消息。"), { page: <Link className="link" to="/playground">{t("调试页")}</Link> })}</Empty>
           ) : (
-            <div className="table-wrap">
-              <table className="data" aria-label={t("各档位实际服务的模型")}>
-                <thead>
-                  <tr><th>{t("档位")}</th><th>{t("24 小时多数")}</th><th>{t("模型分布")}</th><th>{t("与多数不一致的账号")}</th></tr>
-                </thead>
-                <tbody>
-                  {servedModes.map((mode) => {
-                    const drift = servedAccounts.filter((a) => a.mode === mode.mode && a.model !== mode.majority);
-                    const models = Object.entries(mode.models).sort((a, b) => b[1] - a[1]);
-                    return (
-                      <tr key={mode.mode}>
-                        <td className="mono">{mode.mode}</td>
-                        <td className="mono">{mode.majority || "--"}</td>
-                        <td className="mono">{models.map(([name, n]) => `${name} ×${fmtNum(n)}`).join(" · ")}</td>
-                        <td className="mono">{drift.length ? drift.map((a) => `${a.account_id} (${a.model})`).join(", ") : "—"}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <ServedModelsTable modes={servedModes} accounts={servedAccounts} />
           )}
         </div>
       </section>
@@ -328,6 +308,163 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
       <div className="stat-label">{label}</div>
       <div className="stat-value">{value}</div>
       <div className="stat-sub">{sub}</div>
+    </div>
+  );
+}
+
+function servedShare(n: number, total: number): string {
+  if (!total) return "0";
+  const value = (n / total) * 100;
+  return value >= 10 ? String(Math.round(value)) : value.toFixed(1);
+}
+
+function accountCount(n: number): string {
+  return n === 1 ? t("1 个账号") : t("{n} 个账号", { n: fmtNum(n) });
+}
+
+function modelCount(n: number): string {
+  return n === 1 ? t("1 个模型") : t("{n} 个模型", { n });
+}
+
+function ServedModelsTable({ modes, accounts }: { modes: ServedMode[]; accounts: ServedAccountModel[] }) {
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (mode: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(mode)) next.add(mode);
+      return next;
+    });
+
+  return (
+    <div className="table-wrap">
+      <table className="data served-table" aria-label={t("各档位实际服务的模型")}>
+        <colgroup>
+          <col className="served-col-mode" />
+          <col className="served-col-majority" />
+          <col className="served-col-models" />
+          <col className="served-col-drift" />
+        </colgroup>
+        <thead>
+          <tr><th>{t("档位")}</th><th>{t("24 小时多数")}</th><th>{t("模型分布")}</th><th>{t("与多数不一致的账号")}</th></tr>
+        </thead>
+        <tbody>
+          {modes.map((mode) => {
+            const models = Object.entries(mode.models)
+              .filter(([, n]) => n > 0)
+              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+            const total = mode.total || models.reduce((sum, [, n]) => sum + n, 0);
+            const majorityCount = mode.majority ? (mode.models[mode.majority] ?? 0) : 0;
+            const drift = mode.majority
+              ? accounts.filter((a) => a.mode === mode.mode && a.model !== mode.majority)
+              : [];
+            const byModel = new Map<string, string[]>();
+            for (const account of drift) {
+              const list = byModel.get(account.model);
+              if (list) list.push(account.account_id);
+              else byModel.set(account.model, [account.account_id]);
+            }
+            const driftGroups = [...byModel.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+            const isOpen = open.has(mode.mode);
+            const driftId = "served-drift-" + mode.mode.replace(/[^A-Za-z0-9_-]/g, "-");
+            return (
+              <Fragment key={mode.mode}>
+                <tr className={isOpen ? "is-selected" : undefined}>
+                  <td className="served-mode-cell">
+                    <div className="mono cell-main">{mode.mode}</div>
+                    <div className="cell-sub mono">{t("{n} 次", { n: fmtNum(total) })}</div>
+                  </td>
+                  <td>
+                    <div className="mono cell-main truncate" title={mode.majority || undefined}>{mode.majority || "--"}</div>
+                    {mode.majority && total > 0 && (
+                      <div className="cell-sub mono">{t("{n} 次 · {pct}%", { n: fmtNum(majorityCount), pct: servedShare(majorityCount, total) })}</div>
+                    )}
+                  </td>
+                  <td>
+                    {models.length === 0 ? (
+                      <span className="cell-sub">--</span>
+                    ) : (
+                      <div className="served-dist">
+                        {models.length > 1 && (
+                          <div className="served-bar" aria-hidden="true">
+                            {models.map(([name, n], i) => (
+                              <span
+                                key={name}
+                                className={`served-bar-seg${name === mode.majority ? " is-majority" : i % 2 ? " is-alt" : ""}`}
+                                style={{ width: `${total ? (n / total) * 100 : 0}%` }}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        <ul className="served-legend">
+                          {models.map(([name, n], i) => (
+                            <li key={name}>
+                              <span className={`served-swatch${name === mode.majority ? " is-majority" : i % 2 ? " is-alt" : ""}`} aria-hidden="true" />
+                              <span className={`mono truncate served-legend-name${name === mode.majority ? " is-majority" : ""}`} title={name}>{name}</span>
+                              <span className="mono served-legend-count">{fmtNum(n)}</span>
+                              <span className="mono served-legend-pct">{servedShare(n, total)}%</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </td>
+                  <td className="served-drift-cell">
+                    {drift.length === 0 ? (
+                      <span className="cell-sub">{t("全部一致")}</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="expander served-drift-toggle"
+                        aria-expanded={isOpen}
+                        aria-controls={driftId}
+                        title={isOpen ? t("收起") : t("展开")}
+                        onClick={() => toggle(mode.mode)}
+                      >
+                        <Icon name="chevronRight" size={14} className="chev" />
+                        <span className="min0">
+                          <span className="cell-main served-drift-count">{accountCount(drift.length)}</span>
+                          <span className="cell-sub truncate" style={{ display: "block" }} title={driftGroups.map(([name]) => name).join(", ")}>
+                            {driftGroups.length === 1 ? driftGroups[0][0] : modelCount(driftGroups.length)}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                  </td>
+                </tr>
+                {isOpen && driftGroups.length > 0 && (
+                  <tr>
+                    <td colSpan={4} className="subcell">
+                      <div className="served-drift-panel" id={driftId}>
+                        <div className="served-drift-head">
+                          <span>{t("最近一次上报与多数不一致的账号")}</span>
+                          <span className="mono">{accountCount(drift.length)}</span>
+                        </div>
+                        {driftGroups.map(([model, ids]) => (
+                          <div className="served-drift-group" key={model}>
+                            <div className="served-drift-model">
+                              <span className="mono cell-main">{model}</span>
+                              <span>{accountCount(ids.length)}</span>
+                            </div>
+                            <ul className="served-drift-accounts">
+                              {ids.map((id) => (
+                                <li key={id}>
+                                  <Link className="served-account" to={`/accounts?acct=${encodeURIComponent(id)}`} title={id}>
+                                    {shortAccountId(id)}
+                                  </Link>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }

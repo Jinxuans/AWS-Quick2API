@@ -634,7 +634,6 @@ const server = http.createServer(async (req, res) => {
 
   if (p === "/admin/status") {
     // Demo data for the overview's capacity and served-model cards (StatusInfo in web/src/types.ts).
-    const ids = accounts.slice(0, 2).map((a) => a.id);
     return json(res, 200, {
       status: "ok", version: "v1.10.3", commit: "abc1234",
       active_connections: 3, active_sessions: 7,
@@ -643,10 +642,14 @@ const server = http.createServer(async (req, res) => {
       served_models: {
         modes: [
           { mode: "fast", total: 412, majority: "claude-haiku-5-5", models: { "claude-haiku-5-5": 398, "claude-sonnet-5-5": 14 } },
-          { mode: "balanced", total: 936, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 921, "claude-haiku-5-5": 15 } },
-          { mode: "smart", total: 268, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 251, "claude-opus-5-5": 17 } },
+          { mode: "balanced", total: 11072, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 7041, "claude-sonnet-5": 4031 } },
+          { mode: "smart", total: 16931, majority: "claude-sonnet-5-5", models: { "claude-sonnet-5-5": 9015, "claude-opus-5-5": 7916 } },
         ],
-        accounts: ids.map((id, i) => ({ account_id: id, mode: i === 0 ? "smart" : "fast", model: i === 0 ? "claude-opus-5-5" : "claude-sonnet-5-5" })),
+        accounts: [
+          ...accounts.slice(0, 2).map((a) => ({ account_id: a.id, mode: "fast", model: "claude-sonnet-5-5" })),
+          ...accounts.slice(2, 10).map((a) => ({ account_id: a.id, mode: "balanced", model: "claude-sonnet-5" })),
+          ...accounts.slice(10, 19).map((a) => ({ account_id: a.id, mode: "smart", model: "claude-opus-5-5" })),
+        ],
       },
       capacity: {
         monthly_units_left: 18420, burn_per_hour: 236.5, burn_window_hours: 6, runway_hours: 77.9,
