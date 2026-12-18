@@ -1,4 +1,4 @@
-# quick2api
+# AWS-Quick2API
 
 **把你自己的 Amazon Quick 账号变成 OpenAI Chat Completions / Responses / Anthropic Messages 兼容 API 的 Go 网关**：Claude Code、Codex 和各种 OpenAI 兼容客户端换个地址就能用，工具调用走原生通道，多账号自动调度，自带 Web 管理控制台。
 
@@ -8,7 +8,7 @@
 ![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows%20%7C%20docker-blue)
 
 <p align="center">
-  <img src="docs/screenshots/hero.png" alt="quick2api 控制台概览：账号池状态条、配额、额度跑道、24 小时流量与模型分布" width="860">
+    <img src="docs/screenshots/hero.png" alt="AWS-Quick2API 控制台概览：账号池状态条、配额、额度跑道、24 小时流量与模型分布" width="860">
 </p>
 
 <p align="center"><a href="https://qm.qq.com/q/isiHUJqKRi">交流群 & 反馈：加入 QQ 交流群</a></p>
@@ -23,9 +23,9 @@
 
 [English](README_EN.md) · [文档索引](docs/README.md) · [发布页](https://github.com/Jinxuans/AWS-Quick2API/releases)
 
-## 为什么用 quick2api
+## 为什么用 AWS-Quick2API
 
-- **工具调用开箱即用。** 很多网关要从模型的文字里解析标签，格式一乱工具就丢。quick2api 直接转发 Quick 的结构化 `tool_call` 帧，工具名按客户端声明原样回填；每轮预加载客户端工具所在的技能，新会话里模型第一次调用工具就能成功。模型一步里并行调用的多个工具会一次回齐，Claude Code 可以并发执行。
+- **工具调用开箱即用。** 很多网关要从模型的文字里解析标签，格式一乱工具就丢。AWS-Quick2API 直接转发 Quick 的结构化 `tool_call` 帧，工具名按客户端声明原样回填；每轮预加载客户端工具所在的技能，新会话里模型第一次调用工具就能成功。模型一步里并行调用的多个工具会一次回齐，Claude Code 可以并发执行。
 - **长对话不用反复重放。** 同一段历史命中后复用云端会话，只发新增的一轮；`/v1/responses` 支持 `previous_response_id`；历史在某条用户消息处对不上时，网关从那里分支续接，而不是把整段历史重新导入一遍（长对话的重新导入要一到几分钟，还会重写提示词缓存）。
 - **多账号池自己调度。** 新对话按「会话剩余 × 月度剩余 × 空闲连接」加权分配，限流和配额耗尽的账号自动冷却，全部不可用时返回带 `Retry-After` 的 `429`；令牌提前刷新，每个账号可以配独立出口代理；增删账号热重载，不用重启。
 - **给每个人发自己的 Key。** 每个推理 Key 可限制可用模型、过期时间、每日请求数、总 Token 数、并发、每分钟请求数和来源 IP；`upstream` / `local` 两种计量方式，可导出最近 31 天的用量 CSV，带 Prometheus 指标，也可以作为渠道接入 new-api。

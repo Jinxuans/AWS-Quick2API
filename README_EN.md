@@ -1,4 +1,4 @@
-# quick2api
+# AWS-Quick2API
 
 **A Go gateway that turns your own Amazon Quick accounts into OpenAI Chat Completions / Responses and Anthropic Messages compatible APIs.** Claude Code, Codex and OpenAI-compatible clients work by changing the base URL; tool calls use a native channel, a multi-account pool schedules itself, and a web console is built in.
 
@@ -8,7 +8,7 @@
 ![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows%20%7C%20docker-blue)
 
 <p align="center">
-  <img src="docs/screenshots/hero.png" alt="quick2api console overview: pool status bar, quota, quota runway, 24-hour traffic and model mix" width="860">
+    <img src="docs/screenshots/hero.png" alt="AWS-Quick2API console overview: pool status bar, quota, quota runway, 24-hour traffic and model mix" width="860">
 </p>
 
 <p align="center"><a href="https://qm.qq.com/q/isiHUJqKRi">Community & feedback: join the QQ group</a> (Chinese-speaking)</p>
@@ -23,9 +23,9 @@
 
 [中文](README.md) · [Docs index (Chinese)](docs/README.md) · [Releases](https://github.com/Jinxuans/AWS-Quick2API/releases)
 
-## Why quick2api
+## Why AWS-Quick2API
 
-- **Tool calls just work.** Many gateways parse tags out of model text, and a stray format loses the call. quick2api forwards Quick's structured `tool_call` frames and returns tool names exactly as the client declared them. The skill that holds the client's tools is preloaded every turn, so the first tool call in a fresh session succeeds. Parallel tool calls from one model step come back together, so Claude Code can run them concurrently.
+- **Tool calls just work.** Many gateways parse tags out of model text, and a stray format loses the call. AWS-Quick2API forwards Quick's structured `tool_call` frames and returns tool names exactly as the client declared them. The skill that holds the client's tools is preloaded every turn, so the first tool call in a fresh session succeeds. Parallel tool calls from one model step come back together, so Claude Code can run them concurrently.
 - **Long conversations are not replayed.** A matching history reuses the cloud session and only the new turn is sent. `/v1/responses` supports `previous_response_id`. When the history diverges at a user message, the gateway branches from that message instead of re-importing the whole conversation (a re-import of a long one takes one to several minutes and rewrites the prompt cache).
 - **The account pool schedules itself.** New conversations are weighted by remaining session quota × remaining monthly quota × free connections. Rate-limited or exhausted accounts cool down automatically, and when nothing is available the gateway answers `429` with `Retry-After`. Tokens are refreshed ahead of time, each account can have its own egress proxy, and accounts can be added or removed with a hot reload.
 - **A key for every person or client.** Each inference key can limit models, expiry, daily requests, total tokens, concurrency, requests per minute and source IPs. Two metering modes (`upstream` / `local`), a 31-day usage CSV per key, Prometheus metrics, and a recipe for connecting as a new-api channel.

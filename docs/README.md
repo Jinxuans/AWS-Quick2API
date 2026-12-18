@@ -1,6 +1,6 @@
-# quick2api 文档索引
+# AWS-Quick2API 文档索引
 
-这里是 quick2api 的详细文档；项目简介、截图和最短的上手路径在 [README](../README.md)（[English](../README_EN.md)）。
+这里是 AWS-Quick2API 的详细文档；项目简介、截图和最短的上手路径在 [README](../README.md)（[English](../README_EN.md)）。
 
 | 文档 | 内容 |
 | :--- | :--- |
