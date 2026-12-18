@@ -58,25 +58,25 @@ type servedTail struct {
 // named by its digest: the successor finds it in its own configuration, so
 // the secret itself never travels.
 type chatTail struct {
-	ID           string           `json:"id"`
-	Model        string           `json:"model,omitempty"`
-	CatalogModel string           `json:"catalog_model,omitempty"`
-	Account      string           `json:"account,omitempty"`
-	Stream       bool             `json:"stream,omitempty"`
-	At           int64            `json:"at_unix_nano"`
-	LatencyNs    int64            `json:"latency_ns"`
-	Status       string           `json:"status"`
-	HTTPStatus   int              `json:"http_status"`
-	Usage        *quick.TurnUsage `json:"usage,omitempty"`
-	Local        *quick.TurnUsage `json:"local,omitempty"`
-	BilledLocal  bool             `json:"billed_local,omitempty"`
-	ToolCalls    int              `json:"tool_calls,omitempty"`
-	TTFTNs       int64            `json:"ttft_ns,omitempty"`
-	SessionID    string           `json:"session_id,omitempty"`
-	SessionNew   bool             `json:"session_new,omitempty"`
-	KeyDigest    string           `json:"key_digest,omitempty"`
-	Cached       bool             `json:"cached,omitempty"`
-	Warm         bool             `json:"warm,omitempty"`
+	ID           string                `json:"id"`
+	Model        string                `json:"model,omitempty"`
+	CatalogModel string                `json:"catalog_model,omitempty"`
+	Account      string                `json:"account,omitempty"`
+	Stream       bool                  `json:"stream,omitempty"`
+	At           int64                 `json:"at_unix_nano"`
+	LatencyNs    int64                 `json:"latency_ns"`
+	Status       string                `json:"status"`
+	HTTPStatus   int                   `json:"http_status"`
+	Usage        *quick.TurnUsage      `json:"usage,omitempty"`
+	Local        *quick.TurnUsage      `json:"local,omitempty"`
+	BilledLocal  bool                  `json:"billed_local,omitempty"`
+	ToolCalls    int                   `json:"tool_calls,omitempty"`
+	TTFTNs       int64                 `json:"ttft_ns,omitempty"`
+	SessionID    string                `json:"session_id,omitempty"`
+	SessionNew   bool                  `json:"session_new,omitempty"`
+	KeyDigest    string                `json:"key_digest,omitempty"`
+	Cached       bool                  `json:"cached,omitempty"`
+	Warm         bool                  `json:"warm,omitempty"`
 	QuotaLoads   []telemetry.QuotaLoad `json:"quota_loads,omitempty"`
 }
 

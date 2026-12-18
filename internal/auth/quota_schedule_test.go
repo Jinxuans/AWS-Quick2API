@@ -57,6 +57,7 @@ func TestQuotaDueReadsAgainOnceTheBurstSettles(t *testing.T) {
 		t.Fatalf("due = %v: the settled reading is taken, nothing more to wait for", due)
 	}
 }
+
 // An exhausted monthly account is read at most every six hours while the
 // reset is in the future, even when it is far past the refresh interval.
 func TestQuotaDueMonthlyExhaustedReread(t *testing.T) {
