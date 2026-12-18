@@ -11,6 +11,8 @@
   <img src="docs/screenshots/hero.png" alt="quick2api console overview: pool status bar, quota, quota runway, 24-hour traffic and model mix" width="860">
 </p>
 
+<p align="center"><a href="https://qm.qq.com/q/isiHUJqKRi">Community & feedback: join the QQ group</a> (Chinese-speaking)</p>
+
 > [!IMPORTANT]
 > **Disclaimer**
 >
