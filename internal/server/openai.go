@@ -870,6 +870,7 @@ type retryDirective struct {
 	toolCalls  int
 	finish     string    // the reply's finish reason when it finished
 	firstOut   time.Time // when the first reply output reached the sink; zero when none
+	firstText  time.Time // when Quick sent the first reply text, before any filter; zero when none
 }
 
 // chatMetrics is one finished request as the metrics feed records it.
@@ -901,6 +902,8 @@ type chatMetrics struct {
 	cached bool
 	// warm marks a request whose answering attempt ran on a spare socket.
 	warm bool
+	// quotaLoads is what each attempt asked of its account's quota.
+	quotaLoads []telemetry.QuotaLoad
 }
 
 // modelLabel is the model a turn is recorded under: the served model when
@@ -978,6 +981,9 @@ func (s *Server) applyChatMetrics(m chatMetrics, at time.Time) {
 		rec.BilledLocal = m.billedLocal
 	}
 	s.metrics.Record(rec)
+	for _, l := range m.quotaLoads {
+		s.metrics.RecordQuotaLoad(l)
+	}
 	s.history.Add(rec)
 	if !m.cached {
 		// A hit says nothing about how Quick is doing.

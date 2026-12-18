@@ -76,7 +76,10 @@ type usageState struct {
 	// none of these, and load as an empty breakdown.
 	ByAccountModel    map[string]map[string]aggState `json:"by_account_model,omitempty"`
 	AccountModelSince int64                          `json:"account_model_since,omitempty"`
-	Reconcile         json.RawMessage                `json:"reconcile,omitempty"`
+	// QuotaModel is the comparison of quota readings with the fitted
+	// formulas (reconcile.go). The "reconcile" key of older versions compared
+	// them with output time and is not read.
+	QuotaModel json.RawMessage `json:"quota_model,omitempty"`
 }
 
 func (a *modelAgg) state() aggState {
@@ -163,7 +166,7 @@ func (m *Metrics) Save(path string) error {
 	}
 	if len(m.recon) > 0 {
 		// Marshaled here, under the lock, because the windows keep changing.
-		st.Reconcile, _ = json.Marshal(m.recon)
+		st.QuotaModel, _ = json.Marshal(m.recon)
 	}
 	for _, h := range m.hourly {
 		st.Hourly = append(st.Hourly, hourState{
@@ -237,8 +240,8 @@ func (m *Metrics) Load(path string) (loaded bool, err error) {
 	// The comparison is derived data: a file it cannot be read from only
 	// restarts it.
 	m.recon = make(map[string]*accountRecon)
-	if len(st.Reconcile) > 0 {
-		if err := json.Unmarshal(st.Reconcile, &m.recon); err != nil || m.recon == nil {
+	if len(st.QuotaModel) > 0 {
+		if err := json.Unmarshal(st.QuotaModel, &m.recon); err != nil || m.recon == nil {
 			m.recon = make(map[string]*accountRecon)
 		}
 	}

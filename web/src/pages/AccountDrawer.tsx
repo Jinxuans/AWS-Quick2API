@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errMessage } from "../api";
 import { useApp, usePoll } from "../store";
-import type { Account, AccountUseResponse, Metrics, ReconcileResponse } from "../types";
+import type { Account, AccountUseResponse, Metrics, ReconcileAccountRow, ReconcileResponse } from "../types";
 import {
-  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtMs, fmtNum, formatPlan, pct, shortAccountId,
+  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtMs, fmtNum, fmtUnit, formatPlan, pct, shortAccountId,
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Meter, StateBadge, useNow } from "../components/ui";
@@ -26,7 +26,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const detail = usePoll((signal) => api<{ account: Account }>("/admin/accounts/detail?id=" + encodeURIComponent(id), { signal }).then((r) => r.account), [id]);
   const usage = usePoll((signal) => api<Metrics>("/admin/metrics", { signal }), []);
   const byModel = usePoll((signal) => api<AccountUseResponse>("/admin/usage/accounts?limit=1&account_id=" + encodeURIComponent(id), { signal }).then((r) => r.accounts[0] ?? null), [id]);
-  const recon = usePoll((signal) => api<ReconcileResponse>("/admin/usage/reconcile?limit=1&account_id=" + encodeURIComponent(id), { signal }).then((r) => ({ min: r.min_windows, row: r.accounts[0] ?? null })), [id]);
+  const recon = usePoll((signal) => api<ReconcileResponse>("/admin/usage/reconcile?limit=1&account_id=" + encodeURIComponent(id), { signal }).then((r) => ({ min: r.min_windows, hours: r.model.session.window_hours, row: r.accounts[0] ?? null })), [id]);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [busy, setBusy] = useState("");
   const [proxyOpen, setProxyOpen] = useState(false);
@@ -222,11 +222,9 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
               </table>
             </div>
           )}
-          {recon.data?.row && recon.data.row.monthly.windows > 0 && (
-            <p className="field-hint" style={{ marginTop: 8 }}>
-              {reconText(recon.data.row.monthly, recon.data.min)}
-            </p>
-          )}
+          {recon.data?.row && reconText(recon.data.row, recon.data.min, recon.data.hours).map((line) => (
+            <p key={line} className="field-hint" style={{ marginTop: 8 }}>{line}</p>
+          ))}
         </section>
 
         <section>
@@ -387,25 +385,26 @@ function isolationText(i: Isolation): string {
   return parts.join(" · ");
 }
 
-type Reconcile = NonNullable<NonNullable<ReconcileResponse["accounts"][number]>["monthly"]>;
-
-/** Monthly quota units against output time, compared with the median account. */
-function reconText(m: Reconcile, minWindows: number): string {
-  const vars = {
-    windows: fmtNum(m.windows),
-    units: fmtNum(m.units),
-    seconds: m.output_sec_per_unit.toFixed(2),
-    ratio: (m.ratio_to_median ?? 0).toFixed(2),
-    min: minWindows,
-    outside: fmtNum(m.outside_units),
-  };
-  const compared = m.enough && !!m.ratio_to_median;
-  if (m.outside_units > 0) {
-    return compared
-      ? t("月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（对中位数 ×{ratio}）；另有 {outside} 单位不是经本网关用掉的。", vars)
-      : t("月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（窗口不足 {min} 个，暂不比较）；另有 {outside} 单位不是经本网关用掉的。", vars);
+/** Monthly units against the fitted formula once the account has windows, and the session reading when 5 h of history cover it. */
+function reconText(row: ReconcileAccountRow, minWindows: number, hours: number): string[] {
+  const lines: string[] = [];
+  const m = row.monthly;
+  if (m.windows > 0) {
+    const vars = { windows: fmtNum(m.windows), units: fmtUnit(m.units), predicted: fmtUnit(m.predicted_units), ratio: m.ratio.toFixed(2), min: minWindows };
+    const parts = [
+      m.enough
+        ? t("月度配额对照：{windows} 个窗口用掉 {units} 单位，按公式预测 {predicted} 单位（实际 / 预测 ×{ratio}）。", vars)
+        : t("月度配额对照：{windows} 个窗口用掉 {units} 单位，按公式预测 {predicted} 单位（窗口不足 {min} 个，暂不比较）。", vars),
+    ];
+    if (m.late_units > 0) parts.push(t("其中 {late} 单位是 Quick 晚几分钟才记上的。", { late: fmtUnit(m.late_units) }));
+    if (m.outside_units > 0) parts.push(t("另有 {outside} 单位不是经本网关用掉的。", { outside: fmtUnit(m.outside_units) }));
+    lines.push(parts.join(" "));
   }
-  return compared
-    ? t("月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（对中位数 ×{ratio}）。", vars)
-    : t("月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（窗口不足 {min} 个，暂不比较）。", vars);
+  const s = row.session;
+  if (s.covered && s.samples > 0) {
+    lines.push(t("会话配额对照：{samples} 个读数，已用 {used}%，按滚动 {hours} 小时预测 {predicted}%（实际 / 预测 ×{ratio}）。", {
+      samples: fmtNum(s.samples), used: fmtUnit(s.used_percent), predicted: fmtUnit(s.predicted_percent), ratio: s.ratio.toFixed(2), hours,
+    }));
+  }
+  return lines;
 }

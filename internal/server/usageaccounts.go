@@ -25,7 +25,7 @@ func (s *Server) observeQuota(id string, q auth.QuotaInfo) {
 	s.metrics.ObserveQuota(id, telemetry.QuotaReading{
 		At:          q.UpdatedAt,
 		MonthlyUsed: q.MonthlyUsed, MonthlyLimit: q.MonthlyLimit, MonthlyResetsAt: q.MonthlyResetsAt,
-		SessionUsed: q.SessionUsed, SessionLimit: q.SessionLimit, SessionResetsAt: q.SessionResetsAt,
+		SessionUsed: q.SessionUsed, SessionLimit: q.SessionLimit,
 	})
 }
 
@@ -160,11 +160,12 @@ type reconcileRow struct {
 }
 
 type reconcileResponse struct {
-	CountingSince int64                         `json:"counting_since"`
-	MinWindows    int                           `json:"min_windows"`
-	Monthly       telemetry.ReconcileSummary    `json:"monthly"`
-	Session       telemetry.ReconcileSummary    `json:"session"`
-	Models        []telemetry.ReconcileModelRow `json:"models"`
+	CountingSince int64                             `json:"counting_since"`
+	MinWindows    int                               `json:"min_windows"`
+	Model         telemetry.ReconcileCoefficients   `json:"model"`
+	Monthly       telemetry.ReconcileMonthlySummary `json:"monthly"`
+	Session       telemetry.ReconcileSessionSummary `json:"session"`
+	Models        []telemetry.ReconcileModelRow     `json:"models"`
 	// Total is how many accounts match, before the limit.
 	Total    int            `json:"total"`
 	Accounts []reconcileRow `json:"accounts"`
@@ -174,8 +175,9 @@ type reconcileResponse struct {
 // traffic: GET /admin/usage/reconcile?q=&account_id=&sort=&limit=. The
 // summaries and the per-model rows cover every account; q, account_id and
 // limit only narrow the account list. sort is units (default, the monthly
-// quota units seen), ratio (monthly output seconds per unit, highest first),
-// windows or outside (quota used with no request through this gateway).
+// quota units seen), ratio (monthly units over the formula's prediction,
+// highest first), windows or outside (quota used with no attempt through this
+// gateway to explain it).
 func (s *Server) handleAdminUsageReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "invalid_request_error", "Only GET is allowed.")
@@ -193,11 +195,11 @@ func (s *Server) handleAdminUsageReconcile(w http.ResponseWriter, r *http.Reques
 	key := func(a reconcileRow) float64 { return float64(a.Monthly.Units) }
 	switch r.URL.Query().Get("sort") {
 	case "ratio":
-		key = func(a reconcileRow) float64 { return a.Monthly.OutputSecPerUnit }
+		key = func(a reconcileRow) float64 { return a.Monthly.Ratio }
 	case "windows":
 		key = func(a reconcileRow) float64 { return float64(a.Monthly.Windows) }
 	case "outside":
-		key = func(a reconcileRow) float64 { return float64(a.Monthly.OutsideUnits + a.Session.OutsideUnits) }
+		key = func(a reconcileRow) float64 { return float64(a.Monthly.OutsideUnits) }
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		if ki, kj := key(rows[i]), key(rows[j]); ki != kj {
@@ -216,7 +218,7 @@ func (s *Server) handleAdminUsageReconcile(w http.ResponseWriter, r *http.Reques
 		report.Models = []telemetry.ReconcileModelRow{}
 	}
 	writeJSON(w, http.StatusOK, reconcileResponse{
-		CountingSince: report.CountingSince, MinWindows: report.MinWindows,
+		CountingSince: report.CountingSince, MinWindows: report.MinWindows, Model: report.Model,
 		Monthly: report.Monthly, Session: report.Session, Models: report.Models,
 		Total: total, Accounts: rows,
 	})

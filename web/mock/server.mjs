@@ -230,58 +230,121 @@ function usageAccounts(sp) {
   };
 }
 
-function reconKind(i, scale) {
-  const windows = (i * 3 + scale) % 7;
-  if (windows === 0) return { windows: 0, units: 0, outside_windows: i % 5 === 0 ? 1 : 0, outside_units: i % 5 === 0 ? 4 : 0, requests: 0, timed: 0, output_sec: 0, latency_sec: 0, tokens: 0, output_sec_per_unit: 0, latency_sec_per_unit: 0, tokens_per_unit: 0, enough: false };
-  const units = windows * (6 + (i % 4));
-  const perUnit = 0.8 + ((i % 9) - 4) * 0.025 + (i % 17 === 0 ? 0.7 : 0);
-  const outputSec = Math.round(units * perUnit * 100) / 100;
-  const latencySec = Math.round(outputSec * (1.35 + (i % 6) * 0.08) * 100) / 100;
-  const tokens = Math.round(units * (21000 + (i % 8) * 1900));
-  const enough = windows >= 3;
-  const recent = Array.from({ length: Math.min(windows, 4) }, (_, w) => ({
-    from: now() - (w + 1) * 5400, to: now() - w * 5400 - 120, units: 6 + (w % 4), requests: 3 + w,
-    output_sec: Math.round((6 + (w % 4)) * perUnit * 100) / 100, latency_sec: Math.round((6 + (w % 4)) * perUnit * 1.4 * 100) / 100,
-    ...(w % 2 === 0 ? { model: USE_MODELS[(i + w) % 2] } : {}),
-  })).reverse();
+const round1 = (x) => Math.round(x * 10) / 10;
+const round2 = (x) => Math.round(x * 100) / 100;
+
+// Per-account ratios of actual to predicted monthly units. Most sit near 1,
+// one runs high (1.8), one low, and a few are pinned by too few windows.
+function reconRatio(i) {
+  if (i === 4) return 1.8;
+  if (i === 5) return 0.58;
+  return 0.9 + (i % 7) * 0.03;
+}
+
+function reconMonthly(i, min) {
+  const windows = (i * 5 + 2) % 8;
+  const outsideOne = i === 7;
+  if (windows === 0) {
+    return { windows: 0, units: 0, late_units: 0, outside_windows: outsideOne ? 2 : 0, outside_units: outsideOne ? 24 : 0, attempts: 0, predicted_units: 0, ratio: 0, enough: false, models: [], recent: [] };
+  }
+  const ratio = reconRatio(i);
+  const late = i % 4 === 1;
+  const wins = Array.from({ length: windows }, (_, w) => {
+    const predicted = round1(3 + ((i + w * 3) % 6) * 1.7);
+    const isLate = late && w % 3 === 1;
+    return {
+      from: now() - (windows - w) * 5400, to: now() - (windows - w) * 5400 + 1500,
+      // Quick reports whole agent minutes; the prediction is continuous.
+      predicted_units: predicted, units: Math.max(1, Math.round(predicted * ratio)), attempts: 2 + ((i + w) % 5),
+      model: w % 2 === 0 ? USE_MODELS[(i + w) % 2] : undefined, late: isLate || undefined,
+    };
+  });
+  const sum = (key) => wins.reduce((s, w) => s + w[key], 0);
+  const units = sum("units");
+  const predicted = round1(sum("predicted_units"));
+  const lateUnits = wins.filter((w) => w.late).reduce((s, w) => s + Math.min(w.units, 2), 0);
+  const mainModel = USE_MODELS[i % 2];
+  const single = wins.filter((w) => w.model === mainModel);
+  const models = single.length
+    ? [{ model: mainModel, windows: single.length, units: single.reduce((s, w) => s + w.units, 0), predicted_units: round1(single.reduce((s, w) => s + w.predicted_units, 0)), ratio: 0 }]
+    : [];
+  for (const m of models) m.ratio = m.predicted_units > 0 ? round2(m.units / m.predicted_units) : 0;
   return {
-    windows, units, outside_windows: i % 5 === 0 ? 1 : 0, outside_units: i % 5 === 0 ? 4 : 0, requests: windows * 4, timed: windows * 4,
-    output_sec: outputSec, latency_sec: latencySec, tokens, output_sec_per_unit: Math.round(perUnit * 100) / 100, latency_sec_per_unit: Math.round((latencySec / units) * 100) / 100, tokens_per_unit: Math.round(tokens / units), enough,
-    ...(enough ? { ratio_to_median: Math.round((perUnit / 0.8) * 100) / 100 } : {}),
-    models: [{ model: USE_MODELS[i % 2], windows: Math.max(1, windows - 1), units: Math.max(6, units - 6), output_sec: outputSec, output_sec_per_unit: Math.round(perUnit * 100) / 100 }],
-    recent,
+    windows, units, late_units: lateUnits, outside_windows: outsideOne ? 3 : 0, outside_units: outsideOne ? 24 : 0,
+    attempts: wins.reduce((s, w) => s + w.attempts, 0), predicted_units: predicted, ratio: round2(units / predicted), enough: windows >= min,
+    models,
+    recent: wins.slice(-8).map((w) => ({ from: w.from, to: w.to, units: w.units, attempts: w.attempts, predicted_units: w.predicted_units, ...(w.model ? { model: w.model } : {}), ...(w.late ? { late: true } : {}) })),
   };
 }
 
-function reconSummary(kinds) {
-  const live = kinds.filter((k) => k.windows > 0);
-  const enough = live.filter((k) => k.enough);
-  const spread = (vals) => {
-    const s = [...vals].sort((x, y) => x - y);
-    const at = (f) => (s.length ? s[Math.min(s.length - 1, Math.floor(f * s.length))] : 0);
-    return { median: at(0.5), p25: at(0.25), p75: at(0.75) };
-  };
-  const sum = (key) => live.reduce((s, k) => s + k[key], 0);
-  const units = sum("units");
-  return {
-    accounts: live.length, enough: enough.length, windows: sum("windows"), units, outside_windows: kinds.reduce((s, k) => s + k.outside_windows, 0), outside_units: kinds.reduce((s, k) => s + k.outside_units, 0),
-    output: spread(enough.map((k) => k.output_sec_per_unit)), latency: spread(enough.map((k) => k.latency_sec_per_unit)), tokens: spread(enough.map((k) => k.tokens_per_unit)),
-    output_sec: Math.round(sum("output_sec") * 100) / 100, output_sec_per_unit: units ? Math.round((sum("output_sec") / units) * 100) / 100 : 0,
-  };
+function reconSession(i) {
+  // One account in three has less than 5 h of attempt history: its readings are not compared.
+  const covered = i % 3 !== 2;
+  if (!covered) {
+    return { covered: false, covered_from: now() - 3600 * (1 + (i % 3)), samples: i % 6 === 2 ? 0 : 2, used_percent: 0, predicted_percent: 0, ratio: 0, recent: [] };
+  }
+  const count = 3 + (i % 6);
+  const skew = i === 4 ? 1.35 : 0.92 + (i % 5) * 0.04;
+  const recent = Array.from({ length: Math.min(count, 8) }, (_, k) => {
+    // A reading is whole percent; so is the prediction (rounded down).
+    const predicted = 4 + ((i * 7 + k * 5) % 23);
+    return { at: now() - (count - k) * 1800, used_percent: Math.round(predicted * skew), predicted_percent: predicted };
+  });
+  const used = round1(recent.reduce((s, p) => s + p.used_percent, 0) / recent.length);
+  const predicted = round1(recent.reduce((s, p) => s + p.predicted_percent, 0) / recent.length);
+  return { covered: true, covered_from: now() - 3600 * 5 - 900 * (i % 9), samples: count, used_percent: used, predicted_percent: predicted, ratio: round2(used / predicted), last: recent[recent.length - 1], recent };
+}
+
+function spreadOf(vals) {
+  const s = [...vals].sort((x, y) => x - y);
+  const at = (f) => (s.length ? s[Math.min(s.length - 1, Math.floor(f * s.length))] : 0);
+  return { median: at(0.5), p25: at(0.25), p75: at(0.75) };
 }
 
 function usageReconcile(sp) {
-  const all = accounts.filter((a) => a.state === "available").map((a, i) => ({ account_id: a.id, email: a.email, display_name: a.display_name, monthly: reconKind(i, 1), session: reconKind(i, 4) }));
-  const modelRow = (model, k) => ({ accounts: 3 + k, windows: 9 + k * 4, units: 70 + k * 31, output_sec_per_unit: Math.round((0.62 + k * 0.17 + (model.includes("high") ? 0.2 : 0)) * 100) / 100, latency_sec_per_unit: Math.round((0.95 + k * 0.25) * 100) / 100 });
-  const models = USE_MODELS.map((model, k) => ({ model, monthly: modelRow(model, k), session: modelRow(model, k) }));
+  const min = 3;
+  const all = accounts.filter((a) => a.state === "available").map((a, i) => ({ account_id: a.id, email: a.email, display_name: a.display_name, monthly: reconMonthly(i, min), session: reconSession(i) }));
+  const live = all.filter((a) => a.monthly.windows > 0);
+  const enough = live.filter((a) => a.monthly.enough);
+  const msum = (list, key) => list.reduce((s, a) => s + a.monthly[key], 0);
+  // The totals cover every account; the ratio only the ones with enough windows.
+  const enoughPredicted = msum(enough, "predicted_units");
+  const monthly = {
+    accounts: live.length, enough: enough.length, windows: msum(live, "windows"), units: msum(live, "units"), late_units: msum(live, "late_units"),
+    outside_windows: msum(all, "outside_windows"), outside_units: msum(all, "outside_units"),
+    predicted_units: round1(msum(live, "predicted_units")), ratio: enoughPredicted > 0 ? round2(msum(enough, "units") / enoughPredicted) : 0,
+    spread: spreadOf(enough.map((a) => a.monthly.ratio)),
+  };
+
+  const withSamples = all.filter((a) => a.session.samples > 0);
+  const covered = withSamples.filter((a) => a.session.covered);
+  const samples = covered.reduce((s, a) => s + a.session.samples, 0);
+  const weighted = (key) => (samples ? round1(covered.reduce((s, a) => s + a.session[key] * a.session.samples, 0) / samples) : 0);
+  const used = weighted("used_percent");
+  const pred = weighted("predicted_percent");
+  const session = { accounts: withSamples.length, covered: covered.length, samples, used_percent: used, predicted_percent: pred, ratio: pred > 0 ? round2(used / pred) : 0, spread: spreadOf(covered.map((a) => a.session.ratio)) };
+
+  const byModel = new Map();
+  for (const a of enough) {
+    for (const m of a.monthly.models) {
+      const row = byModel.get(m.model) || { model: m.model, accounts: 0, windows: 0, units: 0, predicted_units: 0, ratio: 0 };
+      row.accounts += 1; row.windows += m.windows; row.units += m.units; row.predicted_units += m.predicted_units;
+      byModel.set(m.model, row);
+    }
+  }
+  const models = [...byModel.values()].map((r) => ({ ...r, predicted_units: round1(r.predicted_units), ratio: r.predicted_units > 0 ? round2(r.units / r.predicted_units) : 0 }));
+
   const rows = all.filter((a) => matchesAccount(a, sp));
-  const sorts = { units: (a) => a.monthly.units, ratio: (a) => a.monthly.output_sec_per_unit, windows: (a) => a.monthly.windows, outside: (a) => a.monthly.outside_units };
+  const sorts = { units: (a) => a.monthly.units, ratio: (a) => a.monthly.ratio, windows: (a) => a.monthly.windows, outside: (a) => a.monthly.outside_units };
   const by = sorts[sp.get("sort")] || sorts.units;
   rows.sort((x, y) => by(y) - by(x));
   return {
-    counting_since: now() - 86400 * 9, min_windows: 3,
-    monthly: reconSummary(all.map((a) => a.monthly)), session: reconSummary(all.map((a) => a.session)),
-    models, total: rows.length, accounts: rows.slice(0, limitOf(sp)),
+    counting_since: now() - 86400 * 9, min_windows: min,
+    model: {
+      monthly: { first_weight: 0.75, stream_weight: 0.5, cache_read_tokens_per_sec: 160000, cache_write_tokens_per_sec: 12500, sec_per_unit: 60 },
+      session: { output_sec_per_token: 0.00475, cache_read_sec_per_token: 0.0000193, cache_write_sec_per_token: 0.00013, sec_per_percent: 180, window_hours: 5 },
+    },
+    monthly, session, models, total: rows.length, accounts: rows.slice(0, limitOf(sp)),
   };
 }
 

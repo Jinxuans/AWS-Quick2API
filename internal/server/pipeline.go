@@ -15,6 +15,7 @@ import (
 	"quick2api/internal/models"
 	"quick2api/internal/prompt"
 	"quick2api/internal/quick"
+	"quick2api/internal/telemetry"
 )
 
 // turnSink renders the normalized turn events in one protocol's shape. A turn
@@ -171,14 +172,14 @@ func (s *Server) pumpTurn(
 	// since Quick last reported usage: the output of a model call it has
 	// not reported yet.
 	unreported := 0
-	var firstOut time.Time
+	var firstOut, firstText time.Time
 	output := func() {
 		emitted = true
 		if firstOut.IsZero() {
 			firstOut = time.Now()
 		}
 	}
-	defer func() { directive.firstOut = firstOut }()
+	defer func() { directive.firstOut, directive.firstText = firstOut, firstText }()
 
 	keepAlive := s.keepAlive
 	var ticker *time.Ticker
@@ -207,6 +208,9 @@ func (s *Server) pumpTurn(
 				}
 			case "text_delta":
 				unreported += len(event.Text)
+				if firstText.IsZero() && event.Text != "" {
+					firstText = time.Now()
+				}
 				text, capped := event.Text, false
 				if tools == 0 {
 					// After a tool call nothing is cut: it ends the reply,
@@ -448,6 +452,25 @@ finalize:
 	return retryDirective{status: "ok", httpStatus: http.StatusOK, usage: lastUsage, toolCalls: tools, finish: reason}
 }
 
+// quotaLoadOf is what one attempt on account asked of its quota, as the
+// formulas in telemetry/reconcile.go count it: the wait for the first reply
+// text (the whole attempt when it had none), the rest of the reply, and the
+// tokens Quick reported. The model is named as chatMetrics.modelLabel names it.
+func quotaLoadOf(account, catalogModel string, start, end time.Time, d retryDirective) telemetry.QuotaLoad {
+	first, stream := end.Sub(start), time.Duration(0)
+	if !d.firstText.IsZero() {
+		first, stream = d.firstText.Sub(start), end.Sub(d.firstText)
+	}
+	l := telemetry.QuotaLoad{
+		Account: account, Model: chatMetrics{usage: d.usage, catalogModel: catalogModel}.modelLabel(), At: end.Unix(),
+		FirstMs: first.Milliseconds(), StreamMs: stream.Milliseconds(),
+	}
+	if u := d.usage; u != nil {
+		l.OutputTokens, l.CacheReadTokens, l.CacheWriteTokens = int64(u.OutputTokens), int64(u.CacheReadTokens), int64(u.CacheWriteTokens)
+	}
+	return l
+}
+
 // minStallRetry is the least time a request must have left for a reply that
 // stalled before any output to be retried on another account.
 const minStallRetry = 60 * time.Second
@@ -651,8 +674,12 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	maxTokens := opts.request.MaxTokens
 	lastAccount := ""
 
+	// loads is what each attempt that reached Quick asked of its account's
+	// quota, failed and moved-on attempts included.
+	var loads []telemetry.QuotaLoad
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
-		attemptDeadline := time.Now().Add(requestTimeout)
+		attemptStart := time.Now()
+		attemptDeadline := attemptStart.Add(requestTimeout)
 		if retriedStall {
 			attemptDeadline = requestDeadline
 		}
@@ -671,7 +698,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				s.recordChatMetrics(chatMetrics{
 					id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 					status: "client_gone", httpStatus: 499,
-					usage: total, billedLocal: bill.local,
+					usage: total, billedLocal: bill.local, quotaLoads: loads,
 					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 				})
 				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply", usage: total})
@@ -745,7 +772,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: errCode, httpStatus: status,
-				usage: total, billedLocal: bill.local,
+				usage: total, billedLocal: bill.local, quotaLoads: loads,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
 			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: raw, usage: total})
@@ -771,6 +798,8 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		}
 		directive := s.pumpTurn(turnCtx, cancel, opts.protocol, id, acct, opts.request, opts.stops, maxTokens, events, canRetryStale, canRetryAuth, canRotate, canRetryStall, sink, rl, bill)
 		cancel()
+		loads = append(loads, quotaLoadOf(acct.ID, opts.target.CanonicalID, attemptStart, time.Now(), directive))
+		s.store.NoteQuotaActivity(acct.ID)
 		rl.attemptDone(directive)
 		if directive.kind != "" {
 			// Quick already billed what this failed attempt reported; the
@@ -829,7 +858,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
 				status: directive.status, httpStatus: directive.httpStatus,
-				usage: total, local: local, billedLocal: bill.local, toolCalls: directive.toolCalls, ttft: ttft,
+				usage: total, local: local, billedLocal: bill.local, toolCalls: directive.toolCalls, ttft: ttft, quotaLoads: loads,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()), warm: rl.warmSpare(),
 			})
 			if recorder != nil {
@@ -849,7 +878,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	s.recordChatMetrics(chatMetrics{
 		id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: lastAccount, stream: opts.stream, started: started,
 		status: "retries_exhausted", httpStatus: http.StatusBadGateway,
-		usage: total, local: local, billedLocal: bill.local,
+		usage: total, local: local, billedLocal: bill.local, quotaLoads: loads,
 		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 	})
 	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw, usage: total, local: local, billedLocal: bill.local})

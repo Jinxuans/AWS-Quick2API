@@ -419,91 +419,131 @@ export interface AccountUseResponse {
   accounts: AccountUseRow[];
 }
 
-/** /admin/usage/reconcile: quota readings against traffic. */
-export interface ReconcileModel {
-  model: string;
-  windows: number;
-  units: number;
-  output_sec: number;
-  output_sec_per_unit: number;
-}
-
-export interface ReconcileWindow {
-  from: number;
-  to: number;
-  units: number;
-  requests: number;
-  output_sec: number;
-  latency_sec: number;
-  model?: string;
-}
-
-export interface ReconcileKind {
-  windows: number;
-  units: number;
-  outside_windows: number;
-  outside_units: number;
-  requests: number;
-  timed: number;
-  output_sec: number;
-  latency_sec: number;
-  tokens: number;
-  output_sec_per_unit: number;
-  latency_sec_per_unit: number;
-  tokens_per_unit: number;
-  enough: boolean;
-  ratio_to_median?: number;
-  models?: ReconcileModel[];
-  recent?: ReconcileWindow[];
-}
-
-export interface ReconcileAccountRow {
-  account_id: string;
-  email?: string;
-  display_name?: string;
-  monthly: ReconcileKind;
-  session: ReconcileKind;
-}
-
+/** /admin/usage/reconcile: quota readings against two fitted formulas, one for each counter. */
 export interface Spread {
   median: number;
   p25: number;
   p75: number;
 }
 
-export interface ReconcileSummary {
+/** The fitted coefficients the gateway predicts with; the console prints these, never its own copy. */
+export interface ReconcileModelParams {
+  monthly: {
+    first_weight: number;
+    stream_weight: number;
+    cache_read_tokens_per_sec: number;
+    cache_write_tokens_per_sec: number;
+    sec_per_unit: number;
+  };
+  session: {
+    output_sec_per_token: number;
+    cache_read_sec_per_token: number;
+    cache_write_sec_per_token: number;
+    sec_per_percent: number;
+    window_hours: number;
+  };
+}
+
+export interface ReconcileMonthlySummary {
   accounts: number;
   enough: number;
   windows: number;
   units: number;
+  late_units: number;
   outside_windows: number;
   outside_units: number;
-  output: Spread;
-  latency: Spread;
-  tokens: Spread;
-  output_sec: number;
-  output_sec_per_unit: number;
+  predicted_units: number;
+  ratio: number;
+  spread: Spread;
 }
 
-export interface ReconcileModelKind {
+export interface ReconcileSessionSummary {
   accounts: number;
-  windows: number;
-  units: number;
-  output_sec_per_unit: number;
-  latency_sec_per_unit: number;
+  covered: number;
+  samples: number;
+  used_percent: number;
+  predicted_percent: number;
+  ratio: number;
+  spread: Spread;
 }
 
 export interface ReconcileModelRow {
   model: string;
-  monthly: ReconcileModelKind;
-  session: ReconcileModelKind;
+  accounts: number;
+  windows: number;
+  units: number;
+  predicted_units: number;
+  ratio: number;
+}
+
+export interface ReconcileModelUse {
+  model: string;
+  windows: number;
+  units: number;
+  predicted_units: number;
+  ratio: number;
+}
+
+export interface ReconcileWindow {
+  from: number;
+  to: number;
+  units: number;
+  attempts: number;
+  predicted_units: number;
+  model?: string;
+  late?: boolean;
+}
+
+export interface ReconcileMonthly {
+  windows: number;
+  units: number;
+  late_units: number;
+  outside_windows: number;
+  outside_units: number;
+  attempts: number;
+  predicted_units: number;
+  ratio: number;
+  /** windows >= min_windows */
+  enough: boolean;
+  models: ReconcileModelUse[];
+  /** Last 8. */
+  recent: ReconcileWindow[];
+}
+
+export interface ReconcileSample {
+  at: number;
+  used_percent: number;
+  predicted_percent: number;
+}
+
+export interface ReconcileSession {
+  /** 5 h of attempt history exist. */
+  covered: boolean;
+  /** Unix time that history began. */
+  covered_from: number;
+  samples: number;
+  used_percent: number;
+  predicted_percent: number;
+  ratio: number;
+  last?: ReconcileSample;
+  /** Last 8 covered samples. */
+  recent: ReconcileSample[];
+}
+
+export interface ReconcileAccountRow {
+  account_id: string;
+  email?: string;
+  display_name?: string;
+  monthly: ReconcileMonthly;
+  session: ReconcileSession;
 }
 
 export interface ReconcileResponse {
   counting_since: number;
   min_windows: number;
-  monthly: ReconcileSummary;
-  session: ReconcileSummary;
+  model: ReconcileModelParams;
+  monthly: ReconcileMonthlySummary;
+  session: ReconcileSessionSummary;
   models: ReconcileModelRow[];
   total: number;
   accounts: ReconcileAccountRow[];

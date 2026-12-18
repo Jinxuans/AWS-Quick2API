@@ -226,10 +226,6 @@ const dict: Record<string, string> = {
   "删除失败 {n} 个": "Failed to delete: {n}",
   "留下空文件夹 {n} 个": "Empty folders left: {n}",
   "清空对话记忆 {n} 次": "Memory resets: {n}",
-  "月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（对中位数 ×{ratio}）；另有 {outside} 单位不是经本网关用掉的。": "Monthly quota check: {windows} windows used {units} units, about {seconds} s of output per unit (×{ratio} of the median); another {outside} units were not used through this gateway.",
-  "月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（窗口不足 {min} 个，暂不比较）；另有 {outside} 单位不是经本网关用掉的。": "Monthly quota check: {windows} windows used {units} units, about {seconds} s of output per unit (fewer than {min} windows, not compared yet); another {outside} units were not used through this gateway.",
-  "月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（对中位数 ×{ratio}）。": "Monthly quota check: {windows} windows used {units} units, about {seconds} s of output per unit (×{ratio} of the median).",
-  "月度配额对照：{windows} 个窗口用掉 {units} 单位，每单位约 {seconds} 秒输出（窗口不足 {min} 个，暂不比较）。": "Monthly quota check: {windows} windows used {units} units, about {seconds} s of output per unit (fewer than {min} windows, not compared yet).",
   "等待在 quick.aws.com 登录": "Waiting for sign-in at quick.aws.com",
   "等待在 AWS 授权页点「允许」": "Waiting for “Allow” on the AWS consent page",
   "正在保存账号": "Saving the account",
@@ -293,6 +289,11 @@ const dict: Record<string, string> = {
   "导入": "Import",
   "出口代理地址": "Proxy URL",
   "支持 http、https、socks5 与 socks5h。留空清除账号自己的代理，改走全局代理；填 {code} 表示直连、不走全局代理。": "Supports http, https, socks5 and socks5h. Leave empty to clear the account's own proxy and use the global one; enter {code} to connect directly, bypassing the global proxy.",
+  "月度配额对照：{windows} 个窗口用掉 {units} 单位，按公式预测 {predicted} 单位（实际 / 预测 ×{ratio}）。": "Monthly quota check: {windows} windows used {units} units; the formula predicts {predicted} units (actual / predicted ×{ratio}).",
+  "月度配额对照：{windows} 个窗口用掉 {units} 单位，按公式预测 {predicted} 单位（窗口不足 {min} 个，暂不比较）。": "Monthly quota check: {windows} windows used {units} units; the formula predicts {predicted} units (fewer than {min} windows, not compared yet).",
+  "其中 {late} 单位是 Quick 晚几分钟才记上的。": "{late} of these units were posted by Quick a few minutes late.",
+  "另有 {outside} 单位不是经本网关用掉的。": "Another {outside} units were not used through this gateway.",
+  "会话配额对照：{samples} 个读数，已用 {used}%，按滚动 {hours} 小时预测 {predicted}%（实际 / 预测 ×{ratio}）。": "Session quota check: {samples} readings, {used}% used against {predicted}% predicted over the rolling {hours} hours (actual / predicted ×{ratio}).",
 };
 
 export default dict;

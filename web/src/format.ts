@@ -5,6 +5,12 @@ export function fmtNum(n: number | undefined | null): string {
   return (Number(n) || 0).toLocaleString("en-US");
 }
 
+/** Quota units (monthly agent minutes): whole numbers once large, one decimal while small. */
+export function fmtUnit(n: number | undefined | null): string {
+  const x = Number(n) || 0;
+  return x >= 100 ? fmtNum(Math.round(x)) : String(Math.round(x * 10) / 10);
+}
+
 export function fmtCompact(n: number | undefined | null): string {
   const x = Number(n) || 0;
   if (x >= 1e9) return (x / 1e9).toFixed(2) + "B";

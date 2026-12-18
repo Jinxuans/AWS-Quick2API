@@ -104,7 +104,8 @@ func TestAdminUsageEndpointsNeedAnAdmin(t *testing.T) {
 }
 
 // A quota reading the store records reaches the comparison: the second
-// reading shows 10 more units, and the two requests in between are the window.
+// reading shows 10 more units, and the two attempts in between, predicted at
+// 5 units each, are the window.
 func TestAdminUsageReconcileFollowsTheStoresQuotaReadings(t *testing.T) {
 	srv := newTestServer(t)
 	now := time.Now().Unix()
@@ -113,8 +114,8 @@ func TestAdminUsageReconcileFollowsTheStoresQuotaReadings(t *testing.T) {
 		return &auth.QuotaInfo{MonthlyUsed: used, MonthlyLimit: 600, MonthlyResetsAt: resets, UpdatedAt: at}
 	}
 	srv.store.UpdateQuota("t1", reading(100, now-600))
-	for range 2 { // 4 s of output each
-		srv.metrics.Record(telemetry.RequestRecord{AccountID: "t1", Model: "quick-fast", Status: "ok", HTTPStatus: 200, LatencyMs: 5000, TTFTMs: 1000, InputTokens: 100})
+	for range 2 { // 600 s of reply after the first text: 300 s, 5 units
+		srv.metrics.RecordQuotaLoad(telemetry.QuotaLoad{Account: "t1", Model: "quick-fast", At: now - 300, StreamMs: 600_000})
 	}
 	srv.store.UpdateQuota("t1", reading(110, now))
 	srv.store.UpdateQuota("ghost", reading(5, now)) // not an account of the store
@@ -131,16 +132,22 @@ func TestAdminUsageReconcileFollowsTheStoresQuotaReadings(t *testing.T) {
 			Windows  int64 `json:"windows"`
 			Units    int64 `json:"units"`
 		} `json:"monthly"`
+		Model struct {
+			Monthly struct {
+				SecPerUnit float64 `json:"sec_per_unit"`
+			} `json:"monthly"`
+		} `json:"model"`
 		Models []struct {
 			Model string `json:"model"`
 		} `json:"models"`
 		Accounts []struct {
 			AccountID string `json:"account_id"`
 			Monthly   struct {
-				Windows          int64   `json:"windows"`
-				Units            int64   `json:"units"`
-				OutputSecPerUnit float64 `json:"output_sec_per_unit"`
-				Enough           bool    `json:"enough"`
+				Windows        int64   `json:"windows"`
+				Units          int64   `json:"units"`
+				PredictedUnits float64 `json:"predicted_units"`
+				Ratio          float64 `json:"ratio"`
+				Enough         bool    `json:"enough"`
 			} `json:"monthly"`
 		} `json:"accounts"`
 	}
@@ -151,8 +158,11 @@ func TestAdminUsageReconcileFollowsTheStoresQuotaReadings(t *testing.T) {
 		t.Fatalf("accounts = %+v, want only t1", out.Accounts)
 	}
 	k := out.Accounts[0].Monthly
-	if k.Windows != 1 || k.Units != 10 || k.OutputSecPerUnit != 0.8 || k.Enough || out.MinWindows != 3 {
-		t.Fatalf("t1 monthly = %+v, min windows %d; want 1 window, 10 units, 0.8 s/unit", k, out.MinWindows)
+	if k.Windows != 1 || k.Units != 10 || k.PredictedUnits != 10 || k.Ratio != 1 || k.Enough || out.MinWindows != 3 {
+		t.Fatalf("t1 monthly = %+v, min windows %d; want 1 window, 10 units against 10 predicted", k, out.MinWindows)
+	}
+	if out.Model.Monthly.SecPerUnit != 60 {
+		t.Fatalf("model = %+v, want the coefficients for the console", out.Model)
 	}
 	if out.Monthly.Accounts != 1 || out.Monthly.Windows != 1 || len(out.Models) != 1 || out.Models[0].Model != "quick-fast" {
 		t.Fatalf("summary = %+v, models %+v", out.Monthly, out.Models)

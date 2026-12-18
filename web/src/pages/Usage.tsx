@@ -58,7 +58,7 @@ export function Usage() {
           options={[
             { value: "overview", label: t("总览") },
             { value: "accounts", label: t("账号 × 模型"), title: t("每个账号用了哪些模型，以及模型输出的耗时") },
-            { value: "reconcile", label: t("配额对照"), title: t("Quick 的配额消耗和耗时是否对得上") },
+            { value: "reconcile", label: t("配额对照"), title: t("Quick 的配额用量和公式预测是否对得上") },
           ]}
         />
       </div>

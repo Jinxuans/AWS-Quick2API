@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"quick2api/internal/quick"
+	"quick2api/internal/telemetry"
 )
 
 // Seamless update (internal/seamless): a successor process serves while this
@@ -76,6 +77,7 @@ type chatTail struct {
 	KeyDigest    string           `json:"key_digest,omitempty"`
 	Cached       bool             `json:"cached,omitempty"`
 	Warm         bool             `json:"warm,omitempty"`
+	QuotaLoads   []telemetry.QuotaLoad `json:"quota_loads,omitempty"`
 }
 
 func newChatTail(m chatMetrics, at time.Time) chatTail {
@@ -83,7 +85,7 @@ func newChatTail(m chatMetrics, at time.Time) chatTail {
 		ID: m.id, Model: m.model, CatalogModel: m.catalogModel, Account: m.account, Stream: m.stream,
 		At: at.UnixNano(), LatencyNs: int64(at.Sub(m.started)), Status: m.status, HTTPStatus: m.httpStatus,
 		Usage: m.usage, Local: m.local, BilledLocal: m.billedLocal, ToolCalls: m.toolCalls, TTFTNs: int64(m.ttft),
-		SessionID: m.sessionID, SessionNew: m.sessionNew, Cached: m.cached, Warm: m.warm,
+		SessionID: m.sessionID, SessionNew: m.sessionNew, Cached: m.cached, Warm: m.warm, QuotaLoads: m.quotaLoads,
 	}
 	if m.apiKey != "" {
 		t.KeyDigest = keyDigest(m.apiKey)
@@ -99,7 +101,7 @@ func (t chatTail) metrics(s *Server) chatMetrics {
 		id: t.ID, model: t.Model, catalogModel: t.CatalogModel, account: t.Account, stream: t.Stream,
 		started: time.Unix(0, t.At).Add(-time.Duration(t.LatencyNs)), status: t.Status, httpStatus: t.HTTPStatus,
 		usage: t.Usage, local: t.Local, billedLocal: t.BilledLocal, toolCalls: t.ToolCalls, ttft: time.Duration(t.TTFTNs),
-		sessionID: t.SessionID, sessionNew: t.SessionNew, cached: t.Cached, warm: t.Warm,
+		sessionID: t.SessionID, sessionNew: t.SessionNew, cached: t.Cached, warm: t.Warm, quotaLoads: t.QuotaLoads,
 	}
 	if t.KeyDigest != "" {
 		// A key removed since the request started no longer has a policy to charge.
