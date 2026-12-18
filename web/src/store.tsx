@@ -8,8 +8,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { api, errMessage, isAbort, setUnauthorizedHandler } from "./api";
-import type { PoolSummary, StatusInfo } from "./types";
+import { api, ApiError, errMessage, isAbort, setUnauthorizedHandler } from "./api";
+import type { PoolSummary, StatusInfo, UpdateInfo } from "./types";
 import { Modal } from "./components/Modal";
 import { Button } from "./components/ui";
 import { t } from "./i18n";
@@ -62,6 +62,8 @@ interface Ctx {
   summary: PoolSummary | null;
   summaryError: string;
   reloadSummary: () => void;
+  update: UpdateInfo | null;
+  checkUpdate: (opts?: { force?: boolean; quiet?: boolean }) => Promise<UpdateInfo | null>;
 }
 
 const AppCtx = createContext<Ctx | null>(null);
@@ -74,6 +76,9 @@ export function useApp(): Ctx {
 
 const AUTO_KEY = "q2a_auto_refresh";
 const TICK_MS = 5000;
+// A new release sits on GitHub for hours; checking every tick would just
+// hammer the server's own 2-minute cache for nothing.
+const UPDATE_CHECK_MS = 60 * 60 * 1000;
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemePref>(readThemePref);
@@ -86,6 +91,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [info, setInfo] = useState<StatusInfo | null>(null);
   const [summary, setSummary] = useState<PoolSummary | null>(null);
   const [summaryError, setSummaryError] = useState("");
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const nextToast = useRef(1);
 
   useEffect(() => {
@@ -182,6 +188,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     api<StatusInfo>("/admin/info").then(setInfo, () => {});
   }, [auth, infoRev]);
 
+  /* GitHub release check: any page can show the badge, not only Settings. */
+  const checkUpdate = useCallback(async (opts: { force?: boolean; quiet?: boolean } = {}) => {
+    try {
+      const data = await api<UpdateInfo>(
+        "/admin/update/check" + (opts.force ? "?force=1" : ""),
+        opts.quiet ? { quiet: true } : undefined,
+      );
+      setUpdate(data);
+      return data;
+    } catch (e) {
+      if (!opts.quiet && !(e instanceof ApiError && e.unauthorized)) {
+        setUpdate({ error: t("检查失败：{error}", { error: errMessage(e) }), error_code: "check_failed" });
+      }
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (auth !== "in") return;
+    void checkUpdate();
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") void checkUpdate();
+    }, UPDATE_CHECK_MS);
+    return () => clearInterval(id);
+  }, [auth, checkUpdate]);
+
   useEffect(() => {
     if (auth !== "in") return;
     const ac = new AbortController();
@@ -201,8 +233,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     () => ({
       theme, setTheme, toast, confirm, auth, authNote, signedIn, signOut,
       autoRefresh, setAutoRefresh, tick, refresh, info, reloadInfo, summary, summaryError, reloadSummary,
+      update, checkUpdate,
     }),
-    [theme, setTheme, toast, confirm, auth, authNote, signedIn, signOut, autoRefresh, setAutoRefresh, tick, refresh, info, reloadInfo, summary, summaryError, reloadSummary],
+    [theme, setTheme, toast, confirm, auth, authNote, signedIn, signOut, autoRefresh, setAutoRefresh, tick, refresh, info, reloadInfo, summary, summaryError, reloadSummary, update, checkUpdate],
   );
 
   return (

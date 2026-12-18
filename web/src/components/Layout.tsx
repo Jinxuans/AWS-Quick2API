@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { NavLink, Outlet, useLocation, useSearchParams } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { useApp } from "../store";
 import { Icon, type IconName } from "../components/Icon";
 import { IconButton, Pill } from "../components/ui";
@@ -110,7 +110,12 @@ export function Layout() {
             <Logo />
             <div className="brand-text">
               <span className="brand-name">quick2api</span>
-              <span className="brand-sub">{info?.version ? `v${info.version.replace(/^v/, "")}` : t("控制台")}</span>
+              <span className="brand-sub">
+                {info?.version ? `v${info.version.replace(/^v/, "")}` : t("控制台")}
+                {app.update?.available && (
+                  <Link to="/settings" className="update-dot" title={t("有新版本 {version} 可更新", { version: app.update.latest ?? "" })} aria-label={t("有新版本")} />
+                )}
+              </span>
             </div>
           </div>
           <nav className="nav">

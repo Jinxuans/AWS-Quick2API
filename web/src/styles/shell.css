@@ -10,7 +10,8 @@
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 18px; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
 .brand-name { font-size: 15px; font-weight: 650; letter-spacing: -0.02em; }
-.brand-sub { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
+.brand-sub { font-size: 11px; color: var(--text-3); font-family: var(--mono); display: inline-flex; align-items: center; gap: 5px; }
+.update-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--primary); flex: none; }
 
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-link {

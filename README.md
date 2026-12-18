@@ -11,6 +11,8 @@
   <img src="docs/screenshots/hero.png" alt="quick2api 控制台概览：账号池状态条、配额、额度跑道、24 小时流量与模型分布" width="860">
 </p>
 
+<p align="center"><a href="https://qm.qq.com/q/isiHUJqKRi">交流群 & 反馈：加入 QQ 交流群</a></p>
+
 > [!IMPORTANT]
 > **合规声明**
 >

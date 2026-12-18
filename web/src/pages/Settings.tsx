@@ -6,6 +6,8 @@ import { fmtFullDateTime } from "../format";
 import { Icon } from "../components/Icon";
 import { Button, ErrorLine, Field, Pill, SearchInput } from "../components/ui";
 import { BILLING_MODES, NewKeyDialog, rich, type KeyList } from "../components/KeyParts";
+import { AboutModal, useAboutModal } from "../components/AboutModal";
+import type { UpdateInfo } from "../types";
 
 /* ───────── wire types ───────── */
 
@@ -31,11 +33,6 @@ interface ConfigView {
 /** A retired key config.yaml still sets, or a retired environment variable still set (env). */
 interface RetiredKey { key: string; note: string; env?: boolean }
 interface ConfigResult { applied?: string[]; restart?: string[] }
-interface UpdateInfo {
-  current?: string; current_known?: boolean; platform?: string; repo?: string; latest?: string; available?: boolean;
-  has_package?: boolean; can_install?: boolean; install_error?: string; applying?: boolean; apply_failure?: string; seamless?: boolean; error?: string; error_code?: string;
-  notes?: string; url?: string; published_at?: string; checked_at?: number;
-}
 
 const APPLY: Record<ConfigField["apply"], [string, "ok" | "info" | "muted"]> = {
   hot: [t("保存即生效"), "ok"],
@@ -376,22 +373,16 @@ function UpdateError({ u }: { u: UpdateInfo }) {
 const UPDATE_WAIT_MS = 3 * 60 * 1000;
 
 function UpdatePanel({ onApplied }: { onApplied: () => void }) {
-  const { toast, confirm } = useApp();
-  const [u, setU] = useState<UpdateInfo | null>(null);
+  const { toast, confirm, info, update: u, checkUpdate } = useApp();
   const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState<{ text: string; tone: "info" | "warn" } | null>(null);
+  const about = useAboutModal(info?.version);
 
   const check = async (force: boolean) => {
     setChecking(true);
-    try {
-      setU(await api<UpdateInfo>("/admin/update/check" + (force ? "?force=1" : "")));
-    } catch (e) {
-      if (!(e instanceof ApiError && e.unauthorized)) setU({ error: t("检查失败：{error}", { error: errMessage(e) }), error_code: "check_failed" });
-    } finally {
-      setChecking(false);
-    }
+    await checkUpdate({ force });
+    setChecking(false);
   };
-  useEffect(() => { void check(false); }, []);
 
   const blocker = (() => {
     if (!u || u.error || !u.available) return "";
@@ -438,16 +429,11 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
         // The old version keeps serving while the new one starts. If the new one
         // cannot, the old one is told and says why: waiting out the three
         // minutes would only hide that.
-        try {
-          const info = await api<UpdateInfo>("/admin/update/check", { quiet: true });
-          if (info.apply_failure) {
-            setU(info);
-            setProgress(null);
-            toast(t("更新失败：{error}", { error: info.apply_failure }), "err");
-            return;
-          }
-        } catch {
-          /* the sign-in may not carry over to the new version; /healthz decides */
+        const chk = await checkUpdate({ quiet: true });
+        if (chk?.apply_failure) {
+          setProgress(null);
+          toast(t("更新失败：{error}", { error: chk.apply_failure }), "err");
+          return;
         }
       }
     }
@@ -456,10 +442,12 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
   };
 
   return (
+    <>
     <section className="card" aria-labelledby="upd-title">
       <div className="card-head">
         <div><h2 className="card-title" id="upd-title">{t("版本与更新")}</h2><p className="card-desc">{u?.checked_at ? t("上次检查 {time}，结果最多缓存 2 分钟。", { time: new Date(u.checked_at * 1000).toLocaleTimeString(locale(), { hour12: false }) }) : t("从 GitHub Releases 检查是否有新版本。")}</p></div>
         <div className="btn-row">
+          <Button size="sm" variant="ghost" icon="info" onClick={about.openManually}>{t("关于")}</Button>
           <Button size="sm" icon="refresh" loading={checking} disabled={!!progress} onClick={() => void check(true)}>{t("检查更新")}</Button>
           <Button size="sm" variant="primary" disabled={!canApply} onClick={() => void apply()}>{t("一键更新")}</Button>
         </div>
@@ -487,5 +475,7 @@ function UpdatePanel({ onApplied }: { onApplied: () => void }) {
         )}
       </div>
     </section>
+    <AboutModal {...about} />
+    </>
   );
 }

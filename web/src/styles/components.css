@@ -204,6 +204,7 @@ dialog.dialog[open] { animation: dialog-in 200ms var(--ease); }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px 8px; }
 .dialog-body { padding: 8px 20px 16px; overflow: auto; display: flex; flex-direction: column; gap: 14px; min-height: 0; font-size: 13px; color: var(--text-2); line-height: 1.6; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--border); }
+.about-dontshow { display: flex; align-items: center; gap: 8px; }
 
 dialog.drawer {
   margin: 0 0 0 auto; height: 100dvh; max-height: 100dvh; width: min(520px, 100vw);

@@ -47,6 +47,7 @@ const PATHS = {
   eye: <><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></>,
   eyeOff: <><path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.4 0 10 8 10 8a17 17 0 0 1-3.2 4.3M6.6 6.6C3.5 8.5 2 12 2 12s3.6 8 10 8a9.7 9.7 0 0 0 5.4-1.6" /><path d="M2 2l20 20" /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /></>,
   pause: <><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></>,
+  star: <path d="m12 2.5 2.76 5.76 6.24.63-4.68 4.4 1.3 6.21L12 16.9l-5.62 2.6 1.3-6.21-4.68-4.4 6.24-.63L12 2.5z" />,
 } as const;
 
 export type IconName = keyof typeof PATHS;

@@ -358,6 +358,28 @@ export interface StatusInfo {
   capacity?: Capacity;
 }
 
+/** GET /admin/update/check: the latest GitHub release against the running build. */
+export interface UpdateInfo {
+  current?: string;
+  current_known?: boolean;
+  platform?: string;
+  repo?: string;
+  latest?: string;
+  available?: boolean;
+  has_package?: boolean;
+  can_install?: boolean;
+  install_error?: string;
+  applying?: boolean;
+  apply_failure?: string;
+  seamless?: boolean;
+  error?: string;
+  error_code?: string;
+  notes?: string;
+  url?: string;
+  published_at?: string;
+  checked_at?: number;
+}
+
 export interface LogEntry {
   seq: number;
   time: string;

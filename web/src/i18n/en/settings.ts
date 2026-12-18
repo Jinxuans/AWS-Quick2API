@@ -222,6 +222,14 @@ const dict: Record<string, string> = {
   "更新内容": "What's new",
   "展开": "Expand",
   "进度": "Progress",
+  "有新版本 {version} 可更新": "Update available: {version}",
+  "关于": "About",
+  "关于 quick2api": "About quick2api",
+  "quick2api 是一个开源的 Amazon Quick 账号池网关：多账号调度、Web 控制台、OpenAI / Anthropic 协议兼容，免费使用。": "quick2api is an open-source Amazon Quick account pool gateway: multi-account scheduling, a web console, and OpenAI/Anthropic protocol compatibility, free to use.",
+  "交流群 & 反馈：加入 QQ 交流群": "Community & feedback: join the QQ group",
+  "有问题或建议？提一个 Issue": "Questions or suggestions? Open an issue",
+  "这个版本不再自动弹出": "Don't show this automatically again for this version",
+  "去 GitHub 点个 Star": "Star us on GitHub",
 };
 
 export default dict;
