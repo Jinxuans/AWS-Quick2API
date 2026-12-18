@@ -986,6 +986,9 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 			translator.finishTools()
 			finished = true
 		case <-hardDeadline.C:
+			// Closing the socket does not end the reply: Quick runs it to the
+			// end and bills it (a probe saw 3.3 min of usage captured, 5 billed).
+			c.stopGeneration()
 			fail(requestTimedOut("Quick cloud reply did not finish within the request timeout"))
 			return
 		case <-idleCh:

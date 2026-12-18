@@ -746,12 +746,15 @@ func TestConversationTurnRunsUntilRequestDeadline(t *testing.T) {
 	manager := newTestManager(t, gateway.srv.URL)
 	gateway.onUserMessage = func(ws *websocket.Conn, payload map[string]any) {
 		_ = emitInnerFrame(ws, map[string]any{"type": "message_start", "message_id": "m1", "payload": map[string]any{"role": "assistant"}})
-		for range 30 {
-			if emitInnerFrame(ws, map[string]any{"type": "text_delta", "message_id": "m1", "payload": map[string]any{"delta": "."}}) != nil {
-				return
+		// Streamed beside the read loop, which must stay free to see the stop.
+		go func() {
+			for range 30 {
+				if emitInnerFrame(ws, map[string]any{"type": "text_delta", "message_id": "m1", "payload": map[string]any{"delta": "."}}) != nil {
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
-			time.Sleep(100 * time.Millisecond)
-		}
+		}()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), turnDeadlineMargin+800*time.Millisecond)
 	defer cancel()
@@ -778,6 +781,12 @@ func TestConversationTurnRunsUntilRequestDeadline(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("the turn must end before the request's deadline, while the client still listens")
 	}
+	// Quick goes on with a reply whose socket closes and bills all of it.
+	waitFor(t, "stop_generation for the timed-out reply", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return len(gateway.stops) == 1 && gateway.stops[0]["message_id"] == "m1"
+	})
 }
 
 func TestConversationImportsHistoryOnce(t *testing.T) {
