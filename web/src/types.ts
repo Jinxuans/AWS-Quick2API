@@ -171,6 +171,7 @@ export interface RequestRecord {
   id: string;
   timestamp: number;
   model: string;
+  requested_model?: string;
   served_model?: string;
   account_id?: string;
   stream: boolean;

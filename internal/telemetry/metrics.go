@@ -13,7 +13,12 @@ import (
 type RequestRecord struct {
 	ID        string `json:"id"`
 	Timestamp int64  `json:"timestamp"`
-	Model     string `json:"model"`
+	// Model is the label the per-model statistics group by: the served model
+	// when Quick reported one, else the catalog tier.
+	Model string `json:"model"`
+	// RequestedModel is the model name the client asked for, kept for the
+	// request list; it can be an alias or a name a key holder varies per request.
+	RequestedModel string `json:"requested_model,omitempty"`
 	// ServedModel is the model Quick reported serving the request, as Quick
 	// names it; "" when it sent no usage.
 	ServedModel string `json:"served_model,omitempty"`

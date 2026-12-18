@@ -112,7 +112,7 @@ func recordOK(r *telemetry.RequestRecord) bool {
 }
 
 func (m matcher) match(r *telemetry.RequestRecord) bool {
-	if m.Model != "" && r.Model != m.Model {
+	if m.Model != "" && r.Model != m.Model && r.RequestedModel != m.Model {
 		return false
 	}
 	if m.Session != "" && r.SessionID != m.Session {
@@ -135,7 +135,7 @@ func (m matcher) match(r *telemetry.RequestRecord) bool {
 	if m.q == "" {
 		return true
 	}
-	for _, field := range [...]string{r.ID, r.AccountID, r.SessionID, r.Model, r.ServedModel} {
+	for _, field := range [...]string{r.ID, r.AccountID, r.SessionID, r.Model, r.RequestedModel, r.ServedModel} {
 		if strings.Contains(strings.ToLower(field), m.q) {
 			return true
 		}

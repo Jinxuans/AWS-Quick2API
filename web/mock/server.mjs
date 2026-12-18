@@ -156,7 +156,8 @@ function metrics() {
     const a = live[i % Math.max(1, live.length)];
     const ok = rnd() > 0.1;
     const lat = Math.floor(2000 + rnd() * 9000);
-    return { id: `chatcmpl-${(1e12 + i * 7919).toString(36)}`, timestamp: now() - i * 41, model: pick(models), served_model: "claude-sonnet-4-5", account_id: a?.id, stream: rnd() < 0.8, tool_calls: rnd() < 0.4 ? 2 : 0, status: ok ? "ok" : "upstream_error", http_status: ok ? 200 : 502, latency_ms: lat, ttft_ms: Math.floor(lat * 0.3), input_tokens: 2000 + Math.floor(rnd() * 3000), output_tokens: 300 + Math.floor(rnd() * 900), cache_read_tokens: 15000 + Math.floor(rnd() * 20000), cache_write_tokens: 800, total_tokens: 20000 + Math.floor(rnd() * 20000), session_id: "sess-" + (i % 9).toString(16).repeat(6), session_new: i % 9 === 0, cached: i === 4, warm: i % 5 === 0 };
+    const requested = pick(models);
+    return { id: `chatcmpl-${(1e12 + i * 7919).toString(36)}`, timestamp: now() - i * 41, model: requested, requested_model: requested, served_model: "claude-sonnet-4-5", account_id: a?.id, stream: rnd() < 0.8, tool_calls: rnd() < 0.4 ? 2 : 0, status: ok ? "ok" : "upstream_error", http_status: ok ? 200 : 502, latency_ms: lat, ttft_ms: Math.floor(lat * 0.3), input_tokens: 2000 + Math.floor(rnd() * 3000), output_tokens: 300 + Math.floor(rnd() * 900), cache_read_tokens: 15000 + Math.floor(rnd() * 20000), cache_write_tokens: 800, total_tokens: 20000 + Math.floor(rnd() * 20000), session_id: "sess-" + (i % 9).toString(16).repeat(6), session_new: i % 9 === 0, cached: i === 4, warm: i % 5 === 0 };
   });
   const sum = (k) => by_model.reduce((s, m) => s + m[k], 0);
   const requests = sum("requests");
@@ -475,8 +476,9 @@ const history = (() => {
     const ok = r() > 0.12;
     const lat = Math.floor(2000 + r() * 9000);
     const sess = Math.floor(r() * 12);
+    const requested = models[Math.floor(r() * models.length)];
     out.push({
-      id: `chatcmpl-h${(1e12 + i * 104729).toString(36)}`, timestamp: ts, model: models[Math.floor(r() * models.length)], served_model: "claude-sonnet-4-5",
+      id: `chatcmpl-h${(1e12 + i * 104729).toString(36)}`, timestamp: ts, model: requested, requested_model: requested, served_model: "claude-sonnet-4-5",
       account_id: live[Math.floor(r() * Math.max(1, live.length))]?.id, stream: r() < 0.8, tool_calls: r() < 0.4 ? 2 : 0,
       status: ok ? "ok" : "upstream_error", http_status: ok ? 200 : 502, latency_ms: lat, ttft_ms: Math.floor(lat * 0.3),
       input_tokens: 2000 + Math.floor(r() * 3000), output_tokens: 300 + Math.floor(r() * 900), cache_read_tokens: 15000 + Math.floor(r() * 20000), cache_write_tokens: 800, total_tokens: 20000 + Math.floor(r() * 20000),
@@ -527,12 +529,12 @@ function historyPage(sp) {
     const x = history[at];
     last = x;
     const isOk = x.status === "ok" && (x.http_status === 0 || (x.http_status >= 200 && x.http_status < 300));
-    if (model && x.model !== model) continue;
+    if (model && x.model !== model && x.requested_model !== model) continue;
     if (status === "interrupted") {
       if (x.status !== "interrupted") continue;
     } else if (status && (status === "ok") !== isOk) continue;
     if (session && x.session_id !== session) continue;
-    if (text && ![x.id, x.account_id, x.session_id, x.model, x.served_model].some((f) => (f ?? "").toLowerCase().includes(text))) continue;
+    if (text && ![x.id, x.account_id, x.session_id, x.model, x.requested_model, x.served_model].some((f) => (f ?? "").toLowerCase().includes(text))) continue;
     entries.push(x);
   }
   const more = at < history.length;
@@ -591,7 +593,7 @@ function liveDetail(id, session) {
   const t0 = cut ? cut.timestamp * 1000 - cut.latency_ms : (run.started ?? flightStart(run));
   const acct = cut ? cut.account_id : flightAccount(run.acct ?? 0);
   const events = [
-    { type: "turn_start", t: t0, model: rec.model, mode: "smart", effort: "high", stream: rec.stream, msgs: 9, tools: 14 },
+    { type: "turn_start", t: t0, model: rec.requested_model || rec.model, mode: "smart", effort: "high", stream: rec.stream, msgs: 9, tools: 14 },
     { type: "message", t: t0 + 1, role: "user", blocks: [{ type: "text", chars: 240 }] },
     { type: "attempt", t: t0 + 6, n: 1, account: acct, path: "reuse", reason: "hit" },
   ];

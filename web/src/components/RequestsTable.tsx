@@ -79,6 +79,8 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
         <tbody>
           {list.map((r) => {
             const clickable = link.enabled && !!r.id;
+            const requested = r.requested_model || r.model;
+            const served = r.served_model || (r.requested_model ? "" : r.model);
             return (
               <tr
                 key={r.id + r.timestamp}
@@ -90,8 +92,8 @@ export function RequestsTable({ rows, limit, detailed, onSession }: { rows: Requ
               >
                 <td className="mono">{fmtClock(r.timestamp)}</td>
                 <td>
-                  <div className="mono cell-main truncate" style={{ maxWidth: 220 }}>{r.model}</div>
-                  {r.served_model && r.served_model !== r.model && <div className="cell-sub mono truncate" style={{ maxWidth: 220 }}>{r.served_model}</div>}
+                  <div className="mono cell-main truncate" style={{ maxWidth: 220 }} title={r.requested_model ? t("请求模型") : undefined}>{requested}</div>
+                  {served && served !== requested && <div className="cell-sub mono truncate" style={{ maxWidth: 220 }} title={t("实际模型")}>{served}</div>}
                 </td>
                 <td className="col-hide-sm"><div className="truncate" style={{ maxWidth: 220 }} title={r.account_id}>{r.account_id ? shortAccountId(r.account_id) : "-"}</div></td>
                 <td className="col-hide-md">

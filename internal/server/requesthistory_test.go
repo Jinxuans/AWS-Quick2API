@@ -194,6 +194,9 @@ func TestAdminRequestsFilters(t *testing.T) {
 		if i == 17 {
 			rec.ServedModel, rec.AccountID = "Claude-Haiku-X", "Acct-Special"
 		}
+		if i == 18 {
+			rec.RequestedModel = "Requested-Alias"
+		}
 	})
 	pick := func(keep func(telemetry.RequestRecord) bool) []telemetry.RequestRecord {
 		var out []telemetry.RequestRecord
@@ -217,6 +220,8 @@ func TestAdminRequestsFilters(t *testing.T) {
 		{"status err", url.Values{"status": {"err"}}, pick(func(r telemetry.RequestRecord) bool { return !ok(r) })},
 		{"session", url.Values{"session": {"s_one"}}, pick(func(r telemetry.RequestRecord) bool { return r.SessionID == "s_one" })},
 		{"q served model", url.Values{"q": {"haiku-x"}}, pick(func(r telemetry.RequestRecord) bool { return r.ID == "req-017" })},
+		{"q requested model", url.Values{"q": {"requested-alias"}}, pick(func(r telemetry.RequestRecord) bool { return r.ID == "req-018" })},
+		{"model requested", url.Values{"model": {"Requested-Alias"}}, pick(func(r telemetry.RequestRecord) bool { return r.ID == "req-018" })},
 		{"q account", url.Values{"q": {"ACCT-SPECIAL"}}, pick(func(r telemetry.RequestRecord) bool { return r.ID == "req-017" })},
 		{"q id", url.Values{"q": {"req-05"}}, pick(func(r telemetry.RequestRecord) bool { return strings.Contains(r.ID, "req-05") })},
 		{"combined", url.Values{"model": {"quick-fast"}, "status": {"err"}}, pick(func(r telemetry.RequestRecord) bool { return r.Model == "quick-fast" && !ok(r) })},
@@ -294,6 +299,9 @@ func TestRequestHistoryMirrorsRecentAndSurvivesReset(t *testing.T) {
 	}
 	if body.Entries[1].SessionID != "s_hist" {
 		t.Fatalf("entries = %+v", body.Entries)
+	}
+	if body.Entries[1].RequestedModel != "quick-opus-5.5" || body.Entries[1].Model != "quick-smart" {
+		t.Fatalf("requested/served labels = %q / %q, want quick-opus-5.5 / quick-smart", body.Entries[1].RequestedModel, body.Entries[1].Model)
 	}
 
 	if w := serveWith(srv, http.MethodPost, "/admin/metrics/reset", bearer(historyAdminKey)); w.Code != http.StatusOK {

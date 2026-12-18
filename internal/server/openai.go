@@ -940,21 +940,26 @@ func (s *Server) recordChatMetrics(m chatMetrics) {
 func (s *Server) applyChatMetrics(m chatMetrics, at time.Time) {
 	latency := at.Sub(m.started)
 	s.prom.observeTurn(m, latency)
+	requestedModel := m.model
+	if requestedModel == "" {
+		requestedModel = m.catalogModel
+	}
 	rec := telemetry.RequestRecord{
-		ID:         m.id,
-		Timestamp:  at.Unix(),
-		Model:      m.modelLabel(),
-		AccountID:  m.account,
-		Stream:     m.stream,
-		ToolCalls:  m.toolCalls,
-		Status:     m.status,
-		HTTPStatus: m.httpStatus,
-		LatencyMs:  latency.Milliseconds(),
-		TTFTMs:     m.ttft.Milliseconds(),
-		SessionID:  m.sessionID,
-		SessionNew: m.sessionNew,
-		Cached:     m.cached,
-		Warm:       m.warm,
+		ID:             m.id,
+		Timestamp:      at.Unix(),
+		Model:          m.modelLabel(),
+		RequestedModel: requestedModel,
+		AccountID:      m.account,
+		Stream:         m.stream,
+		ToolCalls:      m.toolCalls,
+		Status:         m.status,
+		HTTPStatus:     m.httpStatus,
+		LatencyMs:      latency.Milliseconds(),
+		TTFTMs:         m.ttft.Milliseconds(),
+		SessionID:      m.sessionID,
+		SessionNew:     m.sessionNew,
+		Cached:         m.cached,
+		Warm:           m.warm,
 	}
 	if m.ttft > 0 && rec.TTFTMs == 0 {
 		// Sub-millisecond output is still output; 0 would read as "none".
