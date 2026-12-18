@@ -20,6 +20,12 @@ const SERVER_TIME = /\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC[+-]\d{2}:\d{2}/;
 function localize(a: PoolAlert, summary: PoolSummary | null): { title: string; detail?: string } {
   const n = a.count;
   const time = a.detail?.match(SERVER_TIME)?.[0];
+  if (a.id.startsWith("served_model_drift")) {
+    return {
+      title: t("模型路由漂移：{mode}", { mode: a.mode ?? "" }),
+      detail: t("最近 {turns} 轮的多数模型是 {recent}，24 小时多数是 {majority}", { turns: n, recent: a.recent_model ?? "", majority: a.majority_model ?? "" }),
+    };
+  }
   switch (a.id) {
     case "pool_empty_config":
       return { title: t("还没有账号"), detail: t("用「添加账号」登录或导入账号") };

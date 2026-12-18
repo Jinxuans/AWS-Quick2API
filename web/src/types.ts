@@ -92,6 +92,9 @@ export interface PoolAlert {
   detail?: string;
   count: number;
   state?: AccountState;
+  mode?: string;
+  recent_model?: string;
+  majority_model?: string;
 }
 
 export interface UpstreamHealth {

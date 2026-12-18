@@ -199,6 +199,11 @@ func TestServedModelMonitorCountsAndAlerts(t *testing.T) {
 	if alerts[1].details["mode"] != "smart" || alerts[1].details["recent"] != "claude-opus-5-5" || alerts[1].details["majority"] != "claude-sonnet-5" {
 		t.Fatalf("mode alert = %+v", alerts[1])
 	}
+	drift := m.driftAlerts()
+	if len(drift) != 1 || drift[0].ID != "served_model_drift:smart" || drift[0].Level != "warning" ||
+		drift[0].Mode != "smart" || drift[0].RecentModel != "claude-opus-5-5" || drift[0].MajorityModel != "claude-sonnet-5" {
+		t.Fatalf("default drift alerts = %+v", drift)
+	}
 
 	snap := m.snapshot()
 	if len(snap.Modes) != 1 || snap.Modes[0].Mode != "smart" || snap.Modes[0].Total != 50 ||
@@ -216,5 +221,42 @@ func TestServedModelMonitorCountsAndAlerts(t *testing.T) {
 	m.record("a1", "smart", opus)
 	if got := m.snapshot().Modes[0]; got.Total != 1 || got.Majority != "claude-opus-5-5" {
 		t.Fatalf("after pruning = %+v", got)
+	}
+	if got := m.driftAlerts(); len(got) != 0 {
+		t.Fatalf("drift alerts after pruning = %+v, want none", got)
+	}
+}
+
+// The console shows a mode's served-model drift in the default pool alerts,
+// without alert_webhook_url configured.
+func TestAccountSummaryShowsServedModelDriftByDefault(t *testing.T) {
+	srv := poolFixture(t)
+	sonnet := &quick.TurnUsage{ServedModelID: "us.anthropic.claude-sonnet-5"}
+	opus := &quick.TurnUsage{ServedModelID: "us.anthropic.claude-opus-5-5"}
+	for range 25 {
+		srv.served.record("a", "smart", sonnet)
+	}
+	for range 20 {
+		srv.served.record("b", "smart", opus)
+	}
+	w := poolCall(srv, http.MethodGet, "/admin/accounts/summary", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("summary = %d %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Alerts []poolAlert `json:"alerts"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	var found *poolAlert
+	for i := range body.Alerts {
+		if body.Alerts[i].ID == "served_model_drift:smart" {
+			found = &body.Alerts[i]
+		}
+	}
+	if found == nil || found.Level != "warning" || found.Mode != "smart" ||
+		found.RecentModel != "claude-opus-5-5" || found.MajorityModel != "claude-sonnet-5" {
+		t.Fatalf("alerts = %+v, want served_model_drift:smart", body.Alerts)
 	}
 }

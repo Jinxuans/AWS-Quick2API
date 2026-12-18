@@ -24,6 +24,7 @@
   - 宽松参数：`temperature` / `top_p` / `top_k` 会被忽略而不是报错，`tool_choice` 与 `response_format` 转为提示指令，`stop` 在本地截断。Quick 不理会 `max_tokens` / `max_completion_tokens` / `max_output_tokens`，网关按估算在上限处截断，见[「固定行为」](configuration.md#固定行为)。
   - 自动统计输入、缓存命中（`prompt_tokens_details.cached_tokens`）与输出 Token。
   - **响应里的 `model` 是实际服务的模型**：三种协议都按各自规范，用 Quick 每轮 `turn_usage` 报告的 `served_model_id` 填写响应的 `model`，而不是原样回显请求里的 `quick-smart`。Quick 报的是 Bedrock 模型 ID（如 `us.anthropic.claude-opus-5-5`），返回前去掉跨区域推理前缀（`us.` / `eu.` / `apac.` / `global.` 等）、`anthropic.` 与版本后缀 `-v1:0`，写成 Anthropic 官方 API 的名字（`claude-opus-5-5`），客户端据此识别上下文窗口与价格；非 Anthropic 模型原样返回。非流式响应用本轮的报告；流式响应要在本轮用量到达前就写出 `model`，所以用同一账号、同一档位上一轮报告的模型（Quick 可能在不同账号上用不同模型服务同一档位，例如某账号的 smart 改由 Sonnet 服务，因此不跨账号共用），某账号某档位第一次流式请求仍回显请求的模型名；Responses 流最后的 `response.completed` / `response.incomplete` / `response.failed` 改用本轮报告的模型。请求日志 `turn_end.served_model` 与控制台请求列表、请求详情按 Quick 的原始 ID 记录实际模型；`/v1/models` 与按模型统计仍按请求的模型名。
+  - **模型路由漂移默认告警**：网关按档位统计近 24 小时实际 `served_model`，当某档位最近 20 轮多数模型与 24 小时多数不一致时，无需任何配置就会在控制台账号池提醒里显示“模型路由漂移”，同时写入运行日志；配置了 `alert_webhook_url` 时仍会额外推送 `served_model_changed`。
 - **高可靠多账号池与调度**
   - **按剩余配额分配新对话**：后台每 10 分钟查询一次各账号的 `profile/usage`，账号每完成 20 轮也会立即重查；查询量按这个间隔均匀摊开，每分钟最多 30 个账号。月度已耗尽的账号在重置时间前最多每 6 小时重查一次，重置时间一过立即重查；会话窗口重置后也立即重查，不等下一个周期。新对话在可用账号中按权重随机选取，权重 = 会话配额剩余比例 × 月度配额剩余比例 × 空闲连接占比，最近连接失败的账号权重按 10 分钟半衰期下调；尚未查到配额的账号按中等权重参与。是加权随机而不是总选最高分，所以同时到达的新对话会分散到几个好账号上，各账号用量逐渐拉平。已有对话仍优先回到原账号以复用云端会话；冷却中或已禁用的账号不参与。
   - 自动后台提前刷新 AWS `sso-oidc` `access_token` 并原子持久化（`0600` 权限）。

@@ -313,6 +313,10 @@ type poolAlert struct {
 	Count  int    `json:"count"`
 	// State is the account state the console filters to when the alert is clicked.
 	State string `json:"state,omitempty"`
+	// Served-model drift fields let the console localize the alert.
+	Mode          string `json:"mode,omitempty"`
+	RecentModel   string `json:"recent_model,omitempty"`
+	MajorityModel string `json:"majority_model,omitempty"`
 }
 
 // accountsSummary describes the whole pool, not the filtered page.
@@ -557,6 +561,8 @@ func (s *Server) handleAdminAccountList(w http.ResponseWriter, r *http.Request) 
 	if start := (page - 1) * size; start < len(rows) {
 		items = rows[start:min(start+size, len(rows))]
 	}
+	sum := summarize(statuses, time.Now(), s.conf().Location())
+	sum.Alerts = sortAlerts(append(sum.Alerts, s.served.driftAlerts()...))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total":     len(statuses),
 		"matched":   len(rows),
@@ -564,7 +570,7 @@ func (s *Server) handleAdminAccountList(w http.ResponseWriter, r *http.Request) 
 		"page_size": size,
 		"pages":     pages,
 		"items":     items,
-		"summary":   summarize(statuses, time.Now(), s.conf().Location()),
+		"summary":   sum,
 	})
 }
 
@@ -593,13 +599,15 @@ func (s *Server) handleAdminAccountSummary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	sum := summarize(s.store.Statuses(), time.Now(), s.conf().Location())
+	sum.Alerts = append(sum.Alerts, s.served.driftAlerts()...)
 	up := s.health.Report()
 	if up.Status == "degraded" {
-		sum.Alerts = sortAlerts(append(sum.Alerts, poolAlert{
+		sum.Alerts = append(sum.Alerts, poolAlert{
 			ID: "upstream_degraded", Level: "warning", Title: "上游近期请求异常率偏高",
 			Detail: "近 " + strconv.Itoa(up.WindowSec/60) + " 分钟 5xx " + strconv.Itoa(int(up.ErrorRate*100)) + "%",
-		}))
+		})
 	}
+	sum.Alerts = sortAlerts(sum.Alerts)
 	writeJSON(w, http.StatusOK, poolSummaryResponse{
 		accountsSummary:   sum,
 		ActiveConnections: s.manager.ActiveConnections(),

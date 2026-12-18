@@ -137,6 +137,8 @@ const dict: Record<string, string> = {
   "最早 {time} 到期，到期后不再有额度，月度重置也不恢复": "Earliest end: {time}. After that there is no quota, and the monthly reset will not restore it.",
   "1 个账号首轮技能装载经常落空": "1 account often misses the first-turn skill preload",
   "{n} 个账号首轮技能装载经常落空": "{n} accounts often miss the first-turn skill preload",
+  "模型路由漂移：{mode}": "Model routing drift: {mode}",
+  "最近 {turns} 轮的多数模型是 {recent}，24 小时多数是 {majority}": "The last {turns} turns mostly served {recent}; the 24-hour majority is {majority}",
   "查看": "View",
   "{n} 项需要关注": "{n} items need attention",
   "{state}：{n} 个（{pct}%）· {hint}": "{state}: {n} ({pct}%) · {hint}",

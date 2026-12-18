@@ -1,6 +1,8 @@
 package server
 
 import (
+	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strings"
@@ -140,6 +142,48 @@ func (m *servedModels) record(accountID, agentMode string, usage *quick.TurnUsag
 			onMismatch(ev.key, ev.message, ev.details)
 		}
 	}
+	for _, ev := range events {
+		if strings.HasPrefix(ev.key, "mode:") {
+			log.Printf("[served] warning: %s mode=%v recent=%v majority=%v", ev.message, ev.details["mode"], ev.details["recent"], ev.details["majority"])
+		}
+	}
+}
+
+// driftAlerts returns a pool alert for every mode whose recent turns mostly
+// name a model different from its 24-hour majority. The console shows these
+// without any configuration; the optional webhook receives the same event
+// through onMismatch.
+func (m *servedModels) driftAlerts() []poolAlert {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	modes := make([]string, 0, len(m.recent))
+	for mode := range m.recent {
+		modes = append(modes, mode)
+	}
+	sort.Strings(modes)
+	var alerts []poolAlert
+	for _, mode := range modes {
+		recent := m.recent[mode]
+		if len(recent) < servedTurnsPerMode {
+			continue
+		}
+		majority := m.majorityLocked(mode)
+		recentMajority := majorityOf(recent)
+		if majority == "" || recentMajority == majority {
+			continue
+		}
+		alerts = append(alerts, poolAlert{
+			ID:            "served_model_drift:" + mode,
+			Level:         "warning",
+			Title:         "模型路由漂移：" + mode,
+			Detail:        fmt.Sprintf("最近 %d 轮的多数模型是 %s，24 小时多数是 %s", len(recent), recentMajority, majority),
+			Count:         len(recent),
+			Mode:          mode,
+			RecentModel:   recentMajority,
+			MajorityModel: majority,
+		})
+	}
+	return alerts
 }
 
 // majorityLocked is the most served model for a mode over 24 hours; ties go

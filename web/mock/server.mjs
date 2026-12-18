@@ -128,6 +128,11 @@ function summary() {
   if (states.auth) alerts.push({ id: "auth_attention", level: "warning", title: `${states.auth} 个账号需要重新登录`, count: states.auth, state: "auth" });
   if (states.subscription_expired) alerts.push({ id: "subscription_expired", level: "warning", title: `${states.subscription_expired} 个账号试用/订阅已过期`, count: states.subscription_expired, state: "subscription_expired" });
   if (refreshSoon) alerts.push({ id: "refresh_expiring", level: "info", title: `${refreshSoon} 个账号的刷新令牌 72 小时内到期`, count: refreshSoon });
+  alerts.push({
+    id: "served_model_drift:smart", level: "warning", title: "模型路由漂移：smart",
+    detail: "最近 20 轮的多数模型是 claude-opus-5-5，24 小时多数是 claude-sonnet-5-5",
+    count: 20, mode: "smart", recent_model: "claude-opus-5-5", majority_model: "claude-sonnet-5-5",
+  });
   const rank = { critical: 0, warning: 1, info: 2 };
   alerts.sort((a, b) => rank[a.level] - rank[b.level]);
   const outposts_busy = [...outpostJobs.keys()].filter((id) => outpostJob(id)?.busy).length;
