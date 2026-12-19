@@ -995,10 +995,19 @@ func (s *Store) Statuses() []AccountStatus {
 // HasAvailable reports whether PickAccount could pick an account right now:
 // one that is enabled, signed in, out of cooldown and under its quota stop.
 func (s *Store) HasAvailable() bool {
+	return s.HasAvailableExcluding(nil)
+}
+
+// HasAvailableExcluding reports whether any account outside exclude could be
+// picked right now.
+func (s *Store) HasAvailableExcluding(exclude map[string]bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now()
 	for _, a := range s.accounts {
+		if exclude[a.ID] {
+			continue
+		}
 		if a.usable() && s.availableLocked(a, now) {
 			return true
 		}

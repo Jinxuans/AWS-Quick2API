@@ -23,6 +23,14 @@ const (
 	maxBodyBytes = 64 << 20
 )
 
+// queueWaitFor is queueWait, shortened by tests through connectionWait.
+func (s *Server) queueWaitFor() time.Duration {
+	if s.connectionWait > 0 {
+		return s.connectionWait
+	}
+	return queueWait
+}
+
 // requestTimeoutFor is the timeout of a request at effort, as
 // models.NormalizeReasoningEffort names it.
 func (s *Server) requestTimeoutFor(effort string) time.Duration {

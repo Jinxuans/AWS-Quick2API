@@ -89,14 +89,14 @@ func writeBodyError(w http.ResponseWriter, err error) {
 // drain-pool account (including a warm spare allowed by that same policy);
 // sticky/pending routes and off/observe always return false. commitHysteresis
 // is true only for a request's first selection attempt.
-func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, retryRefusal, simple, avoidDrain, commitHysteresis bool, onlyAccount string, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, bool, error) {
+func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude, allowed map[string]bool, retryRefusal, simple, avoidDrain, commitHysteresis bool, onlyAccount string, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, bool, error) {
 	prefix := request.Messages
 	if len(prefix) > 0 {
 		prefix = prefix[:len(prefix)-1]
 	}
 	if len(prefix) > 0 {
 		stickyKey := chat.Key("", target.AgentMode, request.System, prefix)
-		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] && (onlyAccount == "" || accountID == onlyAccount) {
+		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] && (allowed == nil || allowed[accountID]) && (onlyAccount == "" || accountID == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, accountID); err == nil {
 				s.notePriorityRoute(accountID, "sticky", simple, false, rl)
 				acct, events, err := s.turnWithRefresh(ctx, acct, target, request, true, retryRefusal, false, rl)
@@ -110,7 +110,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// request has to reach the account holding it, or another account imports
 	// the history instead and the session waits out its retire time (240 s).
 	if ids := trailingToolResultIDs(request.Messages); len(ids) > 0 {
-		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] && (onlyAccount == "" || id == onlyAccount) {
+		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] && (allowed == nil || allowed[id]) && (onlyAccount == "" || id == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
 				if s.conf().Debug {
 					log.Printf("[chat] waiting for these tool results: account=%s req=%s", id, requestID(ctx))
@@ -129,13 +129,13 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// would pick its account for this request (so a simple drain request does
 	// not bypass the drain pool, and a normal request does not land on a
 	// low-balance account).
-	baseOpts := auth.PickOptions{Exclude: exclude, Load: s.manager.ConnectionLoad, Simple: simple && !avoidDrain, CommitHysteresis: commitHysteresis, OnlyAccount: onlyAccount}
+	baseOpts := auth.PickOptions{Exclude: exclude, Allowed: allowed, Load: s.manager.ConnectionLoad, Simple: simple && !avoidDrain, CommitHysteresis: commitHysteresis, OnlyAccount: onlyAccount}
 	for _, id := range s.manager.WarmSpareAccounts() {
-		if exclude[id] || (onlyAccount != "" && id != onlyAccount) {
+		if exclude[id] || (allowed != nil && !allowed[id]) || (onlyAccount != "" && id != onlyAccount) {
 			continue
 		}
-		allowed, drainSelected := s.store.AccountAllowedForNewTurn(id, baseOpts)
-		if !allowed {
+		ok, drainSelected := s.store.AccountAllowedForNewTurn(id, baseOpts)
+		if !ok {
 			continue
 		}
 		if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
@@ -152,7 +152,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// saturated non-drain stock account instead of falling back to drain.
 	saturated := make(map[string]bool)
 	for _, status := range s.store.Statuses() {
-		if !exclude[status.ID] && s.manager.Saturated(status.ID) {
+		if !exclude[status.ID] && (allowed == nil || allowed[status.ID]) && s.manager.Saturated(status.ID) {
 			saturated[status.ID] = true
 		}
 	}
@@ -268,13 +268,24 @@ func accountFault(code string) bool {
 // which repeating on several different accounts means the request itself is
 // the cause, not any one of them.
 func sameErrorExempt(code string) bool {
-	switch strings.ToLower(code) {
+	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "connect_failed", "connect_timeout", "connection_limit", "rate_limit_exceeded",
 		"auth_error", "auth_refresh",
 		"stream_closed", "session_stale", "delivery_failure", "internalfailure", "branch_failed",
 		"skill_preload_missing", "stream_idle_timeout", "request_timeout",
 		"soft_refusal", "tools_rejected",
-		"rate_limited", "usage_blocked", "usage_limit", "empty_reply", "empty_stream", "frame_too_large":
+		"rate_limited", "usage_blocked", "usage_limit", "empty_reply", "empty_stream", "frame_too_large",
+		// Raw Quick codes classifyErrorFrame leaves as their own code:
+		// connection/session/refresh/stall/tool-write transients that a
+		// different account or fresh session can resolve. System-level raw
+		// codes (service_error, service_overloaded,
+		// internalserverexception, serviceunavailableexception) stay tracked.
+		"timeout", "stream_interrupted", "buffered_stream_exhausted", "permissionwritefailure",
+		"client_gone", "server_restarting",
+		// Client mistakes and guardrail decisions are not cross-account
+		// system errors either.
+		"context_length_exceeded", "context_overflow", "invalid_request", "request_too_large",
+		"content_filter", "content_filtered", "guardrail_blocked":
 		return true
 	}
 	return false

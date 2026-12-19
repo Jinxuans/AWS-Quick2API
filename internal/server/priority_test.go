@@ -29,7 +29,8 @@ func priorityTestServerWithIDs(t *testing.T, tenantURL string, ids ...string) *S
 	t.Helper()
 	entries := make([]string, 0, len(ids))
 	for _, id := range ids {
-		entries = append(entries, `{"id":"`+id+`","tenant_url":"`+tenantURL+`","access_token":"token-`+id+`","access_token_expiry":2000000000,
+		entries = append(entries, `{"id":"`+id+`","tenant_url":"`+tenantURL+`","client_id":"cid","client_secret":"csec",`+
+			`"access_token":"token-`+id+`","access_token_expiry":2000000000,"refresh_token":"refresh-`+id+`",
 		 "runtime":{"usage_tracked":true,"first_used_at":100}}`)
 	}
 	dir := newAccountsDir(t, `{"accounts":[`+strings.Join(entries, ",")+`]}`)
@@ -525,7 +526,7 @@ func TestPrioritySaturatedStockQueuesInsteadOfDrain(t *testing.T) {
 	request := chat.Request{Messages: []chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "hold"}}}}}
 	var firstIDs []string
 	for range 2 {
-		acct, _, _, err := srv.startTurn(ctx, target, request, map[string]bool{}, false, false, false, true, "", nil)
+		acct, _, _, err := srv.startTurn(ctx, target, request, map[string]bool{}, nil, false, false, false, true, "", nil)
 		if err != nil {
 			t.Fatalf("holding turn failed: %v", err)
 		}
@@ -536,7 +537,7 @@ func TestPrioritySaturatedStockQueuesInsteadOfDrain(t *testing.T) {
 			t.Fatalf("holding turns should occupy normal accounts, got %v", firstIDs)
 		}
 	}
-	acct, _, _, err := srv.startTurn(ctx, target, request, map[string]bool{}, false, false, false, false, "", nil)
+	acct, _, _, err := srv.startTurn(ctx, target, request, map[string]bool{}, nil, false, false, false, false, "", nil)
 	if err == nil || !quick.IsConnectionLimit(err) {
 		t.Fatalf("saturated ordinary pick = account %q err %v, want PoolSaturated", acct.ID, err)
 	}
@@ -762,5 +763,46 @@ func TestPriorityWarmSpareDrainUsageBlockedRetriesNormal(t *testing.T) {
 	}
 	if events["drain_failure"] != 0 {
 		t.Fatalf("warm spare drain failure = %v, want 0", events)
+	}
+}
+
+// A drain attempt whose auth refresh fails at the rotation cap terminates
+// instead of retrying: it counts one drain_failure and no drain_retry.
+func TestPriorityDrainAuthRefreshCapCountsFailureNotRetry(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := priorityTestServerWithIDs(t, stub.srv.URL, "drain", "normal")
+	cfg := *srv.conf()
+	cfg.MaxAccountRotations = 1
+	cfg.SameErrorStopCount = 0
+	srv.cfg.Store(&cfg)
+	srv.setPriority(cfg)
+	logDir, logger := attachRotationLog(t, srv)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		_ = emitGatewayFrame(ws, map[string]any{"type": "error", "code": "auth_error", "message": "ExpiredToken"})
+	}
+	if _, err := srv.store.SetReadOnly(); err != nil {
+		t.Fatal(err)
+	}
+	w := postAPI(srv, "/v1/chat/completions", `{"model":"quick-fast","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"code":"upstream_error"`) {
+		t.Fatalf("got %d %s, want 502 upstream_error", w.Code, w.Body.String())
+	}
+	srv.prom.mu.Lock()
+	events := map[string]int64{}
+	for event, value := range srv.prom.priorityEvents {
+		events[event] = value
+	}
+	srv.prom.mu.Unlock()
+	if events["drain_selected"] != 1 {
+		t.Fatalf("drain_selected = %d, want 1 (%v)", events["drain_selected"], events)
+	}
+	if events["drain_retry"] != 0 {
+		t.Fatalf("capped drain auth_refresh counted drain_retry = %d, want 0 (%v)", events["drain_retry"], events)
+	}
+	if events["drain_failure"] != 1 {
+		t.Fatalf("capped drain auth_refresh counted drain_failure = %d, want 1 (%v)", events["drain_failure"], events)
+	}
+	if stop, _ := rotationSummaryFor(t, logDir, logger, w.Header().Get("X-Request-Id")); stop != "rotation_cap" {
+		t.Fatalf("rotation_summary stop_reason = %q, want rotation_cap", stop)
 	}
 }

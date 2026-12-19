@@ -66,6 +66,10 @@ type Server struct {
 	keepAlive      time.Duration
 	maxBody        int64
 	requestTimeout time.Duration
+	// connectionWait overrides queueWait for tests; onConnectionWait, when
+	// set, runs after the request joins the connection queue.
+	connectionWait   time.Duration
+	onConnectionWait func()
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
@@ -897,17 +901,22 @@ func (s *Server) handleModelGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type retryDirective struct {
-	kind       string // "", "stale_conn", "auth_refresh", "rotate_account"
-	eventKind  string // upstream event kind for stream usage/rate errors, e.g. usage_blocked
-	errMsg     string
-	status     string // "ok" or error code
-	httpStatus int
-	backoff    time.Duration
-	usage      *quick.TurnUsage
-	toolCalls  int
-	finish     string    // the reply's finish reason when it finished
-	firstOut   time.Time // when the first reply output reached the sink; zero when none
-	firstText  time.Time // when Quick sent the first reply text, before any filter; zero when none
+	kind      string // "", "stale_conn", "auth_refresh", "rotate_account"
+	eventKind string // upstream event kind for stream usage/rate errors, e.g. usage_blocked
+	errMsg    string
+	// rotateBlocked marks a retryable/rotatable failure that could not be
+	// retried or rotated only because the request's rotation cap or pool was
+	// exhausted. pumpTurn already answered the client with its normal
+	// terminal status and code.
+	rotateBlocked bool
+	status        string // "ok" or error code
+	httpStatus    int
+	backoff       time.Duration
+	usage         *quick.TurnUsage
+	toolCalls     int
+	finish        string    // the reply's finish reason when it finished
+	firstOut      time.Time // when the first reply output reached the sink; zero when none
+	firstText     time.Time // when Quick sent the first reply text, before any filter; zero when none
 }
 
 // chatMetrics is one finished request as the metrics feed records it.

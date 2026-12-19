@@ -79,6 +79,11 @@ type PickOptions struct {
 	// excluded for this request only). It must not influence global
 	// hysteresis commits.
 	Exclude map[string]bool
+	// Allowed, when non-nil, restricts candidates to the named accounts
+	// inside the store lock. The server passes the accounts a request
+	// already attempted once max_account_rotations is reached so a
+	// concurrent Reload cannot add a selectable account outside the cap.
+	Allowed map[string]bool
 	// Saturated names accounts with no free Quick connection right now.
 	// They are left out of the selectable pool for this pick, but still
 	// count as existing candidates for the drain fallback and fresh-reserve
@@ -351,6 +356,9 @@ func (s *Store) readyCandidates(opts PickOptions, settings PrioritySettings, now
 		if opts.OnlyAccount != "" && a.ID != opts.OnlyAccount {
 			continue
 		}
+		if opts.Allowed != nil && !opts.Allowed[a.ID] {
+			continue
+		}
 		if opts.Exclude[a.ID] || !s.availableLocked(a, now) {
 			continue
 		}
@@ -546,7 +554,10 @@ func (s *Store) planPriority(ready []priorityCandidate, settings PrioritySetting
 		// is empty and the caller queues for it rather than falling to drain.
 		if len(stockAll) == 0 {
 			if len(freshAll) > 0 {
-				return withNoDrain(priorityPlan{selected: freshSel, fallback: PriorityFallbackNoStockFresh, freshTriggered: true})
+				// All fresh accounts saturated: selected is empty so the
+				// caller queues, and freshTriggered stays false because no
+				// fresh account can actually take the request.
+				return withNoDrain(priorityPlan{selected: freshSel, fallback: PriorityFallbackNoStockFresh, freshTriggered: len(freshSel) > 0})
 			}
 			return withNoDrain(priorityPlan{selected: drainSel, fallback: PriorityFallbackDrainFallback})
 		}
@@ -574,7 +585,11 @@ func (s *Store) planPriority(ready []priorityCandidate, settings PrioritySetting
 			if hysteresis {
 				p.fallback = PriorityFallbackHysteresisFresh
 			}
-			if len(freshAll) > 0 {
+			// Only a fresh account that can actually take a connection is a
+			// trigger: an all-saturated fresh pool is treated as no
+			// selectable fresh (the caller queues), and must not open the
+			// global hysteresis hold.
+			if len(freshSel) > 0 {
 				p.freshTriggered = true
 			} else {
 				p.triggerFresh = false
@@ -583,13 +598,13 @@ func (s *Store) planPriority(ready []priorityCandidate, settings PrioritySetting
 			if p.fallback == "" {
 				p.fallback = PriorityFallbackNone
 			}
-			if commit && p.triggerFresh && len(freshAll) > 0 {
+			if commit && p.triggerFresh && len(freshSel) > 0 {
 				s.setFreshHysteresis(now, gen)
 			}
 			return withNoDrain(p)
 		}
 		p := priorityPlan{selected: stockSel, fallback: PriorityFallbackNone}
-		if len(freshAll) > 0 {
+		if len(freshSel) > 0 {
 			p.freshBlocked = true
 			p.fallback = PriorityFallbackFreshBlocked
 		}
@@ -731,6 +746,9 @@ func (s *Store) setFreshHysteresis(now time.Time, gen uint64) {
 // unchanged there).
 func (s *Store) AccountAllowedForNewTurn(id string, opts PickOptions) (allowed, drainSelected bool) {
 	if opts.OnlyAccount != "" && id != opts.OnlyAccount {
+		return false, false
+	}
+	if opts.Allowed != nil && !opts.Allowed[id] {
 		return false, false
 	}
 	settings, gen := s.prioritySnapshot()

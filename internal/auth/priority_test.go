@@ -1034,3 +1034,129 @@ func TestPriorityFreshOverflowOpensWithConnectionTriggerDisabled(t *testing.T) {
 		t.Fatalf("saturated stock with disabled free-connection trigger did not open fresh: %+v", res)
 	}
 }
+
+// A fully saturated fresh pool is not a fresh trigger: it must not report
+// FreshReserveTriggered or commit the global hysteresis hold, and once fresh
+// recovers it is still held back while stock capacity is adequate.
+func TestPrioritySaturatedFreshDoesNotTriggerHysteresis(t *testing.T) {
+	store := newPickStore(t, "proven", "fresh")
+	priorityMarkProven(store, "proven")
+	priorityMarkFresh(store, "fresh")
+	now := time.Now()
+	priorityQuota(store, "proven", 500, 90, now)
+	priorityQuota(store, "fresh", 500, 90, now)
+	prioritySeedCapacity(store, 100)
+	store.SetAccountPriority(PrioritySettings{Mode: PrioritySoft, ReserveFresh: true, MinRunwaySec: 1800, MinFreeConnections: 1,
+		DrainMaxMonthlyLeft: 150, DrainMinRemainingUnits: 10, HysteresisSec: 60})
+	busyStock := func(id string) (int, int) {
+		if id == "proven" {
+			return 0, 5
+		}
+		return 5, 5
+	}
+	res, err := store.PickAccountPolicy(context.Background(), PickOptions{
+		Saturated: map[string]bool{"fresh": true}, Load: busyStock, CommitHysteresis: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.FreshReserveTriggered {
+		t.Fatalf("saturated fresh pool reported FreshReserveTriggered: %+v", res)
+	}
+	if res.Account.ID != "proven" {
+		t.Fatalf("pick = %s, want proven while fresh is saturated", res.Account.ID)
+	}
+	store.priorityMu.Lock()
+	until := store.freshOpenUntil
+	store.priorityMu.Unlock()
+	if !until.IsZero() {
+		t.Fatalf("saturated fresh pool committed hysteresis until %v", until)
+	}
+
+	// Fresh recovered and stock has ample capacity: no residual hysteresis
+	// may open fresh.
+	plenty := priorityLoad(5, 5)
+	for range 20 {
+		res, err := store.PickAccountPolicy(context.Background(), PickOptions{Load: plenty, CommitHysteresis: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Account.ID == "fresh" || res.FreshReserveTriggered || !res.FreshReserveBlocked {
+			t.Fatalf("recovered fresh leaked through residual hysteresis: %+v", res)
+		}
+	}
+
+	// With no stock at all, fresh saturated still yields ErrAllCoolingDown
+	// and no trigger or hysteresis commit.
+	onlyFresh := newPickStore(t, "fresh")
+	priorityMarkFresh(onlyFresh, "fresh")
+	priorityQuota(onlyFresh, "fresh", 500, 90, now)
+	onlyFresh.SetAccountPriority(PrioritySettings{Mode: PrioritySoft, ReserveFresh: true, MinRunwaySec: 1800, MinFreeConnections: 1,
+		DrainMaxMonthlyLeft: 150, DrainMinRemainingUnits: 10, HysteresisSec: 60})
+	res, err = onlyFresh.PickAccountPolicy(context.Background(), PickOptions{
+		Saturated: map[string]bool{"fresh": true}, Load: priorityLoad(5, 5), CommitHysteresis: true,
+	})
+	if err != ErrAllCoolingDown {
+		t.Fatalf("saturated only-fresh pick = %+v, %v; want ErrAllCoolingDown", res, err)
+	}
+	if res.FreshReserveTriggered {
+		t.Fatalf("saturated only-fresh reported FreshReserveTriggered: %+v", res)
+	}
+	onlyFresh.priorityMu.Lock()
+	until = onlyFresh.freshOpenUntil
+	onlyFresh.priorityMu.Unlock()
+	if !until.IsZero() {
+		t.Fatalf("saturated only-fresh committed hysteresis until %v", until)
+	}
+}
+
+// Allowed restricts selection inside the store lock, so a Reload that adds a
+// new account while a request is capped can never select it.
+func TestPriorityAllowedRestrictsPickAcrossReload(t *testing.T) {
+	store := newPickStore(t, "a", "b")
+	now := time.Now()
+	for _, id := range []string{"a", "b"} {
+		priorityMarkProven(store, id)
+		priorityQuota(store, id, 500, 90, now)
+	}
+	allowed := map[string]bool{"a": true}
+	for range 20 {
+		res, err := store.PickAccountPolicy(context.Background(), PickOptions{Allowed: allowed, Load: priorityLoad(5, 5)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Account.ID != "a" {
+			t.Fatalf("Allowed pick = %s, want a", res.Account.ID)
+		}
+	}
+	if _, err := store.PickAccountPolicy(context.Background(), PickOptions{Allowed: map[string]bool{"missing": true}}); err != ErrAllCoolingDown {
+		t.Fatalf("Allowed missing pick error = %v, want ErrAllCoolingDown", err)
+	}
+	if ok, _ := store.AccountAllowedForNewTurn("b", PickOptions{Allowed: allowed}); ok {
+		t.Fatal("AccountAllowedForNewTurn allowed an account outside Allowed")
+	}
+
+	// Concurrently keep reloading the directory with a newly added account
+	// while draws are restricted to the original account.
+	writeAccountFiles(t, store.dir, `{"accounts":[
+		{"id":"a","tenant_url":"`+testTenant+`","access_token":"at","access_token_expiry":2000000000},
+		{"id":"b","tenant_url":"`+testTenant+`","access_token":"at","access_token_expiry":2000000000},
+		{"id":"c","tenant_url":"`+testTenant+`","access_token":"at","access_token_expiry":2000000000}]}`)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			_, _ = store.Reload()
+		}
+	}()
+	for range 200 {
+		res, err := store.PickAccountPolicy(context.Background(), PickOptions{Allowed: allowed, Load: priorityLoad(5, 5)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Account.ID != "a" {
+			t.Fatalf("Allowed pick during Reload = %s, want a", res.Account.ID)
+		}
+	}
+	<-done
+}

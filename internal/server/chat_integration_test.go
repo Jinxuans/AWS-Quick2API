@@ -38,8 +38,11 @@ type gatewayStub struct {
 	userInfoStatus   int
 	// userInfoCalls counts user-info requests that reached the stub;
 	// userInfoDelay holds each one open unless its client leaves first.
+	// onUserInfo, when set, runs with the call number after the stub has
+	// recorded the call and outside its lock.
 	userInfoCalls int
 	userInfoDelay time.Duration
+	onUserInfo    func(call int)
 	// refusePuts answers that many upcoming putOutpost calls with a 400;
 	// putTokens is the access token, naming the account, of every call.
 	refusePuts int
@@ -127,6 +130,7 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 	mux.HandleFunc("/integration/quick-work/user-info", func(w http.ResponseWriter, r *http.Request) {
 		stub.mu.Lock()
 		stub.userInfoCalls++
+		calls := stub.userInfoCalls
 		delay := stub.userInfoDelay
 		stub.mu.Unlock()
 		if delay > 0 {
@@ -135,6 +139,12 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 			case <-r.Context().Done():
 				return
 			}
+		}
+		stub.mu.Lock()
+		hook := stub.onUserInfo
+		stub.mu.Unlock()
+		if hook != nil {
+			hook(calls)
 		}
 		stub.mu.Lock()
 		failing := stub.userInfoFailures > 0
