@@ -279,4 +279,3 @@ func lookupName(rs []Route, norm string) (ModelSpec, string, bool) {
 	}
 	return ModelSpec{}, "", false
 }
-
