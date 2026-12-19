@@ -128,6 +128,11 @@ type TurnRequest struct {
 	// the step announced more (toolstep.go): the client asked for one call
 	// per reply, and the step's other calls come with the next requests.
 	NoParallelTools bool
+	// NoSticky keeps a turn from claiming the conversation-prefix sticky
+	// binding (stick.go), used by the soft scheduler's simple one-shot drain
+	// requests so a later continuation does not stick to a low-balance
+	// account (docs/internal/gateway-ban-hardening-plan.md task 3).
+	NoSticky bool
 
 	// Staging inputs, derived by Turn for oversized frames.
 	ThreadID               string

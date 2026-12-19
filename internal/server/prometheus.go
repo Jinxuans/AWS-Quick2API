@@ -45,6 +45,7 @@ func (h *promHistogram) observe(seconds float64) {
 
 type promRequestKey struct{ protocol, status, code, model string }
 type promTokenKey struct{ kind, model string }
+type promPriorityKey struct{ tier, fallback string }
 
 // promMetrics is the exposition state the server records as turns finish.
 // Labels are bounded on the way in: model names are sanitized and capped.
@@ -55,16 +56,90 @@ type promMetrics struct {
 	ttft     map[string]*promHistogram
 	tokens   map[promTokenKey]int64
 	alerts   map[string]int64
+	// rotationStops counts requests by why account rotation stopped
+	// (normalizeStopReason), see docs/internal/gateway-ban-hardening-plan.md
+	// task 1.
+	rotationStops map[string]int64
+	// priorityPicks and priorityEvents observe the soft scheduling policy
+	// (docs/internal/gateway-ban-hardening-plan.md task 3); both labels are
+	// normalized to small fixed sets.
+	priorityPicks  map[promPriorityKey]int64
+	priorityEvents map[string]int64
 }
 
 func newPromMetrics() *promMetrics {
 	return &promMetrics{
-		requests: make(map[promRequestKey]int64),
-		duration: make(map[string]*promHistogram),
-		ttft:     make(map[string]*promHistogram),
-		tokens:   make(map[promTokenKey]int64),
-		alerts:   make(map[string]int64),
+		requests:       make(map[promRequestKey]int64),
+		duration:       make(map[string]*promHistogram),
+		ttft:           make(map[string]*promHistogram),
+		tokens:         make(map[promTokenKey]int64),
+		alerts:         make(map[string]int64),
+		rotationStops:  make(map[string]int64),
+		priorityPicks:  make(map[promPriorityKey]int64),
+		priorityEvents: make(map[string]int64),
 	}
+}
+
+// normalizeStopReason keeps the rotation-stop counter's cardinality bounded
+// to the categories task 1 asks for; any other terminal reason (an ordinary
+// error code unrelated to rotation) is counted as "other" here, though it is
+// still recorded in full on the per-request rotation_summary diagnostic.
+func normalizeStopReason(reason string) string {
+	switch reason {
+	case "ok", "rotation_cap", "same_error", "client_gone", "no_account":
+		return reason
+	}
+	return "other"
+}
+
+// countRotationStop books one request against the rotation-stop counter.
+func (p *promMetrics) countRotationStop(reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rotationStops[normalizeStopReason(reason)]++
+}
+
+func normalizePriorityTier(tier string) string {
+	switch tier {
+	case auth.PriorityTierDrain, auth.PriorityTierProven, auth.PriorityTierFresh, auth.PriorityTierUnknown:
+		return tier
+	}
+	return auth.PriorityTierUnknown
+}
+
+func normalizePriorityFallback(fallback string) string {
+	switch fallback {
+	case auth.PriorityFallbackOff, auth.PriorityFallbackNone, auth.PriorityFallbackDrain,
+		auth.PriorityFallbackDrainEmpty, auth.PriorityFallbackDrainFallback,
+		auth.PriorityFallbackFreshBlocked, auth.PriorityFallbackNoStockFresh,
+		auth.PriorityFallbackFreeFresh, auth.PriorityFallbackCapacityUnknown,
+		auth.PriorityFallbackRunwayFresh, auth.PriorityFallbackRunwayUnknown,
+		auth.PriorityFallbackTrialFresh, auth.PriorityFallbackHysteresisFresh,
+		"sticky", "pending", "warm_spare":
+		return fallback
+	}
+	return "other"
+}
+
+func normalizePriorityEvent(event string) string {
+	switch event {
+	case "classify_simple", "classify_normal", "fresh_reserve_triggered", "fresh_reserve_blocked",
+		"drain_selected", "drain_fallback", "drain_usage_blocked", "drain_retry", "drain_failure":
+		return event
+	}
+	return "other"
+}
+
+func (p *promMetrics) countPriorityPick(tier, fallback string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.priorityPicks[promPriorityKey{tier: normalizePriorityTier(tier), fallback: normalizePriorityFallback(fallback)}]++
+}
+
+func (p *promMetrics) countPriorityEvent(event string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.priorityEvents[normalizePriorityEvent(event)]++
 }
 
 // protocolForID reads the protocol from the request id the edge assigned.
@@ -190,6 +265,18 @@ func (s *Server) writePrometheus(w io.Writer, now time.Time) {
 	for event, value := range p.alerts {
 		alerts[event] = value
 	}
+	rotationStops := make(map[string]int64, len(p.rotationStops))
+	for reason, value := range p.rotationStops {
+		rotationStops[reason] = value
+	}
+	priorityPicks := make(map[promPriorityKey]int64, len(p.priorityPicks))
+	for key, value := range p.priorityPicks {
+		priorityPicks[key] = value
+	}
+	priorityEvents := make(map[string]int64, len(p.priorityEvents))
+	for event, value := range p.priorityEvents {
+		priorityEvents[event] = value
+	}
 	p.mu.Unlock()
 
 	var b strings.Builder
@@ -240,6 +327,44 @@ func (s *Server) writePrometheus(w io.Writer, now time.Time) {
 	for _, key := range tokenKeys {
 		fmt.Fprintf(&b, "quick2api_tokens_total{kind=%q,model=%q} %d\n",
 			promEscape(key.kind), promEscape(key.model), tokens[key])
+	}
+
+	fmt.Fprintf(&b, "# HELP quick2api_rotation_stops_total Requests by why account rotation stopped: ok, rotation_cap (max_account_rotations), same_error (same_error_stop_count), client_gone, no_account, or other.\n")
+	fmt.Fprintf(&b, "# TYPE quick2api_rotation_stops_total counter\n")
+	reasonKeys := make([]string, 0, len(rotationStops))
+	for reason := range rotationStops {
+		reasonKeys = append(reasonKeys, reason)
+	}
+	sort.Strings(reasonKeys)
+	for _, reason := range reasonKeys {
+		fmt.Fprintf(&b, "quick2api_rotation_stops_total{reason=%q} %d\n", promEscape(reason), rotationStops[reason])
+	}
+
+	fmt.Fprintf(&b, "# HELP quick2api_priority_picks_total New-conversation account selections by priority tier and fallback reason.\n")
+	fmt.Fprintf(&b, "# TYPE quick2api_priority_picks_total counter\n")
+	pickKeys := make([]promPriorityKey, 0, len(priorityPicks))
+	for key := range priorityPicks {
+		pickKeys = append(pickKeys, key)
+	}
+	sort.Slice(pickKeys, func(i, j int) bool {
+		if pickKeys[i].tier != pickKeys[j].tier {
+			return pickKeys[i].tier < pickKeys[j].tier
+		}
+		return pickKeys[i].fallback < pickKeys[j].fallback
+	})
+	for _, key := range pickKeys {
+		fmt.Fprintf(&b, "quick2api_priority_picks_total{tier=%q,fallback=%q} %d\n",
+			promEscape(key.tier), promEscape(key.fallback), priorityPicks[key])
+	}
+	fmt.Fprintf(&b, "# HELP quick2api_priority_events_total Soft scheduling observation events: classify_simple, classify_normal, fresh_reserve_triggered, fresh_reserve_blocked, drain_selected, drain_fallback, drain_usage_blocked, drain_retry, drain_failure, or other.\n")
+	fmt.Fprintf(&b, "# TYPE quick2api_priority_events_total counter\n")
+	priorityEventKeys := make([]string, 0, len(priorityEvents))
+	for event := range priorityEvents {
+		priorityEventKeys = append(priorityEventKeys, event)
+	}
+	sort.Strings(priorityEventKeys)
+	for _, event := range priorityEventKeys {
+		fmt.Fprintf(&b, "quick2api_priority_events_total{event=%q} %d\n", promEscape(event), priorityEvents[event])
 	}
 
 	fmt.Fprintf(&b, "# HELP quick2api_alerts_sent_total Alerts delivered to the webhook by event.\n")

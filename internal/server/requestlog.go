@@ -222,6 +222,17 @@ func (l *requestLog) attempt(account string, sticky bool, route quick.Route) {
 	})
 }
 
+// prioritySelect records the soft scheduling decision for the upcoming
+// attempt (l.attempts+1, matching the attempt number rl.attempt will assign).
+func (l *requestLog) prioritySelect(account, tier, fallback, via string, simple bool) {
+	if l == nil || l.turn == nil {
+		return
+	}
+	l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts + 1, Event: "priority_select", Detail: map[string]any{
+		"account": account, "tier": tier, "fallback": fallback, "via": via, "simple": simple,
+	}})
+}
+
 // attemptFailed notes that the current attempt's session never started.
 func (l *requestLog) attemptFailed(err error) {
 	if l != nil && err != nil {
@@ -249,6 +260,20 @@ func (l *requestLog) queuedToolCall() {
 		return
 	}
 	l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: "queued_tool_call"})
+}
+
+// rotationSummary records one request's account-rotation shape: how many
+// attempts it made, how many different accounts it tried, and why it
+// stopped rotating — "ok", "rotation_cap", "same_error", "client_gone",
+// "no_account", or the specific error code for an unrelated terminal
+// failure (see docs/internal/gateway-ban-hardening-plan.md task 1).
+func (l *requestLog) rotationSummary(attempts, accounts int, stopReason string) {
+	if l == nil {
+		return
+	}
+	l.turn.Diagnostic(convlog.Diagnostic{N: l.attempts, Event: "rotation_summary", Detail: map[string]any{
+		"attempts": attempts, "distinct_accounts": accounts, "stop_reason": stopReason,
+	}})
 }
 
 // closeFailed writes the pending setup failure with the recovery that

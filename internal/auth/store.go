@@ -381,6 +381,19 @@ type accountRuntime struct {
 	// isolation is the latest check of what the account keeps across
 	// conversations (quick/isolation.go), totals since the gateway started.
 	isolation *IsolationInfo
+	// importedAt is when the account was first added to the store (Unix
+	// seconds), or 0 when unknown (runtimestate.go's RuntimeState.ImportedAt).
+	// It is set once, by UpsertAccounts, and never changed by Load/Reload,
+	// which only restore whatever a file already holds.
+	importedAt int64
+	// firstUsedAt is when a turn first actually ran on the account in this
+	// gateway (Unix seconds), or 0 when never used here
+	// (runtimestate.go's RuntimeState.FirstUsedAt).
+	firstUsedAt int64
+	// usageTracked marks an account whose lifecycle has been tracked since
+	// it was first added; false with firstUsedAt == 0 means an old account
+	// whose usage is unknown (runtimestate.go's RuntimeState.UsageTracked).
+	usageTracked bool
 }
 
 // Store manages the account pool, quota-weighted selection, cooldowns, per-account proxies, and OIDC refresh.
@@ -422,6 +435,13 @@ type Store struct {
 	// readOnly is set by SetReadOnly once a successor process owns the
 	// account files: nothing may write them or rotate a refresh token after.
 	readOnly atomic.Bool
+	// priority holds the soft scheduling settings and generation (priority.go);
+	// nil or mode off keeps the historical weighted draw unchanged.
+	priority atomic.Pointer[priorityConfigState]
+	// priorityMu guards freshOpenUntil, the hysteresis deadline through
+	// which fresh accounts stay open after a capacity trigger (priority.go).
+	priorityMu     sync.Mutex
+	freshOpenUntil time.Time
 }
 
 // ErrReadOnly is what a change to the account files, or a token refresh,
@@ -994,58 +1014,6 @@ func (s *Store) PickAccount(ctx context.Context) (Account, error) {
 // LoadFunc reports how many of an account's Quick connections are free and
 // how many it may hold.
 type LoadFunc func(accountID string) (free, capacity int)
-
-// PickAccountExcluding selects an available account not in exclude. Each
-// candidate is drawn with probability proportional to its weight: quota
-// left, free connections (from load, when given) and recent health. A
-// weighted draw, not the best account, so that concurrent new conversations
-// spread over the good accounts instead of piling onto one.
-func (s *Store) PickAccountExcluding(ctx context.Context, exclude map[string]bool, load LoadFunc) (Account, error) {
-	type candidate struct {
-		id     string
-		weight float64
-	}
-	s.mu.RLock()
-	hasEnabled := false
-	now := time.Now()
-	ready := make([]candidate, 0, len(s.accounts))
-	for _, a := range s.accounts {
-		if !a.usable() {
-			continue
-		}
-		hasEnabled = true
-		if !exclude[a.ID] && s.availableLocked(a, now) {
-			ready = append(ready, candidate{id: a.ID, weight: s.weightLocked(a.ID, now)})
-		}
-	}
-	s.mu.RUnlock()
-
-	if !hasEnabled {
-		return Account{}, errors.New("no enabled quick accounts")
-	}
-	if len(ready) == 0 {
-		return Account{}, ErrAllCoolingDown
-	}
-
-	total := 0.0
-	for i := range ready {
-		// Outside s.mu: load reads the connection manager's own lock.
-		if load != nil {
-			ready[i].weight *= loadFactor(load(ready[i].id))
-		}
-		total += ready[i].weight
-	}
-	chosen := ready[len(ready)-1].id
-	draw := s.random() * total
-	for _, c := range ready {
-		if draw < c.weight {
-			chosen = c.id
-			break
-		}
-		draw -= c.weight
-	}
-	return s.EnsureFresh(ctx, chosen, false)
-}
 
 const (
 	// unknownQuotaWeight stands in for an account whose quota has not been

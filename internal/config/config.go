@@ -75,6 +75,70 @@ type Config struct {
 	UserTimezone string `yaml:"user_timezone"`
 	// MaxConcurrentTurn caps the turns running against Quick at once.
 	MaxConcurrentTurn int `yaml:"max_concurrent_turns"`
+	// MaxAccountRotations caps how many different accounts one request may
+	// try before it gives up and returns the last upstream error instead of
+	// rotating further; 0 lifts the cap, trying every account in the pool as
+	// before. See docs/internal/gateway-ban-hardening-plan.md task 1.
+	MaxAccountRotations int `yaml:"max_account_rotations"`
+	// SameErrorStopCount stops a request from rotating once this many
+	// different accounts have reported the identical request-level error in
+	// a row: that error is the request's own content, not any one account's
+	// fault, so trying yet another account would not help. Failures another
+	// account may resolve on its own — a connection failure, the account's
+	// connection limit, an auth refresh, a stale or stalled stream, a tool
+	// registration refusal — are excluded and keep their original
+	// limited-retry/rotation handling. 0 disables the check.
+	SameErrorStopCount int `yaml:"same_error_stop_count"`
+	// AccountPriorityMode selects the soft scheduling policy of
+	// docs/internal/gateway-ban-hardening-plan.md task 3: "off" keeps the
+	// existing weighted draw, "observe" records what the policy would do
+	// without changing the draw, and "soft" applies fresh-account reserve
+	// and/or simple one-shot drain pools when those switches are on.
+	// Normalized case-insensitively with surrounding whitespace trimmed.
+	AccountPriorityMode string `yaml:"account_priority_mode"`
+	// ReserveFreshEnabled keeps fresh accounts (imported here but not yet
+	// used for a turn) out of new-conversation selection while existing
+	// stock has enough capacity. Only soft mode changes selection; observe
+	// records whether it would block or open them.
+	ReserveFreshEnabled bool `yaml:"reserve_fresh_enabled"`
+	// FreshReserveMinRunwaySec opens fresh accounts when the monthly runway
+	// of the stock candidates (non-fresh and non-drain, using capacity.go's
+	// exhausted/trial rules and the observed burn rate) is below this many
+	// seconds; 0 disables this trigger. A missing, stale or unknown runway
+	// reading falls back to allowing fresh accounts (the conservative choice).
+	FreshReserveMinRunwaySec int `yaml:"fresh_reserve_min_runway_sec"`
+	// FreshReserveMinFreeConnections opens fresh accounts when the existing
+	// stock candidates have fewer free Quick connections than this; 0
+	// disables this trigger. An unavailable connection-load reading falls
+	// back to allowing fresh accounts.
+	FreshReserveMinFreeConnections int `yaml:"fresh_reserve_min_free_connections"`
+	// DrainSimpleEnabled lets conservatively classified simple one-shot
+	// requests use low-balance proven accounts (drain pool) first, while
+	// ordinary requests avoid those accounts as new-conversation choices.
+	DrainSimpleEnabled bool `yaml:"drain_simple_enabled"`
+	// DrainMaxMonthlyLeft is the monthly quota left (production quota units)
+	// at or below which a proven account counts as low-balance/drain
+	// eligible; 0 effectively disables the drain pool since only exhausted
+	// accounts qualify.
+	DrainMaxMonthlyLeft int `yaml:"drain_max_monthly_left"`
+	// DrainMinRemainingUnits is the safety margin both monthly and session
+	// quota left must meet for an account to enter the drain pool; 0 leaves
+	// no extra margin (still requires a fresh reading and a non-exhausted
+	// account).
+	DrainMinRemainingUnits int `yaml:"drain_min_remaining_units"`
+	// DrainMaxInputTokens is the largest estimated input (existing byte and
+	// image estimate) a request may have to be classified simple one-shot;
+	// 0 disables simple classification.
+	DrainMaxInputTokens int `yaml:"drain_max_input_tokens"`
+	// DrainMaxOutputTokens is the largest client-supplied output limit a
+	// request may have to be classified simple one-shot (a request with no
+	// limit is never simple); 0 disables simple classification.
+	DrainMaxOutputTokens int `yaml:"drain_max_output_tokens"`
+	// PriorityHysteresisSec keeps fresh accounts open for this many seconds
+	// after a capacity/connection trigger opened them, so a single recovered
+	// pick does not immediately close and reopen them again; 0 disables the
+	// hysteresis hold.
+	PriorityHysteresisSec int `yaml:"priority_hysteresis_sec"`
 	// OrphanGraceSec is how long a session waiting for tool results is kept
 	// after another request of the same customer shows its conversation went
 	// on without them, in seconds. Parallel sub-agents sharing a history look
@@ -104,6 +168,27 @@ type Config struct {
 	// AlertWebhookURL receives the owner's operational alerts; "" turns them
 	// off. The message format follows the URL's host (alerts.FormatFor).
 	AlertWebhookURL string `yaml:"alert_webhook_url"`
+	// ImportBatchBucketSec groups accounts by their automatically recorded
+	// import time (internal/auth RuntimeState.ImportedAt) into buckets this
+	// many seconds wide, aligned to the Unix epoch, so alerts.go can tell
+	// accounts imported together from unrelated ones without any visible
+	// batch/source label. An account whose import time is unknown (recorded
+	// before this field existed) never joins a batch. <= 0 takes the
+	// default. See docs/internal/gateway-ban-hardening-plan.md task 2.
+	ImportBatchBucketSec int `yaml:"import_batch_bucket_sec"`
+	// BatchSuspendAlertCount is how many accounts of the same import batch
+	// must newly turn auth_state=suspended within BatchSuspendAlertWindowSec
+	// of each other before alerts.go raises one aggregated
+	// account_auth_lost_batch alert for the batch, in addition to the
+	// existing per-account account_auth_lost alert. 0 turns the aggregated
+	// alert off.
+	BatchSuspendAlertCount int `yaml:"batch_suspend_alert_count"`
+	// BatchSuspendAlertWindowSec bounds how far apart, in seconds, newly
+	// suspended accounts of the same batch may be for BatchSuspendAlertCount
+	// to trigger, and throttles repeats of that alert for the same batch:
+	// once raised, further suspensions in the batch update it again only
+	// after this many seconds. <= 0 takes the default.
+	BatchSuspendAlertWindowSec int `yaml:"batch_suspend_alert_window_sec"`
 	// SeamlessUpdate runs the gateway as a master process plus a worker so an
 	// update hands the listeners to the new version without refusing a request
 	// (Linux and macOS; other systems ignore it). On by default.
@@ -148,6 +233,49 @@ const (
 	DefaultAffinityWaitMinTokens = 50000
 )
 
+// The defaults of max_account_rotations and same_error_stop_count.
+const (
+	DefaultMaxAccountRotations = 4
+	DefaultSameErrorStopCount  = 3
+)
+
+// The defaults of import_batch_bucket_sec, batch_suspend_alert_count and
+// batch_suspend_alert_window_sec (gateway-ban-hardening-plan.md task 2).
+const (
+	DefaultImportBatchBucketSec       = 300
+	DefaultBatchSuspendAlertCount     = 3
+	DefaultBatchSuspendAlertWindowSec = 7200
+)
+
+// The defaults of account_priority_mode and its switches
+// (docs/internal/gateway-ban-hardening-plan.md task 3).
+const (
+	PriorityModeOff     = "off"
+	PriorityModeObserve = "observe"
+	PriorityModeSoft    = "soft"
+
+	DefaultAccountPriorityMode      = PriorityModeOff
+	DefaultFreshReserveMinRunwaySec = 1800
+	DefaultFreshReserveMinFreeConns = 1
+	DefaultDrainMaxMonthlyLeft      = 150
+	DefaultDrainMinRemainingUnits   = 10
+	DefaultDrainMaxInputTokens      = 4096
+	DefaultDrainMaxOutputTokens     = 1024
+	DefaultPriorityHysteresisSec    = 60
+)
+
+// NormalizeAccountPriorityMode returns mode as the gateway stores it ("off",
+// "observe" or "soft"), "" for an empty one, or an error naming the values it
+// takes.
+func NormalizeAccountPriorityMode(mode string) (string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "", PriorityModeOff, PriorityModeObserve, PriorityModeSoft:
+		return mode, nil
+	}
+	return "", fmt.Errorf("account_priority_mode must be %q, %q or %q, got %q", PriorityModeOff, PriorityModeObserve, PriorityModeSoft, mode)
+}
+
 // The billing modes of billing_mode and of a key's policy.
 const (
 	// BillingUpstream bills the usage Quick reports: its own prompt and
@@ -174,22 +302,35 @@ func NormalizeBillingMode(mode string) (string, error) {
 // Default returns safe loopback-only defaults.
 func Default() Config {
 	return Config{
-		ListenAddrs:           []string{"127.0.0.1:18082"},
-		DataDir:               "data",
-		UserLocale:            "en-US",
-		UserTimezone:          "UTC",
-		MaxConcurrentTurn:     200,
-		OrphanGraceSec:        DefaultOrphanGraceSec,
-		AffinityWaitSec:       DefaultAffinityWaitSec,
-		AffinityWaitMinTokens: DefaultAffinityWaitMinTokens,
-		BillingMode:           BillingUpstream,
-		LogRetentionDays:      14,
-		RequestHistoryDays:    DefaultRequestHistoryDays,
-		RequestLogContent:     ContentOff,
-		TrustedProxies:        []string{"127.0.0.1/32", "::1/128"},
-		ClientIPHeader:        DefaultClientIPHeader,
-		SeamlessUpdate:        true,
-		ModelRoutes:           models.DefaultRoutes(),
+		ListenAddrs:                    []string{"127.0.0.1:18082"},
+		DataDir:                        "data",
+		UserLocale:                     "en-US",
+		UserTimezone:                   "UTC",
+		MaxConcurrentTurn:              200,
+		MaxAccountRotations:            DefaultMaxAccountRotations,
+		SameErrorStopCount:             DefaultSameErrorStopCount,
+		AccountPriorityMode:            DefaultAccountPriorityMode,
+		FreshReserveMinRunwaySec:       DefaultFreshReserveMinRunwaySec,
+		FreshReserveMinFreeConnections: DefaultFreshReserveMinFreeConns,
+		DrainMaxMonthlyLeft:            DefaultDrainMaxMonthlyLeft,
+		DrainMinRemainingUnits:         DefaultDrainMinRemainingUnits,
+		DrainMaxInputTokens:            DefaultDrainMaxInputTokens,
+		DrainMaxOutputTokens:           DefaultDrainMaxOutputTokens,
+		PriorityHysteresisSec:          DefaultPriorityHysteresisSec,
+		ImportBatchBucketSec:           DefaultImportBatchBucketSec,
+		BatchSuspendAlertCount:         DefaultBatchSuspendAlertCount,
+		BatchSuspendAlertWindowSec:     DefaultBatchSuspendAlertWindowSec,
+		OrphanGraceSec:                 DefaultOrphanGraceSec,
+		AffinityWaitSec:                DefaultAffinityWaitSec,
+		AffinityWaitMinTokens:          DefaultAffinityWaitMinTokens,
+		BillingMode:                    BillingUpstream,
+		LogRetentionDays:               14,
+		RequestHistoryDays:             DefaultRequestHistoryDays,
+		RequestLogContent:              ContentOff,
+		TrustedProxies:                 []string{"127.0.0.1/32", "::1/128"},
+		ClientIPHeader:                 DefaultClientIPHeader,
+		SeamlessUpdate:                 true,
+		ModelRoutes:                    models.DefaultRoutes(),
 	}
 }
 
@@ -258,13 +399,37 @@ func Parse(data []byte, name string) (Config, error) {
 		cfg.MaxConcurrentTurn = 200
 	}
 	for key, value := range map[string]int{
-		"orphan_grace_sec":         cfg.OrphanGraceSec,
-		"affinity_wait_sec":        cfg.AffinityWaitSec,
-		"affinity_wait_min_tokens": cfg.AffinityWaitMinTokens,
+		"orphan_grace_sec":                   cfg.OrphanGraceSec,
+		"affinity_wait_sec":                  cfg.AffinityWaitSec,
+		"affinity_wait_min_tokens":           cfg.AffinityWaitMinTokens,
+		"max_account_rotations":              cfg.MaxAccountRotations,
+		"same_error_stop_count":              cfg.SameErrorStopCount,
+		"import_batch_bucket_sec":            cfg.ImportBatchBucketSec,
+		"batch_suspend_alert_count":          cfg.BatchSuspendAlertCount,
+		"batch_suspend_alert_window_sec":     cfg.BatchSuspendAlertWindowSec,
+		"fresh_reserve_min_runway_sec":       cfg.FreshReserveMinRunwaySec,
+		"fresh_reserve_min_free_connections": cfg.FreshReserveMinFreeConnections,
+		"drain_max_monthly_left":             cfg.DrainMaxMonthlyLeft,
+		"drain_min_remaining_units":          cfg.DrainMinRemainingUnits,
+		"drain_max_input_tokens":             cfg.DrainMaxInputTokens,
+		"drain_max_output_tokens":            cfg.DrainMaxOutputTokens,
+		"priority_hysteresis_sec":            cfg.PriorityHysteresisSec,
 	} {
 		if value < 0 {
 			return cfg, fmt.Errorf("%s must be 0 or more, got %d", key, value)
 		}
+	}
+	if cfg.ImportBatchBucketSec == 0 {
+		cfg.ImportBatchBucketSec = DefaultImportBatchBucketSec
+	}
+	if cfg.BatchSuspendAlertWindowSec == 0 {
+		cfg.BatchSuspendAlertWindowSec = DefaultBatchSuspendAlertWindowSec
+	}
+	if cfg.AccountPriorityMode, err = NormalizeAccountPriorityMode(cfg.AccountPriorityMode); err != nil {
+		return cfg, err
+	}
+	if cfg.AccountPriorityMode == "" {
+		cfg.AccountPriorityMode = PriorityModeOff
 	}
 	if cfg.BillingMode, err = NormalizeBillingMode(cfg.BillingMode); err != nil {
 		return cfg, err

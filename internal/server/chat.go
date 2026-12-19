@@ -84,17 +84,23 @@ func writeBodyError(w http.ResponseWriter, err error) {
 // A recently used account for the same history prefix is preferred while it
 // remains available. On failure it returns the account that failed, so the
 // caller can rotate away from it. retryRefusal lets the turn fail retryably
-// on a reply that only refuses the client tools (quick.TurnRequest).
-func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, retryRefusal bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+// on a reply that only refuses the client tools (quick.TurnRequest). The
+// returned drainSelected is true only when the soft picker actually chose a
+// drain-pool account (including a warm spare allowed by that same policy);
+// sticky/pending routes and off/observe always return false. commitHysteresis
+// is true only for a request's first selection attempt.
+func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude map[string]bool, retryRefusal, simple, avoidDrain, commitHysteresis bool, onlyAccount string, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, bool, error) {
 	prefix := request.Messages
 	if len(prefix) > 0 {
 		prefix = prefix[:len(prefix)-1]
 	}
 	if len(prefix) > 0 {
 		stickyKey := chat.Key("", target.AgentMode, request.System, prefix)
-		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] {
+		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] && (onlyAccount == "" || accountID == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, accountID); err == nil {
-				return s.turnWithRefresh(ctx, acct, target, request, true, retryRefusal, rl)
+				s.notePriorityRoute(accountID, "sticky", simple, false, rl)
+				acct, events, err := s.turnWithRefresh(ctx, acct, target, request, true, retryRefusal, false, rl)
+				return acct, events, false, err
 			}
 		}
 	}
@@ -104,12 +110,14 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// request has to reach the account holding it, or another account imports
 	// the history instead and the session waits out its retire time (240 s).
 	if ids := trailingToolResultIDs(request.Messages); len(ids) > 0 {
-		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] {
+		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] && (onlyAccount == "" || id == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
 				if s.conf().Debug {
 					log.Printf("[chat] waiting for these tool results: account=%s req=%s", id, requestID(ctx))
 				}
-				return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+				s.notePriorityRoute(id, "pending", simple, false, rl)
+				acct, events, err := s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, false, rl)
+				return acct, events, false, err
 			}
 		}
 	}
@@ -117,47 +125,64 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// A spare socket was dialed on an account drawn the way the pick below
 	// draws one, so a new conversation sent there skips the dial and spreads
 	// over the accounts as before. An account that cannot serve is passed over.
+	// Under soft priority policy a spare is used only when that same policy
+	// would pick its account for this request (so a simple drain request does
+	// not bypass the drain pool, and a normal request does not land on a
+	// low-balance account).
+	baseOpts := auth.PickOptions{Exclude: exclude, Load: s.manager.ConnectionLoad, Simple: simple && !avoidDrain, CommitHysteresis: commitHysteresis, OnlyAccount: onlyAccount}
 	for _, id := range s.manager.WarmSpareAccounts() {
-		if exclude[id] {
+		if exclude[id] || (onlyAccount != "" && id != onlyAccount) {
+			continue
+		}
+		allowed, drainSelected := s.store.AccountAllowedForNewTurn(id, baseOpts)
+		if !allowed {
 			continue
 		}
 		if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
-			return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+			s.notePriorityRoute(id, "warm_spare", simple, drainSelected, rl)
+			acct, events, err := s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, s.simpleOneShotNoSticky(simple, drainSelected), rl)
+			return acct, events, drainSelected, err
 		}
 	}
 
 	// Prefer an account with a free connection; fall back to the plain pick so
 	// a full pool still rotates and queues. Among the candidates the store
-	// draws by quota left, free connections and recent health.
-	busy := make(map[string]bool, len(exclude))
-	for id := range exclude {
-		busy[id] = true
-	}
+	// draws by quota left, free connections and recent health. Saturation is
+	// separate from request-level exclude: a normal request queues for a
+	// saturated non-drain stock account instead of falling back to drain.
+	saturated := make(map[string]bool)
 	for _, status := range s.store.Statuses() {
-		if !busy[status.ID] && s.manager.Saturated(status.ID) {
-			busy[status.ID] = true
+		if !exclude[status.ID] && s.manager.Saturated(status.ID) {
+			saturated[status.ID] = true
 		}
 	}
-	acct, err := s.store.PickAccountExcluding(ctx, busy, s.manager.ConnectionLoad)
-	if err != nil && len(busy) > len(exclude) {
+	pickOpts := baseOpts
+	pickOpts.Saturated = saturated
+	res, err := s.store.PickAccountPolicy(ctx, pickOpts)
+	if err != nil && len(saturated) > 0 {
 		// Only saturated accounts are left. Dialing one costs a user-info
 		// round trip and ends in the same connection limit, so the request
 		// queues for a free connection instead of trying each account.
-		if _, err = s.store.PickAccountExcluding(ctx, exclude, s.manager.ConnectionLoad); err == nil {
-			return auth.Account{}, nil, quick.PoolSaturated()
+		retryOpts := pickOpts
+		retryOpts.Saturated = nil
+		retryOpts.CommitHysteresis = false
+		if _, err = s.store.PickAccountPolicy(ctx, retryOpts); err == nil {
+			return auth.Account{}, nil, false, quick.PoolSaturated()
 		}
 	}
 	if err != nil {
 		if errors.Is(err, auth.ErrAllCoolingDown) {
 			s.notePoolExhausted(s.store.AccountCount())
 		}
-		return auth.Account{}, nil, err
+		return auth.Account{}, nil, false, err
 	}
-	return s.turnWithRefresh(ctx, acct, target, request, false, retryRefusal, rl)
+	s.notePriorityPick(res, "pick", rl)
+	acct, events, err := s.turnWithRefresh(ctx, res.Account, target, request, false, retryRefusal, s.simpleOneShotNoSticky(simple, res.DrainSelected), rl)
+	return acct, events, res.DrainSelected, err
 }
 
 // turnWithRefresh retries once after a rejected token.
-func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target models.ResolvedTarget, request chat.Request, sticky, retryRefusal bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
+func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target models.ResolvedTarget, request chat.Request, sticky, retryRefusal, noSticky bool, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, error) {
 	req := requestID(ctx)
 	for range 2 {
 		events, route, err := s.manager.Turn(ctx, acct, quick.TurnRequest{
@@ -172,6 +197,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			ClaudeIdentity:  true,
 			RedactIdentity:  true,
 			RetryRefusal:    retryRefusal,
+			NoSticky:        noSticky,
 			Recap:           sessionRecap(request),
 			Messages:        request.Messages,
 			Tools:           request.Tools,
@@ -180,6 +206,7 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 		})
 		rl.attempt(acct.ID, sticky, route)
 		if err == nil {
+			s.store.NoteFirstUse(acct.ID)
 			return acct, events, nil
 		}
 		rl.attemptFailed(err)
@@ -231,6 +258,28 @@ func accountFault(code string) bool {
 	return false
 }
 
+// sameErrorExempt reports a code whose failure may simply be this account's
+// connection or session state — a connection failure, its connection limit,
+// an auth refresh, a stale or stalled stream, or a tool registration refusal
+// — which another account can resolve on its own. These keep their original
+// limited retry/rotation handling and never trip the same-error fast stop
+// (same_error_stop_count, docs/internal/gateway-ban-hardening-plan.md task 1):
+// that check is for a request-level/system error such as service_error,
+// which repeating on several different accounts means the request itself is
+// the cause, not any one of them.
+func sameErrorExempt(code string) bool {
+	switch strings.ToLower(code) {
+	case "connect_failed", "connect_timeout", "connection_limit", "rate_limit_exceeded",
+		"auth_error", "auth_refresh",
+		"stream_closed", "session_stale", "delivery_failure", "internalfailure", "branch_failed",
+		"skill_preload_missing", "stream_idle_timeout", "request_timeout",
+		"soft_refusal", "tools_rejected",
+		"rate_limited", "usage_blocked", "usage_limit", "empty_reply", "empty_stream", "frame_too_large":
+		return true
+	}
+	return false
+}
+
 // upstreamCode is a session-setup failure's normalized Quick code, "" when
 // the failure is not Quick's.
 func upstreamCode(err error) string {
@@ -239,6 +288,18 @@ func upstreamCode(err error) string {
 		return upstream.Code
 	}
 	return ""
+}
+
+// isUsageBlockedError reports whether err is Quick refusing a turn for quota
+// usage, whichever raw code classified it as that kind.
+func isUsageBlockedError(err error) bool {
+	var upstream *quick.UpstreamError
+	if errors.As(err, &upstream) {
+		return upstream.Kind == "usage_blocked" ||
+			strings.EqualFold(upstream.Code, "usage_blocked") ||
+			strings.EqualFold(upstream.Code, "usage_limit")
+	}
+	return false
 }
 
 // coolDownAfter applies the account cooldown a rate-limit or quota failure

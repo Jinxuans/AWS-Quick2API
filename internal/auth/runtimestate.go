@@ -38,6 +38,30 @@ type RuntimeState struct {
 	PreloadHits   float64 `json:"preload_hits,omitempty"`
 	PreloadMisses float64 `json:"preload_misses,omitempty"`
 	PreloadAt     int64   `json:"preload_at,omitempty"`
+	// ImportedAt is when the account was first added to the store (Unix
+	// seconds), set once by UpsertAccounts and never overwritten by a later
+	// re-import, login or update. 0 means unknown: an account stored before
+	// this field existed, which is never backfilled. It is hidden the same
+	// way the rest of RuntimeState is: never part of Account, never in the
+	// console's account export or status, and used only to group accounts
+	// into import batches for alerts.go's aggregated suspension alert
+	// (docs/internal/gateway-ban-hardening-plan.md task 2).
+	ImportedAt int64 `json:"imported_at,omitempty"`
+	// FirstUsedAt is when a turn first actually ran on the account in this
+	// gateway (Unix seconds), set once by NoteFirstUse and never overwritten
+	// by a later use, login, reload or re-import. 0 means never used here.
+	// Hidden like the rest of RuntimeState: never part of Account,
+	// AccountStatus or any console export, and used only for soft
+	// scheduling priority (docs/internal/gateway-ban-hardening-plan.md
+	// task 3).
+	FirstUsedAt int64 `json:"first_used_at,omitempty"`
+	// UsageTracked marks an account whose lifecycle has been tracked since
+	// it was first added: a newly imported account gets it set, so a later
+	// FirstUsedAt == 0 reliably means "fresh, never used here" instead of
+	// "unknown, stored before this field existed". Older accounts without
+	// this marker (and without FirstUsedAt) are classified as unknown and
+	// treated as ordinary candidates, never as fresh.
+	UsageTracked bool `json:"usage_tracked,omitempty"`
 }
 
 // accountFile is an account's file: the account's fields with the runtime
@@ -85,6 +109,18 @@ func (rt *accountRuntime) state(now time.Time) *RuntimeState {
 		st.PreloadAt = rt.preloadAt.Unix()
 		keep = true
 	}
+	if rt.importedAt > 0 {
+		st.ImportedAt = rt.importedAt
+		keep = true
+	}
+	if rt.firstUsedAt > 0 {
+		st.FirstUsedAt = rt.firstUsedAt
+		keep = true
+	}
+	if rt.usageTracked {
+		st.UsageTracked = true
+		keep = true
+	}
 	if !keep {
 		return nil
 	}
@@ -117,6 +153,15 @@ func (rt *accountRuntime) restore(st *RuntimeState, now time.Time) {
 		rt.preloadHits = st.PreloadHits
 		rt.preloadMisses = st.PreloadMisses
 		rt.preloadAt = time.Unix(st.PreloadAt, 0)
+	}
+	if st.ImportedAt > 0 {
+		rt.importedAt = st.ImportedAt
+	}
+	if st.FirstUsedAt > 0 {
+		rt.firstUsedAt = st.FirstUsedAt
+	}
+	if st.UsageTracked {
+		rt.usageTracked = true
 	}
 }
 

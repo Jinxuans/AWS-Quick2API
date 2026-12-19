@@ -98,6 +98,12 @@ type Server struct {
 	alertSamples   []alertSample
 	alertPoolLow   bool
 	alertErrorRate bool
+	// batchMu guards batchSuspends, each import batch's aggregated-alert
+	// state used to trigger and throttle account_auth_lost_batch (alerts.go,
+	// gateway-ban-hardening-plan.md task 2); keyed by the batch's bucket
+	// start (Unix seconds).
+	batchMu       sync.Mutex
+	batchSuspends map[int64]*batchSuspendState
 	// proxyMu caches the parsed trusted_proxies; csrfLogMu rate-limits the
 	// cross-origin rejection log by client IP.
 	proxyMu   sync.Mutex
@@ -138,6 +144,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		maxBody:     maxBodyBytes,
 
 		requestTimeout: requestTimeout,
+		batchSuspends:  make(map[int64]*batchSuspendState),
 	}
 	s.alerts = alerts.New(alerts.Config{
 		URL:         cfg.AlertWebhookURL,
@@ -152,6 +159,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.setConcurrency(cfg.MaxConcurrentTurn)
 	s.setOrphanGrace(cfg.OrphanGraceSec)
 	s.setAffinityWait(cfg)
+	s.setPriority(cfg)
 	store.SetQuotaObserver(s.observeQuota)
 	s.served.onMismatch = func(key, message string, details map[string]any) {
 		s.alerts.NotifyKeyed(key, "served_model_changed", "warning", message, details)
@@ -890,6 +898,7 @@ func (s *Server) handleModelGet(w http.ResponseWriter, r *http.Request) {
 
 type retryDirective struct {
 	kind       string // "", "stale_conn", "auth_refresh", "rotate_account"
+	eventKind  string // upstream event kind for stream usage/rate errors, e.g. usage_blocked
 	errMsg     string
 	status     string // "ok" or error code
 	httpStatus int

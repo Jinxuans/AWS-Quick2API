@@ -153,15 +153,16 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 	}
 	systemCache, systemMarks := anthropicSystemCache(request.System)
 	out := chat.Request{
-		Model:           strings.TrimSpace(request.Model),
-		MaxTokens:       request.MaxTokens,
-		System:          anthropicSystem(request.System),
-		SystemCache:     systemCache,
-		CacheMarks:      parse.cacheMarks + systemMarks,
-		Choice:          anthropicToolChoice(request.ToolChoice),
-		NoParallelTools: anthropicNoParallel(request.ToolChoice),
-		Images:          images,
-		Directive:       anthropicFormatDirective(request.OutputConfig),
+		Model:             strings.TrimSpace(request.Model),
+		MaxTokens:         request.MaxTokens,
+		System:            anthropicSystem(request.System),
+		SystemCache:       systemCache,
+		CacheMarks:        parse.cacheMarks + systemMarks,
+		Choice:            anthropicToolChoice(request.ToolChoice),
+		NoParallelTools:   anthropicNoParallel(request.ToolChoice),
+		Images:            images,
+		Directive:         anthropicFormatDirective(request.OutputConfig),
+		ThinkingRequested: anthropicThinkingRequested(request),
 	}
 	seenTools := make(map[string]bool)
 	for _, tools := range [][]anthropicTool{request.Tools, addedTools} {
@@ -750,6 +751,44 @@ func anthropicFormatDirective(outputConfig json.RawMessage) string {
 		return ""
 	}
 	return responsesFormatDirective(config.Format)
+}
+
+// anthropicThinkingRequested reports whether the client explicitly asked for
+// thinking/reasoning, even when no valid budget made it into an effort value.
+// The classifier uses it conservatively (e.g. adaptive/enabled without a
+// legacy budget still counts as a reasoning request).
+func anthropicThinkingRequested(request anthropicRequest) bool {
+	if len(request.Thinking) > 0 {
+		var thinking struct {
+			Type         string `json:"type"`
+			BudgetTokens int    `json:"budget_tokens"`
+		}
+		if err := json.Unmarshal(request.Thinking, &thinking); err != nil {
+			return true
+		}
+		if thinking.BudgetTokens > 0 {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(thinking.Type)) {
+		case "", "disabled", "none", "off":
+		default:
+			return true
+		}
+	}
+	if len(request.OutputConfig) > 0 {
+		var cfg struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(request.OutputConfig, &cfg) == nil {
+			if effort := strings.TrimSpace(cfg.Effort); effort != "" {
+				norm, ok := models.NormalizeReasoningEffort(effort)
+				if !ok || norm != "off" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func anthropicEffort(request anthropicRequest) string {

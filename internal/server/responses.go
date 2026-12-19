@@ -103,6 +103,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 		return
 	}
+	parsed.request.Continued = parentID != ""
 	target, ok := models.Resolve(request.Model, parsed.effort)
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "model_not_found", "invalid_request_error", fmt.Sprintf("Unsupported model %q.", request.Model))
@@ -207,6 +208,24 @@ func rawString(value string) json.RawMessage {
 	return encoded
 }
 
+// responsesThinkingRequested reports whether the request explicitly asked for
+// reasoning, even when only a summary or an unrecognised effort was supplied
+// and the resolved effort stayed off/empty.
+func responsesThinkingRequested(request responsesRequest) bool {
+	if request.Reasoning == nil {
+		return false
+	}
+	effort := strings.TrimSpace(request.Reasoning.Effort)
+	summary := strings.TrimSpace(request.Reasoning.Summary)
+	if effort != "" {
+		if norm, ok := models.NormalizeReasoningEffort(effort); ok && norm == "off" {
+			return summary != "" && !strings.EqualFold(summary, "none")
+		}
+		return true
+	}
+	return true
+}
+
 func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 	parsed := responsesParsed{
 		stream: request.Stream,
@@ -227,6 +246,7 @@ func parseResponsesRequest(request responsesRequest) (responsesParsed, error) {
 	if request.MaxOutputTokens != nil && *request.MaxOutputTokens > 0 {
 		parsed.request.MaxTokens = *request.MaxOutputTokens
 	}
+	parsed.request.ThinkingRequested = responsesThinkingRequested(request)
 
 	system := ""
 	if request.Instructions != nil {

@@ -47,6 +47,9 @@ type gatewayStub struct {
 	// rejectDials answers that many upcoming dials with Quick's connection
 	// limit, as when other clients of the account use its connections.
 	rejectDials int
+	// connectErrorCode makes new sessions fail setup with this upstream error
+	// code (for example usage_limit), as a Quick error before any reply.
+	connectErrorCode string
 }
 
 func newGatewayStub(t *testing.T) *gatewayStub {
@@ -79,7 +82,14 @@ func newGatewayStub(t *testing.T) *gatewayStub {
 					if reject {
 						stub.rejectDials--
 					}
+					connectErr := stub.connectErrorCode
 					stub.mu.Unlock()
+					if connectErr != "" {
+						_ = emitGatewayFrame(ws, map[string]any{"type": "error", "payload": map[string]any{
+							"code": connectErr, "message": "usage limit",
+						}})
+						continue
+					}
 					if reject {
 						_ = emitGatewayFrame(ws, map[string]any{"type": "error", "payload": map[string]any{
 							"code": "LimitExceededException", "message": "Too many active connections. Maximum allowed: 5",

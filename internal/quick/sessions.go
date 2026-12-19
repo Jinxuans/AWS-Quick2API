@@ -231,7 +231,7 @@ func (m *Manager) Turn(ctx context.Context, acct auth.Account, req TurnRequest) 
 	identity := accountIdentity(acct)
 	key := chat.Key(identity, req.AgentMode, req.System, prefix)
 	stickKey := ""
-	if len(prefix) > 0 {
+	if len(prefix) > 0 && !req.NoSticky {
 		stickKey = chat.Key("", req.AgentMode, req.System, prefix)
 	}
 
@@ -1119,9 +1119,11 @@ func (c *conversation) runTurn(ctx context.Context, req TurnRequest, identity st
 	history = append(history, assistant)
 	key := chat.Key(identity, req.AgentMode, req.System, history)
 	stickKey := chat.Key("", req.AgentMode, req.System, history)
-	c.mgr.markStick(c.currentStickKey(), c, stickAdvanced)
-	c.stickKey.Store(stickKey)
-	c.mgr.claimStick(stickKey, c, stickPooled)
+	if !req.NoSticky {
+		c.mgr.markStick(c.currentStickKey(), c, stickAdvanced)
+		c.stickKey.Store(stickKey)
+		c.mgr.claimStick(stickKey, c, stickPooled)
+	}
 	if len(c.pending) == 0 {
 		c.textPrefix = ""
 	} else {

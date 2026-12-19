@@ -262,8 +262,11 @@ func writeFileAtomic(path string, data []byte) error {
 // stored one by ID, or by external_id or email on the same tenant_url,
 // updates it, keeping its ID, proxy, identity and skill state where incoming
 // leaves them empty; any other account is added, with a new ID when it has
-// none. Accounts are written one file at a time: an error leaves the
-// accounts before it stored.
+// none. A newly added account has its RuntimeState.ImportedAt stamped with
+// the current time, once: an account that matches (this is an update, not
+// an add) keeps whatever ImportedAt its file already held, 0 included
+// (docs/internal/gateway-ban-hardening-plan.md task 2). Accounts are written
+// one file at a time: an error leaves the accounts before it stored.
 func UpsertAccounts(dir string, incoming []Account) (added, updated []string, err error) {
 	if len(incoming) == 0 {
 		return nil, nil, errors.New("no accounts to upsert")
@@ -272,6 +275,7 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 	if err != nil {
 		return nil, nil, err
 	}
+	now := time.Now()
 	existing := found.accounts
 	for _, cand := range incoming {
 		a := cand
@@ -314,10 +318,13 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 			a.CloudSkillsManual = a.CloudSkillsManual || ex.CloudSkillsManual
 			oldName = found.files[ex.ID]
 			rs = stateAfterLogin(found.state[ex.ID])
-		} else if a.ID == "" {
-			if a.ID, err = newAccountID(existing); err != nil {
-				return added, updated, err
+		} else {
+			if a.ID == "" {
+				if a.ID, err = newAccountID(existing); err != nil {
+					return added, updated, err
+				}
 			}
+			rs = &RuntimeState{SavedAt: now.Unix(), ImportedAt: now.Unix(), UsageTracked: true}
 		}
 		name, err := writeAccountFile(dir, &a, rs, oldName)
 		if err != nil {
@@ -325,6 +332,7 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 		}
 		cp := a
 		found.files[a.ID] = name
+		found.state[a.ID] = rs
 		if matched >= 0 {
 			existing[matched] = &cp
 			updated = append(updated, a.ID)

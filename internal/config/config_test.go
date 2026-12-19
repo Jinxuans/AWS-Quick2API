@@ -69,6 +69,73 @@ func TestAffinityWaitKeys(t *testing.T) {
 	}
 }
 
+// max_account_rotations and same_error_stop_count default to 4 and 3
+// (docs/internal/gateway-ban-hardening-plan.md task 1), 0 is a real setting
+// (no cap / check disabled), and a negative one is refused.
+func TestMaxAccountRotationsAndSameErrorStopCountKeys(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	cfg, err := Parse(nil, "test")
+	if err != nil || cfg.MaxAccountRotations != 4 || cfg.SameErrorStopCount != 3 {
+		t.Fatalf("defaults: max_account_rotations %d, same_error_stop_count %d, err %v", cfg.MaxAccountRotations, cfg.SameErrorStopCount, err)
+	}
+	cfg, err = Parse([]byte("max_account_rotations: 0\nsame_error_stop_count: 0\n"), "test")
+	if err != nil || cfg.MaxAccountRotations != 0 || cfg.SameErrorStopCount != 0 {
+		t.Fatalf("zeros: max_account_rotations %d, same_error_stop_count %d, err %v", cfg.MaxAccountRotations, cfg.SameErrorStopCount, err)
+	}
+	cfg, err = Parse([]byte("max_account_rotations: 8\nsame_error_stop_count: 5\n"), "test")
+	if err != nil || cfg.MaxAccountRotations != 8 || cfg.SameErrorStopCount != 5 {
+		t.Fatalf("custom values: max_account_rotations %d, same_error_stop_count %d, err %v", cfg.MaxAccountRotations, cfg.SameErrorStopCount, err)
+	}
+	for _, body := range []string{"max_account_rotations: -1\n", "same_error_stop_count: -1\n"} {
+		if _, err := Parse([]byte(body), "test"); err == nil || !strings.Contains(err.Error(), "must be 0 or more") {
+			t.Errorf("%q must be refused, got %v", body, err)
+		}
+	}
+	for _, key := range []string{"max_account_rotations", "same_error_stop_count"} {
+		if DefaultComment(key) == "" {
+			t.Errorf("%s has no console description", key)
+		}
+	}
+}
+
+// import_batch_bucket_sec and batch_suspend_alert_window_sec default to 300
+// and 7200 and take that default back when set to 0 (a bucket or window of
+// 0 means nothing); batch_suspend_alert_count defaults to 3 and 0 is a real
+// setting (the aggregated alert off); a negative value of any of the three
+// is refused.
+func TestImportBatchAndBatchSuspendAlertKeys(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	cfg, err := Parse(nil, "test")
+	if err != nil || cfg.ImportBatchBucketSec != 300 || cfg.BatchSuspendAlertCount != 3 || cfg.BatchSuspendAlertWindowSec != 7200 {
+		t.Fatalf("defaults: bucket %d, count %d, window %d, err %v",
+			cfg.ImportBatchBucketSec, cfg.BatchSuspendAlertCount, cfg.BatchSuspendAlertWindowSec, err)
+	}
+	cfg, err = Parse([]byte("import_batch_bucket_sec: 0\nbatch_suspend_alert_count: 0\nbatch_suspend_alert_window_sec: 0\n"), "test")
+	if err != nil || cfg.ImportBatchBucketSec != 300 || cfg.BatchSuspendAlertCount != 0 || cfg.BatchSuspendAlertWindowSec != 7200 {
+		t.Fatalf("zeros: bucket %d, count %d, window %d, err %v (bucket/window must take their default, count must stay 0)",
+			cfg.ImportBatchBucketSec, cfg.BatchSuspendAlertCount, cfg.BatchSuspendAlertWindowSec, err)
+	}
+	cfg, err = Parse([]byte("import_batch_bucket_sec: 60\nbatch_suspend_alert_count: 5\nbatch_suspend_alert_window_sec: 1800\n"), "test")
+	if err != nil || cfg.ImportBatchBucketSec != 60 || cfg.BatchSuspendAlertCount != 5 || cfg.BatchSuspendAlertWindowSec != 1800 {
+		t.Fatalf("custom values: bucket %d, count %d, window %d, err %v",
+			cfg.ImportBatchBucketSec, cfg.BatchSuspendAlertCount, cfg.BatchSuspendAlertWindowSec, err)
+	}
+	for _, body := range []string{
+		"import_batch_bucket_sec: -1\n",
+		"batch_suspend_alert_count: -1\n",
+		"batch_suspend_alert_window_sec: -1\n",
+	} {
+		if _, err := Parse([]byte(body), "test"); err == nil || !strings.Contains(err.Error(), "must be 0 or more") {
+			t.Errorf("%q must be refused, got %v", body, err)
+		}
+	}
+	for _, key := range []string{"import_batch_bucket_sec", "batch_suspend_alert_count", "batch_suspend_alert_window_sec"} {
+		if DefaultComment(key) == "" {
+			t.Errorf("%s has no console description", key)
+		}
+	}
+}
+
 // seamless_update is on unless the file or QUICK2API_SEAMLESS_UPDATE turns it
 // off, the variable overrides the file both ways, and the console describes it.
 func TestSeamlessUpdateKey(t *testing.T) {
@@ -512,5 +579,56 @@ func TestRequestHistoryDaysKey(t *testing.T) {
 	cfg, err := Parse([]byte("data_dir: state\n"), filepath.Join("conf", "config.yaml"))
 	if err != nil || cfg.RequestHistoryDir != filepath.Join("conf", "state", "requests") {
 		t.Fatalf("history dir = %q, %v", cfg.RequestHistoryDir, err)
+	}
+}
+
+// account_priority_mode and its switches default off/conservative, normalize
+// mode case and whitespace, accept 0 where the semantics are documented, and
+// refuse negative thresholds or an unknown mode
+// (docs/internal/gateway-ban-hardening-plan.md task 3).
+func TestAccountPriorityKeys(t *testing.T) {
+	t.Setenv("QUICK2API_REQUEST_LOG_CONTENT", "")
+	cfg, err := Parse(nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccountPriorityMode != PriorityModeOff || cfg.ReserveFreshEnabled || cfg.DrainSimpleEnabled ||
+		cfg.FreshReserveMinRunwaySec != 1800 || cfg.FreshReserveMinFreeConnections != 1 ||
+		cfg.DrainMaxMonthlyLeft != 150 || cfg.DrainMinRemainingUnits != 10 ||
+		cfg.DrainMaxInputTokens != 4096 || cfg.DrainMaxOutputTokens != 1024 || cfg.PriorityHysteresisSec != 60 {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+	cfg, err = Parse([]byte("account_priority_mode: \"  SoFt  \"\nreserve_fresh_enabled: true\ndrain_simple_enabled: true\n"+
+		"fresh_reserve_min_runway_sec: 0\nfresh_reserve_min_free_connections: 0\n"+
+		"drain_max_monthly_left: 0\ndrain_min_remaining_units: 0\n"+
+		"drain_max_input_tokens: 0\ndrain_max_output_tokens: 0\npriority_hysteresis_sec: 0\n"), "test")
+	if err != nil || cfg.AccountPriorityMode != PriorityModeSoft || !cfg.ReserveFreshEnabled || !cfg.DrainSimpleEnabled ||
+		cfg.FreshReserveMinRunwaySec != 0 || cfg.FreshReserveMinFreeConnections != 0 ||
+		cfg.DrainMaxMonthlyLeft != 0 || cfg.DrainMinRemainingUnits != 0 ||
+		cfg.DrainMaxInputTokens != 0 || cfg.DrainMaxOutputTokens != 0 || cfg.PriorityHysteresisSec != 0 {
+		t.Fatalf("normalized/custom: %+v, %v", cfg, err)
+	}
+	for _, body := range []string{
+		"account_priority_mode: sometimes\n",
+		"fresh_reserve_min_runway_sec: -1\n",
+		"fresh_reserve_min_free_connections: -1\n",
+		"drain_max_monthly_left: -1\n",
+		"drain_min_remaining_units: -1\n",
+		"drain_max_input_tokens: -1\n",
+		"drain_max_output_tokens: -1\n",
+		"priority_hysteresis_sec: -1\n",
+	} {
+		if _, err := Parse([]byte(body), "test"); err == nil {
+			t.Errorf("%q must be refused", body)
+		}
+	}
+	for _, key := range []string{
+		"account_priority_mode", "reserve_fresh_enabled", "fresh_reserve_min_runway_sec",
+		"fresh_reserve_min_free_connections", "drain_simple_enabled", "drain_max_monthly_left",
+		"drain_min_remaining_units", "drain_max_input_tokens", "drain_max_output_tokens", "priority_hysteresis_sec",
+	} {
+		if DefaultComment(key) == "" {
+			t.Errorf("%s has no console description", key)
+		}
 	}
 }

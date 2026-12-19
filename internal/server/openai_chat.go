@@ -30,6 +30,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
 		return
 	}
+	converted.ThinkingRequested = openAIChatThinkingRequested(request)
 	target, ok := models.Resolve(request.Model, request.EffectiveReasoningEffort(models.BudgetToEffort))
 	if !ok {
 		writeOpenAIError(w, http.StatusBadRequest, "model_not_found", "invalid_request_error", fmt.Sprintf("Unsupported model %q.", request.Model))
@@ -59,6 +60,129 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return newChatJSONSink(out.w, id, created, model)
 		},
 	})
+}
+
+// openAIChatThinkingRequested reports whether the OpenAI Chat request
+// explicitly carried a reasoning/thinking option. It inspects the raw fields
+// so explicit requests such as thinking:{type:"enabled",budget_tokens:0} or
+// reasoning:{enabled:true,max_tokens:0} are not lost when the parsed effort
+// maps to off.
+func openAIChatThinkingRequested(request prompt.ChatCompletionRequest) bool {
+	if openAIEffortRequested(request.ReasoningEffort) || openAIEffortRequested(request.ReasoningEffortCamel) {
+		return true
+	}
+	if openAIReasoningRawRequested(request.Reasoning) || openAIThinkingRawRequested(request.Thinking) {
+		return true
+	}
+	if request.ExtraBody != nil {
+		for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+			if openAIEffortRawRequested(request.ExtraBody[key]) {
+				return true
+			}
+		}
+		if openAIReasoningRawRequested(request.ExtraBody["reasoning"]) ||
+			openAIThinkingRawRequested(request.ExtraBody["thinking"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAIEffortRequested(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if norm, ok := models.NormalizeReasoningEffort(raw); ok {
+		return norm != "off"
+	}
+	return true
+}
+
+func openAIEffortRawRequested(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return openAIEffortRequested(s)
+	}
+	return true
+}
+
+func openAIReasoningRawRequested(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", "disabled", "none", "off", "false":
+			return false
+		default:
+			return true
+		}
+	}
+	var rc struct {
+		Effort    string `json:"effort"`
+		Enabled   *bool  `json:"enabled"`
+		MaxTokens *int   `json:"max_tokens"`
+	}
+	if json.Unmarshal(raw, &rc) == nil {
+		if rc.Enabled != nil {
+			return *rc.Enabled
+		}
+		if effort := strings.TrimSpace(rc.Effort); effort != "" {
+			return openAIEffortRequested(effort)
+		}
+		return rc.MaxTokens != nil && *rc.MaxTokens > 0
+	}
+	return true
+}
+
+func openAIThinkingRawRequested(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", "disabled", "none", "off", "false":
+			return false
+		case "enabled", "adaptive", "true":
+			return true
+		default:
+			return true
+		}
+	}
+	var tc struct {
+		Type         string `json:"type"`
+		BudgetTokens *int   `json:"budget_tokens"`
+	}
+	if json.Unmarshal(raw, &tc) == nil {
+		switch strings.ToLower(strings.TrimSpace(tc.Type)) {
+		case "enabled", "adaptive":
+			return true
+		case "disabled", "none", "off":
+			return false
+		case "":
+			return tc.BudgetTokens != nil && *tc.BudgetTokens > 0
+		default:
+			return true
+		}
+	}
+	return true
 }
 
 // chatStreamSink renders OpenAI chat.completion.chunk frames.

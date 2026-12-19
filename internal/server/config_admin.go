@@ -217,6 +217,11 @@ func (s *Server) applyConfig(next config.Config) []string {
 			s.setOrphanGrace(next.OrphanGraceSec)
 		case "affinity_wait_sec", "affinity_wait_min_tokens":
 			s.setAffinityWait(next)
+		case "account_priority_mode", "reserve_fresh_enabled",
+			"fresh_reserve_min_runway_sec", "fresh_reserve_min_free_connections",
+			"drain_simple_enabled", "drain_max_monthly_left", "drain_min_remaining_units",
+			"drain_max_input_tokens", "drain_max_output_tokens", "priority_hysteresis_sec":
+			s.setPriority(next)
 		case "log_retention_days":
 			s.convlog.SetRetention(next.LogRetention(), next.ContentRetention())
 		case "user_timezone":

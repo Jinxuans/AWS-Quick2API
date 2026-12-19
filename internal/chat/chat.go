@@ -134,6 +134,17 @@ type Request struct {
 	MaxTokens int
 	Effort    string
 	Images    []Image
+	// Continued reports that the request continues an earlier response or
+	// session that may not be fully visible in Messages (for example a
+	// Responses API previous_response_id chain). The soft scheduler's simple
+	// one-shot classifier conservatively treats such requests as ordinary.
+	Continued bool
+	// ThinkingRequested marks a request that explicitly asked for thinking
+	// or reasoning in its protocol fields, even when the parsed effort ended
+	// up empty or off (for example Anthropic thinking adaptive/enabled with
+	// no valid budget, or Responses reasoning with only a summary). The
+	// simple one-shot classifier conservatively treats it as ordinary.
+	ThinkingRequested bool
 }
 
 // Breakpoints is how many prompt-cache breakpoints the request keeps for

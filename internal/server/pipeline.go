@@ -274,10 +274,10 @@ func (s *Server) pumpTurn(
 			case "usage_blocked", "rate_limited":
 				s.applyQuotaOrRateCooldown(acct, event.Kind, event.ErrorMsg, req)
 				if !sink.Emitted() && canRotate {
-					return retryDirective{kind: "rotate_account", status: event.Kind, errMsg: event.ErrorMsg, usage: lastUsage}
+					return retryDirective{kind: "rotate_account", eventKind: event.Kind, status: event.Kind, errMsg: event.ErrorMsg, usage: lastUsage}
 				}
 				sink.Fail(http.StatusTooManyRequests, "rate_limit_exceeded", clientErrorText("rate_limit_exceeded", req))
-				return retryDirective{status: "rate_limit_exceeded", httpStatus: http.StatusTooManyRequests, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
+				return retryDirective{eventKind: event.Kind, status: "rate_limit_exceeded", httpStatus: http.StatusTooManyRequests, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
 			case "error":
 				code := event.ErrorCode
 				if code == "" {
@@ -346,13 +346,7 @@ func (s *Server) pumpTurn(
 						return retryDirective{kind: "rotate_account", status: code, errMsg: event.ErrorMsg, usage: lastUsage}
 					}
 				}
-				status := http.StatusBadGateway
-				if code == "stream_idle_timeout" || code == "request_timeout" {
-					status = http.StatusGatewayTimeout
-				} else if code == "context_length_exceeded" || code == "invalid_request" {
-					// The caller's request is the problem: a 400, as at session setup.
-					status = http.StatusBadRequest
-				}
+				status := streamErrorStatus(code)
 				if !sink.Emitted() {
 					sink.Fail(status, code, message)
 					return retryDirective{status: code, httpStatus: status, errMsg: event.ErrorMsg, usage: lastUsage, toolCalls: tools}
@@ -474,6 +468,58 @@ func quotaLoadOf(account, catalogModel string, start, end time.Time, d retryDire
 // minStallRetry is the least time a request must have left for a reply that
 // stalled before any output to be retried on another account.
 const minStallRetry = 60 * time.Second
+
+// streamErrorStatus is the HTTP status a mid-stream upstream error code ends
+// a request with when nothing retries it further: pumpTurn's own terminal
+// path, and the same-error fast stop in serveCompletion that answers a
+// "rotate_account" directive itself instead of trying another account.
+func streamErrorStatus(code string) int {
+	switch code {
+	case "stream_idle_timeout", "request_timeout":
+		return http.StatusGatewayTimeout
+	case "context_length_exceeded", "invalid_request":
+		// The caller's request is the problem: a 400, as at session setup.
+		return http.StatusBadRequest
+	}
+	return http.StatusBadGateway
+}
+
+// mayWaitForConnection reports whether a session-setup failure that hit a
+// connection limit earlier in this request (hitLimit, which persists across
+// attempts once set) should make the request wait for one to free up
+// instead of answering now. sameErrorAbort is this attempt's own same-error
+// fast-stop decision (sameErrorStreak's stop result), and capReached is this
+// attempt's own max_account_rotations decision: either must win even when an
+// earlier, unrelated attempt set hitLimit, since waiting resets the request's
+// tried/rotation state and would carry it on past a stop it already earned
+// (docs/internal/gateway-ban-hardening-plan.md task 1).
+func mayWaitForConnection(hitLimit, wasRotatable, refusedAgain, sameErrorAbort, capReached bool) bool {
+	return hitLimit && !sameErrorAbort && !capReached && wasRotatable && !refusedAgain
+}
+
+// sameErrorStreak advances one request's same-error tracker with the code
+// one account's attempt just failed with: tracked and seen are the request's
+// running streak state (zero values start it). code "" or exempt
+// (sameErrorExempt), or limit <= 0, never starts or extends a streak and
+// never stops rotation. repeat reports this account is at least the second
+// one the current streak has seen, so the failure must not be charged to it
+// (see accountFault in the caller); stop reports the streak has now reached
+// limit distinct accounts, so the request should stop rotating and answer
+// with this error (same_error_stop_count, docs/internal/gateway-ban-
+// hardening-plan.md task 1).
+func sameErrorStreak(tracked *string, seen map[string]bool, code, account string, limit int) (repeat, stop bool) {
+	if limit <= 0 || code == "" || sameErrorExempt(code) {
+		*tracked = ""
+		clear(seen)
+		return false, false
+	}
+	if code != *tracked {
+		*tracked = code
+		clear(seen)
+	}
+	seen[account] = true
+	return len(seen) > 1, len(seen) >= limit
+}
 
 // contextOverflowText words a request too large for staging in the protocol's
 // own terms. Anthropic's exact wording (and N > M) is what Claude Code
@@ -617,6 +663,16 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		return
 	}
 
+	// Classify the request once for the soft scheduling policy's drain pool
+	// (docs/internal/gateway-ban-hardening-plan.md task 3). Any uncertainty
+	// classifies it as ordinary.
+	simple := s.classifySimpleRequest(opts.target, opts.request)
+	if simple {
+		s.prom.countPriorityEvent("classify_simple")
+	} else {
+		s.prom.countPriorityEvent("classify_normal")
+	}
+
 	// A repeated short request is answered from memory while an account could
 	// serve it. Without one the request goes on, so its real error shows.
 	cacheKey, cacheable := s.replyCacheKey(opts)
@@ -634,9 +690,35 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	bill := s.newBilling(requestKey(r.Context()), opts)
 
 	tried := make(map[string]bool)
-	maxRotate := s.store.AccountCount()
-	if maxRotate < 1 {
-		maxRotate = 1
+	poolSize := s.store.AccountCount()
+	if poolSize < 1 {
+		poolSize = 1
+	}
+	rotationCap := s.conf().MaxAccountRotations
+	capActive := rotationCap > 0
+	maxRotate := poolSize
+	if capActive && rotationCap < maxRotate {
+		maxRotate = rotationCap
+	}
+	// sameErrorCode and sameErrorAccounts track a request-level/system error
+	// repeating on different accounts: once sameErrorLimit distinct accounts
+	// report the identical code in a row, the request stops rotating instead
+	// of exhausting the pool (same_error_stop_count, docs/internal/
+	// gateway-ban-hardening-plan.md task 1).
+	sameErrorLimit := s.conf().SameErrorStopCount
+	// pendingOnly names the account a same-account retry (stale connection or
+	// token refresh) must stay on, so it cannot silently consume a fresh
+	// distinct account against max_account_rotations.
+	pendingOnly := ""
+	sameErrorCode := ""
+	sameErrorAccounts := make(map[string]bool)
+	// attemptedAccounts counts the distinct accounts this request tried, for
+	// the rotation summary logged/recorded below.
+	attemptedAccounts := make(map[string]bool)
+	attemptsMade := 0
+	finishRotation := func(reason string) {
+		s.prom.countRotationStop(reason)
+		rl.rotationSummary(attemptsMade, len(attemptedAccounts), reason)
 	}
 	retriedStale := false
 	retriedAuth := false
@@ -650,6 +732,14 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// rejectedTools is set once an account refused the request's tools: a
 	// second refusal fails the request as the caller's.
 	rejectedTools := false
+	// avoidDrain is set after a drain-pool attempt fails with usage_blocked
+	// before the request really starts: the retry goes to the ordinary pool
+	// instead of trying more low-balance accounts.
+	avoidDrain := false
+	// commitHysteresis is true only for the request's first selection
+	// attempt; retries and connection-wait retries must not update the
+	// global fresh-open hysteresis.
+	commitHysteresis := true
 	requestTimeout := s.requestTimeoutFor(opts.target.ThinkingEffort)
 	requestDeadline := started.Add(requestTimeout)
 	lastRotateErr := ""
@@ -679,18 +769,34 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	var loads []telemetry.QuotaLoad
 	for attempt := 0; attempt < maxRotate+2; attempt++ {
 		attemptStart := time.Now()
+		attemptsMade++
 		attemptDeadline := attemptStart.Add(requestTimeout)
 		if retriedStall {
 			attemptDeadline = requestDeadline
 		}
 		turnCtx, cancel := context.WithDeadline(withRequestID(reqCtx, id), attemptDeadline)
 		retryRefusal := !retriedRefusal && len(opts.request.Tools) > 0 && (!retriedStale || len(tried)+1 < maxRotate)
-		acct, events, err := s.startTurn(turnCtx, opts.target, opts.request, tried, retryRefusal, rl)
+		onlyAccount := pendingOnly
+		pendingOnly = ""
+		acct, events, drainSelected, err := s.startTurn(turnCtx, opts.target, opts.request, tried, retryRefusal, simple, avoidDrain, commitHysteresis, onlyAccount, rl)
+		commitHysteresis = false
+		if acct.ID == "" && onlyAccount != "" && errors.Is(err, auth.ErrAllCoolingDown) && !(capActive && len(attemptedAccounts) >= rotationCap) {
+			// The account a same-account retry was pinned to is no longer
+			// available; fall back to an ordinary pick only while the
+			// distinct-account cap still allows another account.
+			acct, events, drainSelected, err = s.startTurn(turnCtx, opts.target, opts.request, tried, retryRefusal, simple, avoidDrain, false, "", rl)
+		}
 		if acct.ID != "" {
 			s.inflight.setAccount(flight, acct.ID)
+			attemptedAccounts[acct.ID] = true
 		}
 		if err != nil {
 			cancel()
+			startErr := err
+			if drainSelected && isUsageBlockedError(err) {
+				s.prom.countPriorityEvent("drain_usage_blocked")
+				avoidDrain = true
+			}
 			if reqCtx.Err() != nil {
 				// The client left, so the failure says nothing about the
 				// account: no rotation, no failure counted against it.
@@ -701,6 +807,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 					usage: total, billedLocal: bill.local, quotaLoads: loads,
 					sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 				})
+				finishRotation("client_gone")
 				rl.end(r.Context(), turnOutcome{status: "client_gone", httpStatus: 499, errMsg: "the client left before the reply", usage: total})
 				return
 			}
@@ -712,28 +819,54 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			// before the queue's deadline, and only while some account is
 			// not held for a request waiting ahead of it.
 			rotate := !limited || (time.Now().Before(queueDeadline) && s.manager.MayTakeConnection(id))
-			if acct.ID != "" && rotatable(err) && !refusedAgain && rotate {
-				if accountFault(upstreamCode(err)) {
+			// wasRotatable is captured now: a cap or same-error stop below
+			// reassigns err from lastRotateErr as a plain error, on which
+			// rotatable would wrongly answer true.
+			wasRotatable := rotatable(err)
+			sameErrorAbort := false
+			if acct.ID != "" && wasRotatable && !refusedAgain && rotate {
+				code := upstreamCode(err)
+				repeat, sameStop := sameErrorStreak(&sameErrorCode, sameErrorAccounts, code, acct.ID, sameErrorLimit)
+				sameErrorAbort = sameStop
+				if accountFault(code) && !repeat {
 					s.store.NoteFailure(acct.ID)
 				}
 				s.coolDownAfter(acct, err, id)
-				if len(tried)+1 < maxRotate {
+				canRotateMore := len(tried)+1 < maxRotate
+				if capActive && len(attemptedAccounts) >= rotationCap {
+					canRotateMore = false
+				}
+				if canRotateMore && !sameStop {
 					tried[acct.ID] = true
 					if !limited {
 						unusable[acct.ID] = true
 					}
 					lastRotateErr = err.Error()
 					lastRotateCause = err
+					if drainSelected {
+						s.prom.countPriorityEvent("drain_retry")
+					}
 					log.Printf("[chat] rotating away from account=%s req=%s: session setup failed: %v", acct.ID, id, err)
 					continue
 				}
-				if !retriedStale && transient(err) {
+				// Past the rotation cap, one bonus retry is allowed only when
+				// the whole pool, not just this request's configured cap, is
+				// exhausted: PickAccountExcluding would otherwise be free to
+				// draw a distinct account this cap was meant to refuse.
+				// same_error_stop_count's early stop never gets this bonus.
+				if !sameStop && !retriedStale && transient(err) && len(tried)+1 >= poolSize {
 					retriedStale = true
+					if drainSelected {
+						s.prom.countPriorityEvent("drain_retry")
+					}
 					log.Printf("[chat] session setup failed on account=%s req=%s; retrying once: %v", acct.ID, id, err)
 					continue
 				}
 			}
-			if hitLimit && rotatable(err) && !refusedAgain && s.waitForConnection(reqCtx, id, unusable, queueDeadline, keepAlive) {
+			if mayWaitForConnection(hitLimit, wasRotatable, refusedAgain, sameErrorAbort, capActive && len(attemptedAccounts) >= rotationCap) && s.waitForConnection(reqCtx, id, unusable, queueDeadline, keepAlive) {
+				if drainSelected {
+					s.prom.countPriorityEvent("drain_retry")
+				}
 				log.Printf("[chat] a Quick connection may be free; retrying req=%s", id)
 				tried = maps.Clone(unusable)
 				lastRotateErr = ""
@@ -743,6 +876,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				continue
 			}
 			failure := err
+			noAccountLeft := errors.Is(startErr, auth.ErrAllCoolingDown)
 			if errors.Is(err, auth.ErrAllCoolingDown) && lastRotateCause != nil {
 				// Nothing was left to pick because the accounts not yet tried
 				// are cooling down, which is not why this request failed.
@@ -767,7 +901,24 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if throttled {
 				message = s.announceRetryAfter(out, message)
 			}
-			log.Printf("[chat] request failed req=%s account=%s code=%s: %s", id, acct.ID, errCode, raw)
+			stopReason := errCode
+			poolExhausted := len(tried)+1 >= poolSize
+			rotationCapStopped := capActive && len(attemptedAccounts) >= rotationCap && !poolExhausted
+			switch {
+			case sameErrorAbort:
+				stopReason = "same_error"
+			case noAccountLeft || (wasRotatable && !refusedAgain && rotate && poolExhausted):
+				stopReason = "no_account"
+			case wasRotatable && !refusedAgain && rotate && rotationCapStopped:
+				// A distinct account was still available under the configured
+				// rotation cap, but this attempt already used the cap's last
+				// distinct account.
+				stopReason = "rotation_cap"
+			}
+			if drainSelected && errCode != "client_gone" && errCode != "server_restarting" {
+				s.prom.countPriorityEvent("drain_failure")
+			}
+			log.Printf("[chat] request failed req=%s account=%s code=%s stop=%s: %s", id, acct.ID, errCode, stopReason, raw)
 			total := bill.total(nil)
 			s.recordChatMetrics(chatMetrics{
 				id: id, model: opts.modelEcho, catalogModel: opts.target.CanonicalID, account: acct.ID, stream: opts.stream, started: started,
@@ -775,6 +926,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				usage: total, billedLocal: bill.local, quotaLoads: loads,
 				sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 			})
+			finishRotation(stopReason)
 			rl.end(r.Context(), turnOutcome{status: errCode, httpStatus: status, errMsg: raw, usage: total})
 			fail(status, errCode, message)
 			return
@@ -807,7 +959,16 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			bill.addSpent(directive.usage)
 		}
 		s.recordServed(acct.ID, opts.target.AgentMode, directive.usage)
-		if accountFault(directive.status) {
+		// Track the identical request-level error across accounts even when
+		// the first retry is pumpTurn's same-account stale_conn retry (the
+		// first retryable mid-stream error takes that branch before
+		// rotate_account), and let an exempt same-account retry (auth_error,
+		// stream_closed, ...) reset the streak as the pure tracker specifies.
+		midStreamRepeat, midStreamSameStop := false, false
+		if directive.kind == "rotate_account" || directive.kind == "stale_conn" || directive.kind == "auth_refresh" {
+			midStreamRepeat, midStreamSameStop = sameErrorStreak(&sameErrorCode, sameErrorAccounts, directive.status, acct.ID, sameErrorLimit)
+		}
+		if accountFault(directive.status) && !midStreamRepeat {
 			s.store.NoteFailure(acct.ID)
 		}
 
@@ -817,9 +978,48 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		case "stream_idle_timeout":
 			retriedStall = directive.kind == "rotate_account"
 		}
+		if midStreamSameStop && (directive.kind == "rotate_account" || directive.kind == "stale_conn") {
+			// The same request-level error has now repeated on
+			// sameErrorLimit different accounts: stop rotating and answer
+			// with it instead of trying another account (same_error_stop_count,
+			// docs/internal/gateway-ban-hardening-plan.md task 1). pumpTurn
+			// left this directive unanswered on purpose, expecting a retry;
+			// sink.Fail has not been called yet.
+			tried[acct.ID] = true
+			unusable[acct.ID] = true
+			status := streamErrorStatus(directive.status)
+			log.Printf("[chat] request failed req=%s account=%s code=%s stop=same_error: %s", id, acct.ID, directive.status, directive.errMsg)
+			sink.Fail(status, directive.status, clientErrorText(directive.status, id))
+			directive.kind = ""
+			directive.httpStatus = status
+		}
+		midStreamCapStop := false
+		if directive.kind == "rotate_account" && capActive && len(attemptedAccounts) >= rotationCap {
+			midStreamCapStop = true
+			tried[acct.ID] = true
+			unusable[acct.ID] = true
+			status := streamErrorStatus(directive.status)
+			log.Printf("[chat] request failed req=%s account=%s code=%s stop=rotation_cap: %s", id, acct.ID, directive.status, directive.errMsg)
+			sink.Fail(status, directive.status, clientErrorText(directive.status, id))
+			directive.kind = ""
+			directive.httpStatus = status
+		}
+		if drainSelected {
+			if directive.status == "usage_blocked" || directive.eventKind == "usage_blocked" {
+				s.prom.countPriorityEvent("drain_usage_blocked")
+				avoidDrain = true
+			}
+			if directive.kind == "rotate_account" || directive.kind == "stale_conn" || directive.kind == "auth_refresh" {
+				s.prom.countPriorityEvent("drain_retry")
+			} else if directive.kind == "" && directive.status != "ok" &&
+				directive.status != "client_gone" && directive.status != "server_restarting" {
+				s.prom.countPriorityEvent("drain_failure")
+			}
+		}
 		switch directive.kind {
 		case "stale_conn":
 			retriedStale = true
+			pendingOnly = acct.ID
 			log.Printf("[chat] transient upstream error account=%s req=%s code=%s; retrying once on a fresh session", acct.ID, id, directive.status)
 			if directive.backoff > 0 {
 				select {
@@ -839,6 +1039,8 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				tried[acct.ID] = true
 				unusable[acct.ID] = true
 				lastRotateErr = refreshErr.Error()
+			} else {
+				pendingOnly = acct.ID
 			}
 			continue
 		case "rotate_account":
@@ -864,6 +1066,13 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if recorder != nil {
 				s.learnReply(id, cacheKey, recorder, directive.status)
 			}
+			stopReason := directive.status
+			if midStreamSameStop {
+				stopReason = "same_error"
+			} else if midStreamCapStop {
+				stopReason = "rotation_cap"
+			}
+			finishRotation(stopReason)
 			rl.end(r.Context(), turnOutcome{
 				status: directive.status, httpStatus: directive.httpStatus, finish: directive.finish, errMsg: directive.errMsg,
 				usage: total, local: local, billedLocal: bill.local,
@@ -881,6 +1090,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		usage: total, local: local, billedLocal: bill.local, quotaLoads: loads,
 		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 	})
+	finishRotation("rotation_cap")
 	rl.end(r.Context(), turnOutcome{status: "retries_exhausted", httpStatus: http.StatusBadGateway, errMsg: raw, usage: total, local: local, billedLocal: bill.local})
 	fail(http.StatusBadGateway, "upstream_error", clientErrorText("upstream_error", id))
 }
