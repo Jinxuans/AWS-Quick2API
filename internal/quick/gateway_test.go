@@ -398,6 +398,30 @@ func TestGatewayConversationHandshakeAndTransport(t *testing.T) {
 	}
 }
 
+func TestGatewayStartupBackfillsEditionAndQuota(t *testing.T) {
+	g := newFakeGateway(t)
+	dir := writeAccountFiles(t, gatewayTestAccountFile(g.srv.URL))
+	store, err := auth.NewStore(dir, 5*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(store, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	// Like an existing desktop import: no edition and no overage quota yet.
+	if st := store.Statuses(); len(st) != 1 || st[0].Edition != "" || st[0].Quota != nil {
+		t.Fatalf("initial status %+v", st)
+	}
+	mgr.refreshGatewayEditions(context.Background())
+	st := store.Statuses()
+	if len(st) != 1 || st[0].Edition != "ENTERPRISE" || st[0].Quota == nil ||
+		st[0].Quota.SubscriptionType != "ENTERPRISE" || st[0].Quota.MonthlyLimit != 600 {
+		t.Fatalf("backfilled gateway status %+v", st)
+	}
+}
+
 func TestGatewayInvokeAgentEnvelopeCompatibility(t *testing.T) {
 	g := newFakeGateway(t)
 	dir := writeAccountFiles(t, gatewayTestAccountFile(g.srv.URL))

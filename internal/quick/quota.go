@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
+
+	"quick2api/internal/auth"
 )
 
 const (
@@ -27,6 +30,10 @@ const (
 func (m *Manager) StartQuotaRefresher(ctx context.Context, interval time.Duration) {
 	m.quotaEvery.Store(int64(interval))
 	go func() {
+		// Gateway accounts imported from the desktop app carry no edition yet;
+		// refresh them first so the list shows their plan and overage quota
+		// without waiting behind older social readings.
+		m.refreshGatewayEditions(ctx)
 		failed := map[string]time.Time{}
 		timer := time.NewTimer(3 * time.Second)
 		defer timer.Stop()
@@ -42,6 +49,35 @@ func (m *Manager) StartQuotaRefresher(ctx context.Context, interval time.Duratio
 			timer.Reset(quotaTick)
 		}
 	}()
+}
+
+// refreshGatewayEditions refreshes gateway accounts whose stored edition is
+// still empty (profile/usage carries the overage quota and currentUser carries
+// the plan). It runs once at startup, a few accounts at a time.
+func (m *Manager) refreshGatewayEditions(ctx context.Context) {
+	if m.store == nil {
+		return
+	}
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, st := range m.store.Statuses() {
+		if st.Disabled || st.Provider != auth.ProviderGateway || st.Edition != "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := m.refreshQuota(ctx, id); err != nil {
+				log.Printf("[quota] gateway edition refresh failed for account=%s: %v", id, err)
+			}
+		}(st.ID)
+	}
+	wg.Wait()
 }
 
 // quotaBatch is how many due accounts one tick measures so that a pass over
