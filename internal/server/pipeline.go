@@ -541,7 +541,7 @@ func rotationStopReason(in rotationStopInput) string {
 // outside tried and attempted. Connection saturation is deliberately not
 // part of this check: stop_reason distinguishes the rotation cap and pool
 // exhaustion, while connection waits are handled separately.
-func (s *Server) hasUntriedAvailable(tried, attempted map[string]bool) bool {
+func (s *Server) hasUntriedAvailable(tried, attempted map[string]bool, selector *auth.AccountSelector) bool {
 	exclude := make(map[string]bool, len(tried)+len(attempted))
 	for id := range tried {
 		exclude[id] = true
@@ -549,7 +549,7 @@ func (s *Server) hasUntriedAvailable(tried, attempted map[string]bool) bool {
 	for id := range attempted {
 		exclude[id] = true
 	}
-	return s.store.HasAvailableExcluding(exclude)
+	return s.store.HasAvailableExcludingSelector(exclude, selector)
 }
 
 // terminalDirectiveFailure maps a rotate_account/stale_conn directive that
@@ -724,7 +724,8 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	out := newSSEWriter(w)
 	// A downstream write that fails or times out (the client stopped reading)
 	// cancels the request: the turn stops and the slot and connection free up.
-	reqCtx, reqCancel := context.WithCancel(r.Context())
+	selector := s.keyAccountSelector(r.Context())
+	reqCtx, reqCancel := context.WithCancel(withKeySelector(r.Context(), selector))
 	defer reqCancel()
 	out.onBroken = reqCancel
 	// fail renders an error outside an attempt, after an earlier attempt may
@@ -771,7 +772,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	// A repeated short request is answered from memory while an account could
 	// serve it. Without one the request goes on, so its real error shows.
 	cacheKey, cacheable := s.replyCacheKey(opts)
-	if cacheable && s.store.HasAvailable() {
+	if cacheable && s.store.HasAvailableForSelector(selector) {
 		if hit := s.replies.Lookup(cacheKey); hit.Hit {
 			s.serveCachedReply(w, r, opts, rl, id, created, started, out, hit.Reply)
 			return
@@ -785,7 +786,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	bill := s.newBilling(requestKey(r.Context()), opts)
 
 	tried := make(map[string]bool)
-	poolSize := s.store.AccountCount()
+	poolSize := s.store.AccountCountForSelector(selector)
 	if poolSize < 1 {
 		poolSize = 1
 	}
@@ -1053,7 +1054,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				message = s.announceRetryAfter(out, message)
 			}
 			capReached := capActive && len(attemptedAccounts) >= rotationCap
-			untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts)
+			untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts, selector)
 			rotatableFail := wasRotatable && !refusedAgain
 			stopReason := rotationStopReason(rotationStopInput{
 				sameError:     sameErrorAbort,
@@ -1182,7 +1183,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 				// account once the rotation cap is reached.
 				if capActive && len(attemptedAccounts) >= rotationCap {
 					status, errCode := classifyStartError(refreshErr)
-					untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts)
+					untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts, selector)
 					stopReason := rotationStopReason(rotationStopInput{
 						noAccount:     !untriedAvail,
 						capReached:    true,
@@ -1228,7 +1229,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 			if recorder != nil {
 				s.learnReply(id, cacheKey, recorder, directive.status)
 			}
-			untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts)
+			untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts, selector)
 			stopReason := rotationStopReason(rotationStopInput{
 				sameError:     midStreamSameStop,
 				noAccount:     directive.rotateBlocked && !untriedAvail,
@@ -1259,7 +1260,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 		usage: total, local: local, billedLocal: bill.local, quotaLoads: loads,
 		sessionID: rl.sessionID(), sessionNew: rl.sessionNew(), apiKey: requestKey(r.Context()),
 	})
-	untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts)
+	untriedAvail := s.hasUntriedAvailable(tried, attemptedAccounts, selector)
 	stopReason := rotationStopReason(rotationStopInput{
 		noAccount:     lastStopRotatable && !untriedAvail,
 		capReached:    capActive && len(attemptedAccounts) >= rotationCap,

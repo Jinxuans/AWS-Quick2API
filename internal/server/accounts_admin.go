@@ -67,7 +67,8 @@ func accountState(st auth.AccountStatus) string {
 // records), plus the derived state.
 type accountRow struct {
 	auth.AccountStatus
-	State string `json:"state"`
+	State    string         `json:"state"`
+	BoundKey *keyBindingRef `json:"bound_key,omitempty"`
 }
 
 func (s *Server) newAccountRow(st auth.AccountStatus, slim bool) accountRow {
@@ -208,7 +209,7 @@ func (s *Server) handleAdminAccountMeta(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	log.Printf("[admin] set account=%s tags=%v note=%d chars", req.ID, st.Tags, len([]rune(st.Note)))
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "account": s.newAccountRow(st, false)})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "account": s.accountRowWithBinding(st, false)})
 }
 
 func filterFromQuery(r *http.Request) accountFilter {
@@ -561,6 +562,7 @@ func (s *Server) handleAdminAccountList(w http.ResponseWriter, r *http.Request) 
 	if start := (page - 1) * size; start < len(rows) {
 		items = rows[start:min(start+size, len(rows))]
 	}
+	s.attachAccountBindings(items)
 	sum := summarize(statuses, time.Now(), s.conf().Location())
 	sum.Alerts = sortAlerts(append(sum.Alerts, s.served.driftAlerts()...))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -586,7 +588,7 @@ func (s *Server) handleAdminAccountDetail(w http.ResponseWriter, r *http.Request
 	}
 	for _, st := range s.store.Statuses() {
 		if st.ID == id {
-			writeJSON(w, http.StatusOK, map[string]any{"account": s.newAccountRow(st, false)})
+			writeJSON(w, http.StatusOK, map[string]any{"account": s.accountRowWithBinding(st, false)})
 			return
 		}
 	}

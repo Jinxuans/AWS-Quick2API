@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -165,22 +166,67 @@ func (m *Manager) warmSpareTTL() time.Duration { return time.Duration(m.warmTTL.
 
 // WarmSpareAccounts lists the accounts holding a spare a new conversation can
 // still use, the oldest first. The server sends the next new conversation to
-// one of them.
+// one of them. Accounts exclusively bound to an API key are never handed out.
 func (m *Manager) WarmSpareAccounts() []string {
 	ttl := m.warmSpareTTL()
 	if ttl <= 0 {
 		return nil
 	}
+	reserved := m.reservedSnapshot()
 	p := &m.warm
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var ids []string
 	for _, id := range p.liveLocked() {
-		if time.Since(p.spares[id].at) <= ttl {
+		if time.Since(p.spares[id].at) <= ttl && !reserved[id] {
 			ids = append(ids, id)
 		}
 	}
 	return ids
+}
+
+// SetReservedAccounts updates the set of accounts exclusively bound to API
+// keys. When the set changes, existing global spares are closed; the pool
+// refills from the remaining global accounts on the next arrival.
+func (m *Manager) SetReservedAccounts(ids []string) {
+	next := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			next[id] = true
+		}
+	}
+	m.reservedMu.Lock()
+	changed := len(next) != len(m.reserved)
+	if !changed {
+		for id := range next {
+			if !m.reserved[id] {
+				changed = true
+				break
+			}
+		}
+	}
+	if len(next) == 0 {
+		m.reserved = nil
+	} else {
+		m.reserved = next
+	}
+	m.reservedMu.Unlock()
+	if changed {
+		m.closeSpares("account_routing_changed")
+	}
+}
+
+func (m *Manager) reservedSnapshot() map[string]bool {
+	m.reservedMu.RLock()
+	defer m.reservedMu.RUnlock()
+	if len(m.reserved) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(m.reserved))
+	for id := range m.reserved {
+		out[id] = true
+	}
+	return out
 }
 
 // WarmSpares is how many spares are held now.
@@ -422,8 +468,9 @@ func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 		exclude[id] = true
 	}
 	p.mu.Unlock()
+	reserved := m.reservedSnapshot()
 	for _, status := range m.store.Statuses() {
-		if status.Provider == auth.ProviderGateway || (!exclude[status.ID] && m.freeSlots(status.ID) < 1) {
+		if status.Provider == auth.ProviderGateway || reserved[status.ID] || (!exclude[status.ID] && m.freeSlots(status.ID) < 1) {
 			exclude[status.ID] = true
 		}
 	}

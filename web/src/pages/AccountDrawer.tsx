@@ -189,6 +189,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
             <dt>{t("区域")}</dt><dd className="mono">{a.region || "us-east-1"}</dd>
             <dt>{t("类型")}</dt><dd>{a.provider === "gateway" ? t("企业 SSO") : t("个人账号")}</dd>
             <dt>{t("套餐")}</dt><dd>{plan || "-"}</dd>
+            <dt>{t("独占绑定")}</dt><dd>{a.bound_key ? <span className="mono">#{a.bound_key.id}{a.bound_key.name ? ` · ${a.bound_key.name}` : ""}</span> : "-"}</dd>
             <dt>{t("租户")}</dt><dd className="mono">{a.tenant_host || "-"}</dd>
             <dt>{t("出口代理")}</dt><dd className="mono">{a.proxy || t("直连（未配置代理）")}</dd>
             <dt>Access Token</dt><dd>{a.access_expires_in_sec > 0 ? t("{duration}后过期", { duration: fmtDuration(a.access_expires_in_sec) }) : t("待自动刷新")}</dd>

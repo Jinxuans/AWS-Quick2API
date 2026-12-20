@@ -90,13 +90,14 @@ func writeBodyError(w http.ResponseWriter, err error) {
 // sticky/pending routes and off/observe always return false. commitHysteresis
 // is true only for a request's first selection attempt.
 func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude, allowed map[string]bool, retryRefusal, simple, avoidDrain, commitHysteresis bool, onlyAccount string, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, bool, error) {
+	selector := s.keyAccountSelectorFromContext(ctx)
 	prefix := request.Messages
 	if len(prefix) > 0 {
 		prefix = prefix[:len(prefix)-1]
 	}
 	if len(prefix) > 0 {
 		stickyKey := chat.Key("", target.AgentMode, request.System, prefix)
-		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && !exclude[accountID] && (allowed == nil || allowed[accountID]) && (onlyAccount == "" || accountID == onlyAccount) {
+		if accountID := s.manager.StickyAccount(stickyKey); accountID != "" && selector.Permits(accountID) && !exclude[accountID] && (allowed == nil || allowed[accountID]) && (onlyAccount == "" || accountID == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, accountID); err == nil {
 				s.notePriorityRoute(accountID, "sticky", simple, false, rl)
 				acct, events, err := s.turnWithRefresh(ctx, acct, target, request, true, retryRefusal, false, rl)
@@ -110,7 +111,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// request has to reach the account holding it, or another account imports
 	// the history instead and the session waits out its retire time (240 s).
 	if ids := trailingToolResultIDs(request.Messages); len(ids) > 0 {
-		if id := s.manager.PendingAccount(ids); id != "" && !exclude[id] && (allowed == nil || allowed[id]) && (onlyAccount == "" || id == onlyAccount) {
+		if id := s.manager.PendingAccount(ids); id != "" && selector.Permits(id) && !exclude[id] && (allowed == nil || allowed[id]) && (onlyAccount == "" || id == onlyAccount) {
 			if acct, err := s.store.EnsureAvailable(ctx, id); err == nil {
 				if s.conf().Debug {
 					log.Printf("[chat] waiting for these tool results: account=%s req=%s", id, requestID(ctx))
@@ -129,9 +130,9 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// would pick its account for this request (so a simple drain request does
 	// not bypass the drain pool, and a normal request does not land on a
 	// low-balance account).
-	baseOpts := auth.PickOptions{Exclude: exclude, Allowed: allowed, Load: s.manager.ConnectionLoad, Simple: simple && !avoidDrain, CommitHysteresis: commitHysteresis, OnlyAccount: onlyAccount}
+	baseOpts := auth.PickOptions{Exclude: exclude, Allowed: allowed, Selector: selector, Load: s.manager.ConnectionLoad, Simple: simple && !avoidDrain, CommitHysteresis: commitHysteresis, AutoRelease: true, OnlyAccount: onlyAccount}
 	for _, id := range s.manager.WarmSpareAccounts() {
-		if exclude[id] || (allowed != nil && !allowed[id]) || (onlyAccount != "" && id != onlyAccount) {
+		if !selector.Permits(id) || exclude[id] || (allowed != nil && !allowed[id]) || (onlyAccount != "" && id != onlyAccount) {
 			continue
 		}
 		ok, drainSelected := s.store.AccountAllowedForNewTurn(id, baseOpts)
@@ -152,7 +153,7 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 	// saturated non-drain stock account instead of falling back to drain.
 	saturated := make(map[string]bool)
 	for _, status := range s.store.Statuses() {
-		if !exclude[status.ID] && (allowed == nil || allowed[status.ID]) && s.manager.Saturated(status.ID) {
+		if selector.Permits(status.ID) && !exclude[status.ID] && (allowed == nil || allowed[status.ID]) && s.manager.Saturated(status.ID) {
 			saturated[status.ID] = true
 		}
 	}
@@ -171,8 +172,8 @@ func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, re
 		}
 	}
 	if err != nil {
-		if errors.Is(err, auth.ErrAllCoolingDown) {
-			s.notePoolExhausted(s.store.AccountCount())
+		if errors.Is(err, auth.ErrAllCoolingDown) && (selector == nil || selector.Allowed == nil) {
+			s.notePoolExhausted(s.store.AccountCountForSelector(selector))
 		}
 		return auth.Account{}, nil, false, err
 	}
@@ -396,7 +397,7 @@ func classifyStartError(err error) (int, string) {
 		errors.Is(err, context.DeadlineExceeded):
 		// Setup outlived the request: its own deadline, not a stalled stream.
 		return http.StatusGatewayTimeout, "request_timeout"
-	case errors.Is(err, auth.ErrAllCoolingDown):
+	case errors.Is(err, auth.ErrAllCoolingDown), errors.Is(err, auth.ErrNoRoutedAccount):
 		return http.StatusTooManyRequests, "rate_limit_exceeded"
 	}
 	return http.StatusBadGateway, "upstream_error"

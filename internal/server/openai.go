@@ -73,6 +73,9 @@ type Server struct {
 	// configPath is the file the console edits; configMu serializes edits.
 	configPath string
 	configMu   sync.Mutex
+	// keyPolicyMu serializes key policy edits so exclusivity checks and the
+	// write they guard see one consistent set of routing rules.
+	keyPolicyMu sync.Mutex
 	// usagePath is the file the statistics are saved to (usagestate.go);
 	// empty until EnableUsageState. promptCachePath is promptCache's
 	// (promptcachestate.go), empty until EnablePromptCacheState.
@@ -240,6 +243,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/config/retired", s.withAdminAuth(s.handleAdminConfigRetired))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
 	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
+	s.mux.HandleFunc("/admin/config/key-routing-options", s.withAdminSession(s.handleAdminKeyRoutingOptions))
 	s.mux.HandleFunc("/admin/config/model-routes", s.withAdminSession(s.handleAdminModelRoutes))
 	s.mux.HandleFunc("/admin/keys/", s.withAdminAuth(s.handleAdminKeyUsageCSV))
 	s.mux.HandleFunc("/admin/config/password", s.withAdminSession(s.handleAdminConfigPassword))

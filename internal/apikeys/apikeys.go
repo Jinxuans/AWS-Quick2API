@@ -26,6 +26,78 @@ import (
 	"quick2api/internal/tempfiles"
 )
 
+// Account routing modes.
+const (
+	AccountRouteFixed    = "fixed"
+	AccountRouteWeighted = "weighted"
+)
+
+// AccountRouting restricts a key to a set of accounts and optionally biases
+// the weighted draw inside that set. By default the selected accounts are
+// exclusive to the key and leave the global pool; Shared marks the selection
+// as an allowlist only, so other keys and the global pool keep using them.
+type AccountRouting struct {
+	Mode     string         `json:"mode"`
+	Accounts []string       `json:"accounts"`
+	Weights  map[string]int `json:"weights,omitempty"`
+	Shared   bool           `json:"shared,omitempty"`
+}
+
+// CleanAccountRouting validates r and returns a normalized copy, or nil for
+// nil. Account IDs are trimmed and deduplicated checks are done on the clean
+// values.
+func CleanAccountRouting(r *AccountRouting) (*AccountRouting, error) {
+	if r == nil {
+		return nil, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(r.Mode))
+	if mode != AccountRouteFixed && mode != AccountRouteWeighted {
+		return nil, errors.New("account_routing.mode must be fixed or weighted")
+	}
+	seen := make(map[string]bool, len(r.Accounts))
+	accounts := make([]string, 0, len(r.Accounts))
+	for _, raw := range r.Accounts {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, errors.New("account_routing.accounts entries must not be empty")
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("account_routing.accounts lists %q more than once", id)
+		}
+		seen[id] = true
+		accounts = append(accounts, id)
+	}
+	if mode == AccountRouteFixed && len(accounts) != 1 {
+		return nil, errors.New("fixed account routing needs exactly one account")
+	}
+	if mode == AccountRouteWeighted && len(accounts) == 0 {
+		return nil, errors.New("weighted account routing needs at least one account")
+	}
+	weights := make(map[string]int, len(r.Weights))
+	for rawID, weight := range r.Weights {
+		id := strings.TrimSpace(rawID)
+		if weight <= 0 {
+			return nil, fmt.Errorf("account_routing weight for %q must be positive", id)
+		}
+		if !seen[id] {
+			return nil, fmt.Errorf("account_routing weight names %q, which is not in accounts", id)
+		}
+		if _, dup := weights[id]; dup {
+			return nil, fmt.Errorf("account_routing weights list %q more than once", id)
+		}
+		weights[id] = weight
+	}
+	if mode == AccountRouteFixed && len(weights) > 0 {
+		return nil, errors.New("fixed account routing does not take weights")
+	}
+	return &AccountRouting{
+		Mode:     mode,
+		Accounts: accounts,
+		Weights:  weights,
+		Shared:   r.Shared,
+	}, nil
+}
+
 // Policy limits one key. A zero field sets no limit.
 type Policy struct {
 	// Name labels the key for the operator.
@@ -51,6 +123,9 @@ type Policy struct {
 	// billing_mode says: config.BillingUpstream or config.BillingLocal.
 	// Empty follows the gateway's.
 	BillingMode string `json:"billing_mode,omitempty"`
+	// AccountRouting restricts and biases which accounts this key may use.
+	// Nil keeps the historical global pool.
+	AccountRouting *AccountRouting `json:"account_routing,omitempty"`
 }
 
 // Usage is what a key has consumed.
@@ -447,6 +522,19 @@ func (s *Store) Lookup(key string) (*Policy, Usage) {
 	p := *e.Policy
 	p.Models = append([]string(nil), p.Models...)
 	p.AllowedIPs = append([]string(nil), p.AllowedIPs...)
+	if e.Policy.AccountRouting != nil {
+		r := *e.Policy.AccountRouting
+		r.Accounts = append([]string(nil), e.Policy.AccountRouting.Accounts...)
+		if len(e.Policy.AccountRouting.Weights) > 0 {
+			r.Weights = make(map[string]int, len(e.Policy.AccountRouting.Weights))
+			for id, w := range e.Policy.AccountRouting.Weights {
+				r.Weights[id] = w
+			}
+		} else {
+			r.Weights = nil
+		}
+		p.AccountRouting = &r
+	}
 	return &p, usage
 }
 
@@ -456,6 +544,9 @@ func (p Policy) Validate() error {
 		return errors.New("limits must not be negative")
 	}
 	if _, err := config.NormalizeBillingMode(p.BillingMode); err != nil {
+		return err
+	}
+	if _, err := CleanAccountRouting(p.AccountRouting); err != nil {
 		return err
 	}
 	for _, m := range p.Models {
@@ -502,6 +593,7 @@ func (s *Store) SetPolicy(key string, p *Policy) error {
 			clean.AllowedIPs = append(clean.AllowedIPs, strings.TrimSpace(entry))
 		}
 		clean.BillingMode, _ = config.NormalizeBillingMode(p.BillingMode)
+		clean.AccountRouting, _ = CleanAccountRouting(p.AccountRouting)
 		p = &clean
 	}
 	id := ID(key)

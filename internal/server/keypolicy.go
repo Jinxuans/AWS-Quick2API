@@ -41,6 +41,7 @@ func requestKeyHash(ctx context.Context) string {
 // disk and saves its usage every interval until ctx ends, then once more.
 func (s *Server) SetKeyPolicies(ctx context.Context, store *apikeys.Store, interval time.Duration) {
 	s.keys = store
+	s.syncReservedAccounts()
 	flush := func() {
 		if s.handedOff() {
 			return
@@ -407,9 +408,25 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "policy is required")
 			return
 		}
+		routing, cleanErr := apikeys.CleanAccountRouting(req.Policy.AccountRouting)
+		if cleanErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", cleanErr.Error())
+			return
+		}
+		s.keyPolicyMu.Lock()
+		if routing != nil {
+			if verr := s.validateKeyRouting(key, routing); verr != nil {
+				s.keyPolicyMu.Unlock()
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", verr.Error())
+				return
+			}
+		}
 		err = s.keys.SetPolicy(key, req.Policy)
+		s.keyPolicyMu.Unlock()
 	case "clear":
+		s.keyPolicyMu.Lock()
 		err = s.keys.SetPolicy(key, nil)
+		s.keyPolicyMu.Unlock()
 	case "reset_usage":
 		err = s.keys.ResetUsage(key)
 	default:
@@ -420,6 +437,7 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", err.Error())
 		return
 	}
+	s.syncReservedAccounts()
 	log.Printf("[admin] API key %s: %s", req.ID, req.Action)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.keyLimits(key))

@@ -598,6 +598,10 @@ func TestAccountPriorityKeys(t *testing.T) {
 		cfg.DrainMaxInputTokens != 4096 || cfg.DrainMaxOutputTokens != 1024 || cfg.PriorityHysteresisSec != 60 {
 		t.Fatalf("defaults: %+v", cfg)
 	}
+	cfg, err = Parse([]byte("account_priority_mode: \"  AUTO  \"\n"), "test")
+	if err != nil || cfg.AccountPriorityMode != PriorityModeAuto {
+		t.Fatalf("auto mode: %+v, %v", cfg, err)
+	}
 	cfg, err = Parse([]byte("account_priority_mode: \"  SoFt  \"\nreserve_fresh_enabled: true\ndrain_simple_enabled: true\n"+
 		"fresh_reserve_min_runway_sec: 0\nfresh_reserve_min_free_connections: 0\n"+
 		"drain_max_monthly_left: 0\ndrain_min_remaining_units: 0\n"+

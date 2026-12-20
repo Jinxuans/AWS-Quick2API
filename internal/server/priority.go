@@ -46,7 +46,18 @@ func (s *Server) setPriority(cfg config.Config) {
 //     request Effort must be empty/off, and the message carries no thinking.
 func (s *Server) classifySimpleRequest(target models.ResolvedTarget, request chat.Request) bool {
 	cfg := s.conf()
-	if cfg.DrainMaxInputTokens <= 0 || cfg.DrainMaxOutputTokens <= 0 {
+	maxInput, maxOutput := cfg.DrainMaxInputTokens, cfg.DrainMaxOutputTokens
+	if strings.EqualFold(strings.TrimSpace(cfg.AccountPriorityMode), config.PriorityModeAuto) {
+		// Auto mode is zero-configuration: keep the conservative bounds even
+		// if the legacy static drain bounds were set to 0.
+		if maxInput <= 0 {
+			maxInput = config.DefaultDrainMaxInputTokens
+		}
+		if maxOutput <= 0 {
+			maxOutput = config.DefaultDrainMaxOutputTokens
+		}
+	}
+	if maxInput <= 0 || maxOutput <= 0 {
 		return false
 	}
 	if request.Continued || request.ThinkingRequested {
@@ -58,7 +69,7 @@ func (s *Server) classifySimpleRequest(target models.ResolvedTarget, request cha
 	if len(request.Tools) > 0 {
 		return false
 	}
-	if request.MaxTokens <= 0 || request.MaxTokens > cfg.DrainMaxOutputTokens {
+	if request.MaxTokens <= 0 || request.MaxTokens > maxOutput {
 		return false
 	}
 	if eff := strings.TrimSpace(target.ThinkingEffort); eff != "" && !strings.EqualFold(eff, "off") {
@@ -94,7 +105,7 @@ func (s *Server) classifySimpleRequest(target models.ResolvedTarget, request cha
 			return false
 		}
 	}
-	if estimateRequestTokens(request) > cfg.DrainMaxInputTokens {
+	if estimateRequestTokens(request) > maxInput {
 		return false
 	}
 	return true
@@ -106,7 +117,11 @@ func (s *Server) classifySimpleRequest(target models.ResolvedTarget, request cha
 // continuation stick to that low-balance account. Soft reserve-only mode and
 // observe do not disable sticky binding.
 func (s *Server) simpleOneShotNoSticky(simple, drainSelected bool) bool {
-	return simple && drainSelected && strings.EqualFold(strings.TrimSpace(s.conf().AccountPriorityMode), config.PriorityModeSoft)
+	if !simple || !drainSelected {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(s.conf().AccountPriorityMode))
+	return mode == config.PriorityModeSoft || mode == config.PriorityModeAuto
 }
 
 // notePriorityPick records a PickAccountPolicy result for observation:
@@ -135,8 +150,8 @@ func (s *Server) notePriorityPick(res auth.PickResult, via string, rl *requestLo
 		}
 	}
 	if s.conf().Debug {
-		log.Printf("[chat] priority pick account=%s tier=%s fallback=%s via=%s simple=%v mode=%s triggered=%v blocked=%v",
-			res.Account.ID, tier, res.Fallback, via, res.Simple, res.Mode, res.FreshReserveTriggered, res.FreshReserveBlocked)
+		log.Printf("[chat] priority pick account=%s tier=%s fallback=%s via=%s simple=%v mode=%s triggered=%v blocked=%v released=%d",
+			res.Account.ID, tier, res.Fallback, via, res.Simple, res.Mode, res.FreshReserveTriggered, res.FreshReserveBlocked, res.FreshReleased)
 	}
 }
 

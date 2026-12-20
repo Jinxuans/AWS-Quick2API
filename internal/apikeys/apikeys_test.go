@@ -9,6 +9,50 @@ import (
 	"time"
 )
 
+func TestAccountRoutingValidationAndCopy(t *testing.T) {
+	s := NewMemory()
+	good := &Policy{AccountRouting: &AccountRouting{
+		Mode:     " Weighted ",
+		Accounts: []string{" a ", "b"},
+		Weights:  map[string]int{"a": 3, "b": 1},
+	}}
+	if err := s.SetPolicy("k1", good); err != nil {
+		t.Fatalf("valid weighted routing: %v", err)
+	}
+	p, _ := s.Lookup("k1")
+	if p.AccountRouting.Mode != "weighted" || strings.Join(p.AccountRouting.Accounts, ",") != "a,b" ||
+		p.AccountRouting.Weights["a"] != 3 {
+		t.Fatalf("normalized routing %+v", p.AccountRouting)
+	}
+	// Lookup returns a deep copy: mutating it cannot change the stored policy.
+	p.AccountRouting.Accounts[0] = "changed"
+	p.AccountRouting.Weights["a"] = 99
+	p2, _ := s.Lookup("k1")
+	if p2.AccountRouting.Accounts[0] != "a" || p2.AccountRouting.Weights["a"] != 3 {
+		t.Fatalf("lookup exposed stored routing: %+v", p2.AccountRouting)
+	}
+	// Fixed needs exactly one account and no weights.
+	for name, routing := range map[string]*AccountRouting{
+		"unknown mode":      {Mode: "random", Accounts: []string{"a"}},
+		"empty mode":        {Accounts: []string{"a"}},
+		"fixed zero":        {Mode: "fixed"},
+		"fixed two":         {Mode: "fixed", Accounts: []string{"a", "b"}},
+		"fixed weights":     {Mode: "fixed", Accounts: []string{"a"}, Weights: map[string]int{"a": 2}},
+		"weighted empty":    {Mode: "weighted"},
+		"duplicate account": {Mode: "weighted", Accounts: []string{"a", " a "}},
+		"unknown weight":    {Mode: "weighted", Accounts: []string{"a"}, Weights: map[string]int{"b": 1}},
+		"zero weight":       {Mode: "weighted", Accounts: []string{"a"}, Weights: map[string]int{"a": 0}},
+	} {
+		if err := (&Policy{AccountRouting: routing}).Validate(); err == nil {
+			t.Errorf("%s: invalid routing accepted", name)
+		}
+	}
+	// Shared fixed routing is valid.
+	if err := s.SetPolicy("k2", &Policy{AccountRouting: &AccountRouting{Mode: "fixed", Accounts: []string{"a"}, Shared: true}}); err != nil {
+		t.Fatalf("shared fixed routing: %v", err)
+	}
+}
+
 func TestPolicyLimits(t *testing.T) {
 	s := NewMemory()
 	now := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)

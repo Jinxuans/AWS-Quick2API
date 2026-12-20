@@ -3,9 +3,9 @@ import { Link } from "react-router-dom";
 import { api, errMessage, ApiError } from "../api";
 import { useApp, usePoll } from "../store";
 import { t } from "../i18n";
-import { fmtCompact, fmtFullDateTime, fmtNum } from "../format";
+import { fmtCompact, fmtFullDateTime, fmtNum, formatEdition, formatPlanName, shortAccountId } from "../format";
 import { Modal } from "../components/Modal";
-import { BILLING_MODES, NewKeyDialog, rich, type KeyLimits, type KeyList } from "../components/KeyParts";
+import { BILLING_MODES, NewKeyDialog, rich, type KeyLimits, type KeyList, type KeyRoutingAccount, type KeyRoutingOptions } from "../components/KeyParts";
 import { Button, Empty, ErrorLine, Field, IconButton, Pill, copyText } from "../components/ui";
 
 interface KeysConfig {
@@ -15,6 +15,21 @@ interface KeysConfig {
 type KeyItem = KeyList["keys"][number];
 
 const BLOCKED: Record<string, string> = { expired: t("已过期"), daily_requests: t("今日请求已用完"), total_tokens: t("Token 已用完") };
+
+const ARN_PREFIX = /^arn:[^:]+:quicksight:/i;
+
+/** Display label for the routing picker without exposing a full QuickSight ARN. */
+function routingAccountLabels(acct: KeyRoutingAccount): { name: string; sub: string } {
+  const clean = (value?: string) => {
+    const v = (value ?? "").trim();
+    return v && !ARN_PREFIX.test(v) ? v : "";
+  };
+  const shortID = shortAccountId(acct.id);
+  const email = clean(acct.email);
+  const name = clean(acct.display_name) || email || shortID;
+  const sub = email && email !== name ? email : shortID !== name ? shortID : "";
+  return { name, sub };
+}
 
 /** A key's limits (without the name and expiry, which have their own places) and what it has used. */
 function describeKey(l?: KeyLimits) {
@@ -28,6 +43,13 @@ function describeKey(l?: KeyLimits) {
   if (p?.rpm) rules.push(t("每分钟 {n} 次", { n: p.rpm }));
   if (p?.allowed_ips?.length) rules.push(p.allowed_ips.length === 1 ? t("限 1 个 IP / 网段") : t("限 {n} 个 IP / 网段", { n: p.allowed_ips.length }));
   if (p?.billing_mode) rules.push(t("计费：{mode}", { mode: BILLING_MODES.find(([m]) => m === p.billing_mode)?.[1] ?? p.billing_mode }));
+  const ar = p?.account_routing;
+  if (ar?.mode === "fixed" && ar.accounts?.length) {
+    const id = shortAccountId(ar.accounts[0]);
+    rules.push(ar.shared ? t("固定账号 {id}（共享）", { id }) : t("固定账号 {id}", { id }));
+  } else if (ar?.mode === "weighted" && ar.accounts?.length) {
+    rules.push(ar.shared ? t("加权 {n} 个账号（共享）", { n: ar.accounts.length }) : t("加权 {n} 个账号", { n: ar.accounts.length }));
+  }
   const used = [
     t("今日 {requests} 次，{tokens} Token", { requests: fmtNum(l?.today?.requests ?? 0), tokens: fmtCompact(l?.today?.total_tokens ?? 0) }),
     t("本月 {requests} 次，{tokens} Token", { requests: fmtNum(l?.month?.requests ?? 0), tokens: fmtCompact(l?.month?.total_tokens ?? 0) }),
@@ -204,6 +226,13 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
   const [rpm, setRpm] = useState("0");
   const [allowedIps, setAllowedIps] = useState("");
   const [billing, setBilling] = useState("");
+  const [routeMode, setRouteMode] = useState<"" | "fixed" | "weighted">("");
+  const [routeAccounts, setRouteAccounts] = useState<string[]>([]);
+  const [routeWeights, setRouteWeights] = useState<Record<string, string>>({});
+  const [routeShared, setRouteShared] = useState(false);
+  const [routeOptions, setRouteOptions] = useState<KeyRoutingOptions | null>(null);
+  const [routeLoadError, setRouteLoadError] = useState("");
+  const [routeFilter, setRouteFilter] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -217,14 +246,63 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
     setRpm(String(p?.rpm ?? 0));
     setAllowedIps((p?.allowed_ips ?? []).join("\n"));
     setBilling(p?.billing_mode ?? "");
+    const ar = p?.account_routing;
+    const mode = ar?.mode === "fixed" || ar?.mode === "weighted" ? ar.mode : "";
+    const accounts = ar?.accounts ?? [];
+    setRouteMode(mode);
+    setRouteAccounts(accounts);
+    setRouteWeights(Object.fromEntries(accounts.map((id) => [id, String(ar?.weights?.[id] ?? 1)])));
+    setRouteShared(!!ar?.shared);
+    setRouteFilter("");
+    setRouteOptions(null);
+    setRouteLoadError("");
+    api<KeyRoutingOptions>("/admin/config/key-routing-options")
+      .then(setRouteOptions)
+      .catch((e) => setRouteLoadError(errMessage(e)));
     setError("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keyId]);
 
+  const changeRouteMode = (mode: "" | "fixed" | "weighted") => {
+    setRouteMode(mode);
+    if (mode === "") {
+      setRouteAccounts([]);
+      setRouteWeights({});
+      setRouteShared(false);
+      setRouteFilter("");
+      return;
+    }
+    if (mode === "fixed") {
+      setRouteAccounts((prev) => prev.slice(0, 1));
+    }
+  };
+
+  const selectRouteAccount = (id: string, checked: boolean) => {
+    if (routeMode === "fixed") {
+      setRouteAccounts(checked ? [id] : []);
+      setRouteWeights({ [id]: "1" });
+      return;
+    }
+    setRouteAccounts((prev) => (checked ? [...prev.filter((x) => x !== id), id] : prev.filter((x) => x !== id)));
+    if (checked) setRouteWeights((w) => ({ ...w, [id]: w[id] ?? "1" }));
+  };
+
   const act = async (action: "set" | "clear" | "reset_usage") => {
     const body: Record<string, unknown> = { id: keyId, action };
     if (action === "set") {
+      const selectedRouteAccounts = routeMode === "fixed" ? routeAccounts.slice(0, 1) : routeAccounts;
+      if (routeMode === "fixed" && selectedRouteAccounts.length !== 1) {
+        setError(t("固定路由需要选择一个账号"));
+        return;
+      }
+      if (routeMode === "weighted" && selectedRouteAccounts.length === 0) {
+        setError(t("加权路由至少选择一个账号"));
+        return;
+      }
+      const routeWeightsClean = Object.fromEntries(selectedRouteAccounts.map((id) => [id, Math.max(1, parseInt(routeWeights[id] ?? "1", 10) || 1)]));
+      const routing = routeMode ? { mode: routeMode, accounts: selectedRouteAccounts, ...(routeMode === "weighted" ? { weights: routeWeightsClean } : {}), shared: routeShared } : undefined;
       body.policy = {
+        account_routing: routing,
         name: name.trim(),
         models: models.split(",").map((s) => s.trim()).filter(Boolean),
         expires_at: expires ? Math.floor(new Date(expires).getTime() / 1000) : 0,
@@ -246,6 +324,22 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
       setError(errMessage(e));
     }
   };
+
+  const selectedRouteSet = new Set(routeAccounts);
+  const routeQuery = routeFilter.trim().toLowerCase();
+  const routeAccountList = (routeOptions?.accounts ?? []).filter((acct) => {
+    if (!routeQuery) return true;
+    return [
+      acct.id,
+      shortAccountId(acct.id),
+      acct.email,
+      acct.display_name,
+      acct.provider,
+      acct.edition,
+      formatPlanName(acct.quota),
+      ...(acct.tags ?? []),
+    ].some((v) => (v ?? "").toLowerCase().includes(routeQuery));
+  });
 
   return (
     <Modal open={!!keyId} onClose={onClose} className="dialog" label={t("Key 限制")}>
@@ -273,6 +367,54 @@ function KeyLimitDialog({ keyId, item, onClose, onChanged }: { keyId: string; it
               {BILLING_MODES.map(([m, text]) => <option key={m} value={m}>{t("{label}（{mode}）", { label: text, mode: m })}</option>)}
             </select>
           </Field>
+          <Field label={t("账号路由")} htmlFor="kl-route-mode" hint={t("留空使用全部账号；固定账号只用一个账号；加权在所选账号内按权重分配。")}>
+            <select id="kl-route-mode" value={routeMode} onChange={(e) => changeRouteMode(e.target.value as "" | "fixed" | "weighted")}>
+              <option value="">{t("全部账号（默认）")}</option>
+              <option value="fixed">{t("固定账号")}</option>
+              <option value="weighted">{t("加权账号池")}</option>
+            </select>
+          </Field>
+          {routeMode && (
+            <div className="route-box">
+              <div className="route-head">
+                <span className="field-label">{routeMode === "fixed" ? t("选择固定账号") : t("选择账号并设置权重")}</span>
+                <input className="input sm" value={routeFilter} onChange={(e) => setRouteFilter(e.target.value)} placeholder={t("筛选账号、标签")} aria-label={t("筛选账号")} />
+              </div>
+              {routeLoadError && <div className="error-line" role="alert">{routeLoadError}</div>}
+              {!routeOptions && !routeLoadError && <p className="field-hint">{t("正在加载账号…")}</p>}
+              {routeOptions && (
+                <div className="route-accounts">
+                  {routeAccountList.length === 0 && <p className="field-hint">{t("没有匹配的账号。")}</p>}
+                  {routeAccountList.map((acct) => {
+                    const checked = selectedRouteSet.has(acct.id);
+                    const boundOther = !!acct.exclusive_key && acct.exclusive_key.id !== keyId;
+                    const blocked = boundOther && !checked;
+                    const { name, sub } = routingAccountLabels(acct);
+                    const plan = formatPlanName(acct.quota) || formatEdition(acct.edition);
+                    return (
+                      <div key={acct.id} className={`route-account${blocked ? " is-disabled" : ""}`}>
+                        <label className="route-account-main">
+                          <input type={routeMode === "fixed" ? "radio" : "checkbox"} name="kl-route-account" checked={checked} disabled={blocked} onChange={(e) => selectRouteAccount(acct.id, e.target.checked)} />
+                          <span className="route-account-name">{name}</span>
+                          {plan && <span className="tag">{plan}</span>}
+                          {sub && <span className="mono t-muted">{sub}</span>}
+                          {(acct.tags ?? []).map((tag) => <span key={tag} className="tag">{tag}</span>)}
+                          {acct.exclusive_key && (
+                            <span className="tag">{acct.exclusive_key.id === keyId ? t("本 Key 独占") : t("独占 Key #{id}", { id: acct.exclusive_key.id })}</span>
+                          )}
+                        </label>
+                        {routeMode === "weighted" && checked && (
+                          <label className="route-weight">{t("权重")}<input type="number" min={1} max={1000} value={routeWeights[acct.id] ?? "1"} onChange={(e) => setRouteWeights((w) => ({ ...w, [acct.id]: e.target.value }))} /></label>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <label className="route-shared"><input type="checkbox" checked={routeShared} onChange={(e) => setRouteShared(e.target.checked)} /> {t("允许其他 Key 和全局池也使用所选账号（共享白名单）")}</label>
+              <p className="field-hint">{routeShared ? t("共享模式只限制本 Key 的可用账号，所选账号仍可被其他 Key 和全局池使用。") : t("独占模式：所选账号仅本 Key 可用，其他 Key 和全局池不会选中它们。")}</p>
+            </div>
+          )}
           {error && <div className="error-line" role="alert">{error}</div>}
         </div>
         <div className="dialog-foot">

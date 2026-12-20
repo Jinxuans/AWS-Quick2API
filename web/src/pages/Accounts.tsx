@@ -452,6 +452,7 @@ export function Accounts() {
                         <div className="acct-card-line">
                           <StateBadge state={a.state} />
                           {plan && <span className="tag">{plan}</span>}
+                          {a.bound_key && <span className="tag">{t("独占 Key #{id}", { id: a.bound_key.id })}</span>}
                           {a.quota?.monthly_limit ? (
                             <span className="acct-card-quota" title={t("月度配额 {used}/{limit}", { used: fmtNum(a.quota.monthly_used), limit: fmtNum(a.quota.monthly_limit) })}>
                               <Meter value={pct(a.quota.monthly_used ?? 0, a.quota.monthly_limit)} label={t("月度配额已用 {used}/{limit}", { used: fmtNum(a.quota.monthly_used), limit: fmtNum(a.quota.monthly_limit) })} />
@@ -521,6 +522,7 @@ export function Accounts() {
                       <div className="state-cell-line">
                         <StateBadge state={a.state} />
                         {plan && <span className="tag">{plan}</span>}
+                        {a.bound_key && <span className="tag">{t("独占 Key #{id}", { id: a.bound_key.id })}</span>}
                       </div>
                       <div className="cell-sub">{stateSub(a, cd)}</div>
                     </td>

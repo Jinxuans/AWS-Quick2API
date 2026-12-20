@@ -238,6 +238,7 @@ func (s *Server) applyConfig(next config.Config) []string {
 			}
 		}
 	}
+	s.syncReservedAccounts()
 	log.Printf("[admin] config applied: %s", strings.Join(changed, ", "))
 	return changed
 }

@@ -289,6 +289,10 @@ type Manager struct {
 	// gwMu guards gwHosts, the enterprise gateway discovery cache.
 	gwMu    sync.Mutex
 	gwHosts map[string]gatewayHostEntry
+	// reservedMu guards reserved, accounts exclusively bound to API keys that
+	// the global warm-spare pool must not dial or hand out.
+	reservedMu sync.RWMutex
+	reserved   map[string]bool
 
 	mu          sync.Mutex
 	sessionTTL  time.Duration

@@ -253,6 +253,7 @@ const (
 	PriorityModeOff     = "off"
 	PriorityModeObserve = "observe"
 	PriorityModeSoft    = "soft"
+	PriorityModeAuto    = "auto"
 
 	DefaultAccountPriorityMode      = PriorityModeOff
 	DefaultFreshReserveMinRunwaySec = 1800
@@ -265,15 +266,15 @@ const (
 )
 
 // NormalizeAccountPriorityMode returns mode as the gateway stores it ("off",
-// "observe" or "soft"), "" for an empty one, or an error naming the values it
-// takes.
+// "observe", "soft" or "auto"), "" for an empty one, or an error naming the
+// values it takes.
 func NormalizeAccountPriorityMode(mode string) (string, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "", PriorityModeOff, PriorityModeObserve, PriorityModeSoft:
+	case "", PriorityModeOff, PriorityModeObserve, PriorityModeSoft, PriorityModeAuto:
 		return mode, nil
 	}
-	return "", fmt.Errorf("account_priority_mode must be %q, %q or %q, got %q", PriorityModeOff, PriorityModeObserve, PriorityModeSoft, mode)
+	return "", fmt.Errorf("account_priority_mode must be %q, %q, %q or %q, got %q", PriorityModeOff, PriorityModeObserve, PriorityModeSoft, PriorityModeAuto, mode)
 }
 
 // The billing modes of billing_mode and of a key's policy.

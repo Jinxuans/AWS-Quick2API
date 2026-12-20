@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 )
@@ -28,6 +29,12 @@ const (
 	PriorityOff     = "off"
 	PriorityObserve = "observe"
 	PrioritySoft    = "soft"
+	// PriorityAuto is the feedback-driven scheduler: it always reserves
+	// fresh accounts and progressively releases just enough of them to keep
+	// a small, demand-derived connection headroom on the existing stock. It
+	// ignores the legacy static soft thresholds and always enables the
+	// adaptive low-balance drain rule for simple one-shot requests.
+	PriorityAuto = "auto"
 )
 
 // Fallback reasons recorded for each selection. They are a small fixed set so
@@ -46,6 +53,7 @@ const (
 	PriorityFallbackRunwayUnknown   = "runway_unknown_fresh"
 	PriorityFallbackTrialFresh      = "runway_trial_fresh"
 	PriorityFallbackHysteresisFresh = "hysteresis_fresh"
+	PriorityFallbackAutoFresh       = "auto_step_fresh"
 )
 
 // quotaDrainMaxAge is how old a quota reading may be for an account to enter
@@ -84,6 +92,9 @@ type PickOptions struct {
 	// already attempted once max_account_rotations is reached so a
 	// concurrent Reload cannot add a selectable account outside the cap.
 	Allowed map[string]bool
+	// Selector applies the request API key's account routing: an allowlist,
+	// accounts reserved by other keys, and per-account weight multipliers.
+	Selector *AccountSelector
 	// Saturated names accounts with no free Quick connection right now.
 	// They are left out of the selectable pool for this pick, but still
 	// count as existing candidates for the drain fallback and fresh-reserve
@@ -108,6 +119,11 @@ type PickOptions struct {
 	// warm-spare draws and PickAccountExcluding never commit. A non-empty
 	// Exclude also prevents a commit.
 	CommitHysteresis bool
+	// AutoRelease allows auto mode to open fresh accounts for this pick.
+	// The server sets it for real request selections (including retries);
+	// warm-spare draws, eligibility probes and AccountAllowedForNewTurn
+	// leave it false.
+	AutoRelease bool
 }
 
 // PickResult reports the selected account and what the priority decision
@@ -129,10 +145,13 @@ type PickResult struct {
 	// what soft would have decided without changing the draw.
 	FreshReserveTriggered bool
 	FreshReserveBlocked   bool
-	// DrainSelected is true only when mode is soft and the selected account
-	// actually came from the drain pool (simple drain choice or only-drain
-	// fallback). Observe/off and every other route report false.
+	// DrainSelected is true only when mode is soft/auto and the selected
+	// account actually came from the drain pool (simple drain choice or
+	// only-drain fallback). Observe/off and every other route report false.
 	DrainSelected bool
+	// FreshReleased is the number of fresh accounts auto mode opened for
+	// this pick. It is zero in off/observe/soft.
+	FreshReleased int
 }
 
 // SetAccountPriority installs the soft scheduling settings. Normalizes the
@@ -144,15 +163,22 @@ func (s *Store) SetAccountPriority(p PrioritySettings) {
 		p.Mode = PriorityObserve
 	case PrioritySoft:
 		p.Mode = PrioritySoft
+	case PriorityAuto:
+		p.Mode = PriorityAuto
 	default:
 		p.Mode = PriorityOff
 	}
 	s.priorityMu.Lock()
 	var gen uint64
+	oldMode := ""
 	if cur := s.priority.Load(); cur != nil {
 		gen = cur.gen
+		oldMode = cur.settings.Mode
 	}
 	s.priority.Store(&priorityConfigState{settings: p, gen: gen + 1})
+	if oldMode != p.Mode || p.Mode != PriorityAuto {
+		s.autoReleased = nil
+	}
 	if p.Mode != PrioritySoft || p.HysteresisSec <= 0 {
 		s.freshOpenUntil = time.Time{}
 	}
@@ -169,6 +195,12 @@ func (s *Store) prioritySnapshot() (PrioritySettings, uint64) {
 func (s *Store) prioritySettings() PrioritySettings {
 	settings, _ := s.prioritySnapshot()
 	return settings
+}
+
+// priorityDrainEnabled reports whether low-balance proven accounts may be
+// used for simple one-shot requests. Auto always enables the adaptive rule.
+func priorityDrainEnabled(settings PrioritySettings) bool {
+	return settings.Mode == PriorityAuto || settings.DrainSimple
 }
 
 // NoteFirstUse records that a turn actually started executing on an account:
@@ -216,7 +248,7 @@ func (s *Store) AccountPriorityTier(id string) string {
 	defer s.mu.RUnlock()
 	rt := s.runtime[id]
 	tier := lifecycleTier(rt)
-	if settings.Mode != PrioritySoft || tier != PriorityTierProven || !settings.DrainSimple {
+	if (settings.Mode != PrioritySoft && settings.Mode != PriorityAuto) || tier != PriorityTierProven || !priorityDrainEnabled(settings) {
 		return tier
 	}
 	a := s.accountLocked(id)
@@ -287,7 +319,7 @@ func drainEligible(rt *accountRuntime, now time.Time, settings PrioritySettings)
 		return false
 	}
 	q := rt.quota
-	if q == nil || q.UpdatedAt <= 0 {
+	if q == nil || q.UpdatedAt <= 0 || q.MonthlySoft {
 		return false
 	}
 	updated := time.Unix(q.UpdatedAt, 0)
@@ -313,7 +345,28 @@ func drainEligible(rt *accountRuntime, now time.Time, settings PrioritySettings)
 	if !monthlyOK || !sessionOK {
 		return false
 	}
+	maxMonthlyLeft := int64(settings.DrainMaxMonthlyLeft)
 	minLeft := int64(settings.DrainMinRemainingUnits)
+	if settings.Mode == PriorityAuto {
+		// Auto derives the tail-quota ceiling from the account's own monthly
+		// limit instead of a fixed config value: the last ~10% of a quota
+		// window is used only for conservative simple one-shot requests.
+		limit := int64(q.MonthlyLimit)
+		maxMonthlyLeft = limit / 10
+		if maxMonthlyLeft < 10 {
+			maxMonthlyLeft = 10
+		}
+		if maxMonthlyLeft > limit {
+			maxMonthlyLeft = limit
+		}
+		minLeft = 10
+		if limit > 0 && minLeft > limit/4 {
+			minLeft = limit / 4
+		}
+		if minLeft < 1 {
+			minLeft = 1
+		}
+	}
 	if minLeft < 1 {
 		// Even when no extra safety margin is configured, a drain account
 		// must have quota left (never exhausted).
@@ -322,7 +375,7 @@ func drainEligible(rt *accountRuntime, now time.Time, settings PrioritySettings)
 	if monthlyLeft < minLeft || sessionLeft < minLeft {
 		return false
 	}
-	if monthlyLeft > int64(settings.DrainMaxMonthlyLeft) {
+	if monthlyLeft > maxMonthlyLeft {
 		return false
 	}
 	return true
@@ -352,6 +405,9 @@ func (s *Store) readyCandidates(opts PickOptions, settings PrioritySettings, now
 		if !a.usable() {
 			continue
 		}
+		if !opts.Selector.Permits(a.ID) {
+			continue
+		}
 		hasEnabled = true
 		if opts.OnlyAccount != "" && a.ID != opts.OnlyAccount {
 			continue
@@ -364,18 +420,18 @@ func (s *Store) readyCandidates(opts PickOptions, settings PrioritySettings, now
 		}
 		rt := s.runtime[a.ID]
 		lifecycle := lifecycleTier(rt)
-		drain := lifecycle == PriorityTierProven && settings.DrainSimple &&
-			(settings.Mode == PrioritySoft || settings.Mode == PriorityObserve) &&
+		drain := lifecycle == PriorityTierProven && priorityDrainEnabled(settings) &&
+			(settings.Mode == PrioritySoft || settings.Mode == PriorityObserve || settings.Mode == PriorityAuto) &&
 			drainEligible(rt, now, settings)
 		tier := lifecycle
-		if drain && settings.Mode == PrioritySoft {
+		if drain && (settings.Mode == PrioritySoft || settings.Mode == PriorityAuto) {
 			// Observe reports only the lifecycle tier of the account it
 			// actually drew; its planned drain choice stays in Fallback.
 			tier = PriorityTierDrain
 		}
 		ready = append(ready, priorityCandidate{
 			id:        a.ID,
-			weight:    s.weightLocked(a.ID, now),
+			weight:    s.weightLocked(a.ID, now) * opts.Selector.Multiplier(a.ID),
 			tier:      tier,
 			drain:     drain,
 			lifecycle: lifecycle,
@@ -406,6 +462,9 @@ func (s *Store) PickAccountPolicy(ctx context.Context, opts PickOptions) (PickRe
 	now := time.Now()
 	ready, hasEnabled := s.readyCandidates(opts, settings, now)
 	if !hasEnabled {
+		if opts.Selector.Restricted() {
+			return PickResult{}, ErrNoRoutedAccount
+		}
 		return PickResult{}, errors.New("no enabled quick accounts")
 	}
 	if len(ready) == 0 {
@@ -429,8 +488,11 @@ func (s *Store) PickAccountPolicy(ctx context.Context, opts PickOptions) (PickRe
 	result := PickResult{Mode: mode, Simple: opts.Simple}
 	selected := selectable
 	subtotal := total
-	if mode == PrioritySoft || mode == PriorityObserve {
+	if mode == PrioritySoft || mode == PriorityObserve || mode == PriorityAuto {
 		commit := mode == PrioritySoft && opts.CommitHysteresis && len(opts.Exclude) == 0
+		if mode == PriorityAuto {
+			commit = opts.CommitHysteresis || opts.AutoRelease
+		}
 		plan := s.planPriority(ready, settings, opts.Simple, now, commit, gen)
 		if plan.freshTriggered {
 			result.FreshReserveTriggered = true
@@ -439,10 +501,12 @@ func (s *Store) PickAccountPolicy(ctx context.Context, opts PickOptions) (PickRe
 			result.FreshReserveBlocked = true
 		}
 		result.Fallback = plan.fallback
-		if mode == PrioritySoft {
+		result.FreshReleased = plan.freshReleased
+		if mode == PrioritySoft || mode == PriorityAuto {
 			if len(plan.selected) == 0 {
 				return PickResult{Mode: mode, Simple: opts.Simple, Fallback: plan.fallback,
-					FreshReserveTriggered: plan.freshTriggered, FreshReserveBlocked: plan.freshBlocked}, ErrAllCoolingDown
+					FreshReserveTriggered: plan.freshTriggered, FreshReserveBlocked: plan.freshBlocked,
+					FreshReleased: plan.freshReleased}, ErrAllCoolingDown
 			}
 			selected = plan.selected
 			subtotal = 0
@@ -457,7 +521,7 @@ func (s *Store) PickAccountPolicy(ctx context.Context, opts PickOptions) (PickRe
 	idx := drawPriorityCandidate(ready, selected, subtotal, s.random)
 	chosen := ready[idx]
 	result.Tier = chosen.tier
-	if mode == PrioritySoft && chosen.drain {
+	if (mode == PrioritySoft || mode == PriorityAuto) && chosen.drain {
 		result.DrainSelected = true
 	}
 	// In observe mode the selection is unchanged; report the selected
@@ -503,6 +567,7 @@ type priorityPlan struct {
 	fallback       string
 	freshTriggered bool
 	freshBlocked   bool
+	freshReleased  int
 	triggerFresh   bool // whether to start/extend the hysteresis hold
 }
 
@@ -510,6 +575,9 @@ type priorityPlan struct {
 // is false (observe, request-level retries/excludes, warm-spare eligibility
 // checks) it never modifies the hysteresis state.
 func (s *Store) planPriority(ready []priorityCandidate, settings PrioritySettings, simple bool, now time.Time, commit bool, gen uint64) priorityPlan {
+	if settings.Mode == PriorityAuto {
+		return s.planAutoPriority(ready, settings, simple, now, commit, gen)
+	}
 	var drainSel, stockSel, stockAll, freshSel, freshAll []int
 	for i, c := range ready {
 		switch {
@@ -629,6 +697,217 @@ func (s *Store) planPriority(ready []priorityCandidate, settings PrioritySetting
 	return withNoDrain(priorityPlan{fallback: PriorityFallbackDrainFallback})
 }
 
+// autoReleasedSnapshot returns the fresh accounts auto mode has already
+// opened on previous committed picks.
+func (s *Store) autoReleasedSnapshot() map[string]bool {
+	s.priorityMu.Lock()
+	defer s.priorityMu.Unlock()
+	if len(s.autoReleased) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(s.autoReleased))
+	for id := range s.autoReleased {
+		out[id] = true
+	}
+	return out
+}
+
+// markAutoReleased records just-opened fresh accounts for future picks. The
+// generation check drops a stale decision racing a configuration change.
+func (s *Store) markAutoReleased(ids []string, gen uint64) {
+	if len(ids) == 0 {
+		return
+	}
+	s.priorityMu.Lock()
+	defer s.priorityMu.Unlock()
+	cur := s.priority.Load()
+	if cur == nil || cur.gen != gen || cur.settings.Mode != PriorityAuto {
+		return
+	}
+	if s.autoReleased == nil {
+		s.autoReleased = make(map[string]bool)
+	}
+	for _, id := range ids {
+		s.autoReleased[id] = true
+	}
+}
+
+// planAutoPriority is the feedback-driven scheduler used by PriorityAuto.
+// It does not trust burn history, fixed runway seconds or static free-connect
+// thresholds: it measures the live connection utilisation of the already
+// available stock, targets a small headroom proportional to that usage, and
+// opens only enough fresh accounts to cover the measured deficit.
+//
+// Fresh accounts stay reserved until a real new-conversation pick commits
+// them. Once opened they count as stock for capacity decisions even before
+// their first turn, which prevents every concurrent pick from releasing
+// another whole batch. Accounts opened in auto mode are remembered in the
+// process; a restart loses only that small opened set, while accounts that
+// actually started a turn remain proven through FirstUsedAt.
+func (s *Store) planAutoPriority(ready []priorityCandidate, settings PrioritySettings, simple bool, now time.Time, commit bool, gen uint64) priorityPlan {
+	released := s.autoReleasedSnapshot()
+	var drainSel, stockSel, stockAll, freshSel, freshAll []int
+	for i, c := range ready {
+		switch {
+		case c.drain:
+			if !c.saturated {
+				drainSel = append(drainSel, i)
+			}
+		case c.lifecycle == PriorityTierFresh:
+			if released[c.id] {
+				stockAll = append(stockAll, i)
+				if !c.saturated {
+					stockSel = append(stockSel, i)
+				}
+			} else {
+				freshAll = append(freshAll, i)
+				if !c.saturated {
+					freshSel = append(freshSel, i)
+				}
+			}
+		default:
+			stockAll = append(stockAll, i)
+			if !c.saturated {
+				stockSel = append(stockSel, i)
+			}
+		}
+	}
+
+	// Simple one-shot requests prefer the adaptive tail-quota drain pool,
+	// exactly like soft+drain_simple, but auto derives the tail ceiling from
+	// each account's monthly limit (last ~10%) instead of a config knob.
+	if simple && len(drainSel) > 0 {
+		return priorityPlan{selected: drainSel, fallback: PriorityFallbackDrain}
+	}
+	noDrain := simple && len(drainSel) == 0
+	withNoDrain := func(p priorityPlan) priorityPlan {
+		if noDrain && p.fallback == PriorityFallbackNone {
+			p.fallback = PriorityFallbackDrainEmpty
+		}
+		return p
+	}
+
+	if len(stockAll) == 0 && len(freshAll) == 0 {
+		if len(drainSel) > 0 {
+			return withNoDrain(priorityPlan{selected: drainSel, fallback: PriorityFallbackDrainFallback})
+		}
+		return withNoDrain(priorityPlan{fallback: PriorityFallbackNone})
+	}
+
+	perAccount := 5
+	for _, i := range freshSel {
+		if ready[i].loadKnown && ready[i].capacity > 0 {
+			perAccount = ready[i].capacity
+			break
+		}
+	}
+	if perAccount < 1 {
+		perAccount = 1
+	}
+
+	// Measure the stock that is already available (proven/unknown plus
+	// already-opened fresh accounts). Unreleased fresh accounts are never
+	// counted here, so their quota cannot hide a stock shortage.
+	allStockKnown := len(stockAll) > 0
+	freeSum, usedSum := 0, 0
+	for _, i := range stockAll {
+		c := ready[i]
+		if !c.loadKnown {
+			allStockKnown = false
+			continue
+		}
+		cap := c.capacity
+		if cap < 0 {
+			cap = 0
+		}
+		free := c.free
+		if free < 0 {
+			free = 0
+		}
+		if free > cap {
+			free = cap
+		}
+		freeSum += free
+		usedSum += cap - free
+	}
+	// Keep about 10% of live stock connections free as burst headroom; at
+	// low traffic that floor is one connection. This is derived from
+	// observed usage, not from a fixed concurrency or seconds threshold.
+	targetFree := 1
+	if usedSum > 0 {
+		targetFree = (usedSum + 9) / 10
+		if targetFree < 1 {
+			targetFree = 1
+		}
+	}
+
+	needCapacity := 0
+	switch {
+	case len(stockAll) == 0:
+		needCapacity = perAccount
+	case len(stockSel) == 0 && len(freshSel) > 0:
+		needCapacity = perAccount
+		if allStockKnown && targetFree-freeSum > needCapacity {
+			needCapacity = targetFree - freeSum
+		}
+	case allStockKnown && freeSum < targetFree:
+		needCapacity = targetFree - freeSum
+	}
+	// Unknown load readings deliberately do not force fresh open while
+	// selectable stock still exists (a restart must not dump every fresh
+	// account into rotation because a burn/load reading is unavailable).
+
+	var releaseIdx []int
+	if needCapacity > 0 && len(freshSel) > 0 {
+		order := append([]int(nil), freshSel...)
+		sort.Slice(order, func(a, b int) bool { return ready[order[a]].id < ready[order[b]].id })
+		added := 0
+		for _, i := range order {
+			releaseIdx = append(releaseIdx, i)
+			cap := ready[i].capacity
+			if !ready[i].loadKnown || cap <= 0 {
+				cap = perAccount
+			}
+			added += cap
+			if added >= needCapacity {
+				break
+			}
+		}
+	}
+	// Only a real new-conversation first selection may open fresh accounts.
+	// Warm-spare dials, eligibility probes, retries with Exclude and
+	// AccountAllowedForNewTurn pass commit=false and may only use stock
+	// (including fresh accounts already opened earlier).
+	var opened []int
+	if commit && len(releaseIdx) > 0 {
+		opened = releaseIdx
+		ids := make([]string, len(opened))
+		for j, i := range opened {
+			ids[j] = ready[i].id
+		}
+		s.markAutoReleased(ids, gen)
+	}
+
+	selected := make([]int, 0, len(stockSel)+len(opened))
+	selected = append(selected, stockSel...)
+	selected = append(selected, opened...)
+	plan := priorityPlan{selected: selected, freshReleased: len(opened)}
+	switch {
+	case len(opened) > 0 && len(stockAll) == 0:
+		plan.fallback = PriorityFallbackNoStockFresh
+		plan.freshTriggered = true
+	case len(opened) > 0:
+		plan.fallback = PriorityFallbackAutoFresh
+		plan.freshTriggered = true
+	case len(freshSel) > 0:
+		plan.fallback = PriorityFallbackFreshBlocked
+		plan.freshBlocked = true
+	default:
+		plan.fallback = PriorityFallbackNone
+	}
+	return withNoDrain(plan)
+}
+
 // freshReservePressure evaluates whether existing stock has enough capacity
 // for fresh accounts to stay reserved. Unavailable load/runway readings fall
 // back to allowing fresh (the conservative choice for not starving traffic).
@@ -745,6 +1024,9 @@ func (s *Store) setFreshHysteresis(now time.Time, gen uint64) {
 // advancing hysteresis. In off/observe it always returns true (selection is
 // unchanged there).
 func (s *Store) AccountAllowedForNewTurn(id string, opts PickOptions) (allowed, drainSelected bool) {
+	if !opts.Selector.Permits(id) {
+		return false, false
+	}
 	if opts.OnlyAccount != "" && id != opts.OnlyAccount {
 		return false, false
 	}
@@ -752,7 +1034,7 @@ func (s *Store) AccountAllowedForNewTurn(id string, opts PickOptions) (allowed, 
 		return false, false
 	}
 	settings, gen := s.prioritySnapshot()
-	if settings.Mode != PrioritySoft {
+	if settings.Mode != PrioritySoft && settings.Mode != PriorityAuto {
 		return true, false
 	}
 	now := time.Now()

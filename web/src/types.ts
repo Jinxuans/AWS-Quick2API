@@ -93,6 +93,8 @@ export interface Account {
   isolation?: IsolationInfo;
   tags?: string[];
   note?: string;
+  /** API key that exclusively owns this account; absent when it is in the global pool. */
+  bound_key?: { id: string; masked?: string; name?: string };
   state: AccountState;
 }
 

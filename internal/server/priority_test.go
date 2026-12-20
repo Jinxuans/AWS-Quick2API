@@ -806,3 +806,30 @@ func TestPriorityDrainAuthRefreshCapCountsFailureNotRetry(t *testing.T) {
 		t.Fatalf("rotation_summary stop_reason = %q, want rotation_cap", stop)
 	}
 }
+
+// Auto mode is zero-configuration: it keeps the conservative simple-request
+// bounds even when legacy drain bounds/switches are zero/false, and a simple
+// request routed to the auto drain pool still must not create sticky state.
+func TestPriorityAutoModeClassifierDefaultsAndNoSticky(t *testing.T) {
+	srv := &Server{}
+	cfg := config.Default()
+	cfg.AccountPriorityMode = config.PriorityModeAuto
+	cfg.DrainSimpleEnabled = false
+	cfg.DrainMaxInputTokens = 0
+	cfg.DrainMaxOutputTokens = 0
+	srv.cfg.Store(&cfg)
+	target := models.ResolvedTarget{ThinkingEffort: "off"}
+	req := chat.Request{
+		Messages:  []chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "hi"}}}},
+		MaxTokens: 64,
+	}
+	if !srv.classifySimpleRequest(target, req) {
+		t.Fatal("auto mode must keep default simple-request bounds when legacy settings are zero")
+	}
+	if !srv.simpleOneShotNoSticky(true, true) {
+		t.Fatal("auto drain simple request must avoid a new sticky binding")
+	}
+	if srv.simpleOneShotNoSticky(true, false) || srv.simpleOneShotNoSticky(false, true) {
+		t.Fatal("auto mode must only disable sticky for simple requests actually using drain")
+	}
+}

@@ -378,6 +378,22 @@ func TestWarmTargetFollowsTheArrivalRate(t *testing.T) {
 
 // Spares are placed on distinct accounts, as many as the arrivals call for,
 // and the next new conversation is pointed at one of them.
+func TestWarmSparesSkipReservedAccounts(t *testing.T) {
+	_, manager := newMultiWarmSetup(t, "a1", "a2")
+	manager.SetReservedAccounts([]string{"a1"})
+	seedArrivals(manager, 120)
+	manager.topUpSpares()
+	waitUntil(t, "spare on a2 only", func() bool { return manager.WarmSpares() == 1 })
+	if accounts := manager.WarmSpareAccounts(); len(accounts) != 1 || accounts[0] != "a2" || spareOf(manager, "a1") != nil {
+		t.Fatalf("warm spares with a1 reserved: %v", accounts)
+	}
+	// Releasing the binding returns a1 to the global spare pool.
+	manager.SetReservedAccounts(nil)
+	seedArrivals(manager, 120)
+	manager.topUpSpares()
+	waitUntil(t, "spares on both accounts", func() bool { return manager.WarmSpares() == 2 })
+}
+
 func TestWarmSparesLandOnDistinctAccounts(t *testing.T) {
 	_, manager := newMultiWarmSetup(t, "a1", "a2", "a3")
 	seedArrivals(manager, 120)

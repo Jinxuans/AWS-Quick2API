@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from "react";
+import type { QuotaInfo } from "../types";
 import { useApp } from "../store";
 import { t } from "../i18n";
 import { Modal } from "./Modal";
@@ -10,8 +11,15 @@ export interface KeyUsageTotals {
   requests?: number;
   total_tokens?: number;
 }
+export interface KeyAccountRouting {
+  mode?: string;
+  accounts?: string[];
+  weights?: Record<string, number>;
+  shared?: boolean;
+}
+
 export interface KeyLimits {
-  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string } | null;
+  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string; account_routing?: KeyAccountRouting | null } | null;
   usage?: { day_requests?: number; requests?: number; tokens?: number };
   today?: KeyUsageTotals;
   month?: KeyUsageTotals;
@@ -21,6 +29,24 @@ export interface KeyList {
   keys: { id: string; masked: string; limits?: KeyLimits }[];
   locked_by?: string;
   from_file?: boolean;
+}
+
+export interface KeyRoutingAccount {
+  id: string;
+  email?: string;
+  display_name?: string;
+  provider?: string;
+  edition?: string;
+  quota?: QuotaInfo;
+  region?: string;
+  disabled?: boolean;
+  state?: string;
+  tags?: string[];
+  exclusive_key?: { id: string; masked?: string; name?: string };
+}
+
+export interface KeyRoutingOptions {
+  accounts: KeyRoutingAccount[];
 }
 
 /** The billing modes of billing_mode and of a key's limits. */

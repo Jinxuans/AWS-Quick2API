@@ -477,9 +477,11 @@ type Store struct {
 	// nil or mode off keeps the historical weighted draw unchanged.
 	priority atomic.Pointer[priorityConfigState]
 	// priorityMu guards freshOpenUntil, the hysteresis deadline through
-	// which fresh accounts stay open after a capacity trigger (priority.go).
+	// which fresh accounts stay open after a capacity trigger (priority.go),
+	// and autoReleased, the fresh accounts auto mode has already opened.
 	priorityMu     sync.Mutex
 	freshOpenUntil time.Time
+	autoReleased   map[string]bool
 }
 
 // ErrReadOnly is what a change to the account files, or a token refresh,
@@ -1062,11 +1064,17 @@ func (s *Store) HasAvailable() bool {
 // HasAvailableExcluding reports whether any account outside exclude could be
 // picked right now.
 func (s *Store) HasAvailableExcluding(exclude map[string]bool) bool {
+	return s.HasAvailableExcludingSelector(exclude, nil)
+}
+
+// HasAvailableExcludingSelector reports whether any usable, available
+// account inside exclude and sel exists.
+func (s *Store) HasAvailableExcludingSelector(exclude map[string]bool, sel *AccountSelector) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now()
 	for _, a := range s.accounts {
-		if exclude[a.ID] {
+		if exclude[a.ID] || !sel.Permits(a.ID) {
 			continue
 		}
 		if a.usable() && s.availableLocked(a, now) {
@@ -1074,6 +1082,25 @@ func (s *Store) HasAvailableExcluding(exclude map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// HasAvailableForSelector reports whether any usable, available account
+// permitted by sel exists.
+func (s *Store) HasAvailableForSelector(sel *AccountSelector) bool {
+	return s.HasAvailableExcludingSelector(nil, sel)
+}
+
+// AccountCountForSelector counts total usable accounts permitted by sel.
+func (s *Store) AccountCountForSelector(sel *AccountSelector) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, a := range s.accounts {
+		if a.usable() && sel.Permits(a.ID) {
+			n++
+		}
+	}
+	return n
 }
 
 // PickAccount selects an available account and ensures its access token is fresh.

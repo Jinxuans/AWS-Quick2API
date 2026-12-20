@@ -14,6 +14,19 @@
 .kp-notes { border-top: 1px solid var(--border); padding-top: 12px; }
 .kp-empty-action { margin-top: 14px; display: flex; justify-content: center; }
 
+.route-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2, var(--surface)); }
+.route-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.route-head .input { min-width: 180px; }
+.route-accounts { max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+.route-account { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; padding: 6px 8px; border-top: 1px solid var(--border); }
+.route-account:first-child { border-top: 0; }
+.route-account.is-disabled { opacity: .55; }
+.route-account-main { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; flex: 1; cursor: pointer; }
+.route-account-name { font-weight: 600; overflow-wrap: anywhere; }
+.route-weight { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); }
+.route-weight input { width: 68px; }
+.route-shared { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+
 @media (max-width: 640px) {
   .kp-key-actions { width: 100%; }
   .kp-list { padding: 0 12px; }
