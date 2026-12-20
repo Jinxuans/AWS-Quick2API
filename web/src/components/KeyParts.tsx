@@ -18,8 +18,12 @@ export interface KeyAccountRouting {
   shared?: boolean;
 }
 
+export interface KeyModelAccountRouting extends KeyAccountRouting {
+  model: string;
+}
+
 export interface KeyLimits {
-  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string; account_routing?: KeyAccountRouting | null } | null;
+  policy?: { name?: string; models?: string[]; expires_at?: number; daily_requests?: number; total_tokens?: number; max_concurrent?: number; rpm?: number; allowed_ips?: string[]; billing_mode?: string; account_routing?: KeyAccountRouting | null; model_account_routing?: KeyModelAccountRouting[] | null } | null;
   usage?: { day_requests?: number; requests?: number; tokens?: number };
   today?: KeyUsageTotals;
   month?: KeyUsageTotals;
@@ -45,8 +49,15 @@ export interface KeyRoutingAccount {
   exclusive_key?: { id: string; masked?: string; name?: string };
 }
 
+export interface KeyRoutingModelOption {
+  name: string;
+  tier?: string;
+  kind: "tier" | "route";
+}
+
 export interface KeyRoutingOptions {
   accounts: KeyRoutingAccount[];
+  models?: KeyRoutingModelOption[];
 }
 
 /** The billing modes of billing_mode and of a key's limits. */

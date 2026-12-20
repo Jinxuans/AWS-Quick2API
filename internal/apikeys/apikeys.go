@@ -43,6 +43,92 @@ type AccountRouting struct {
 	Shared   bool           `json:"shared,omitempty"`
 }
 
+// ModelAccountRouting pins a model name or wildcard pattern (path.Match
+// syntax) to its own account pool. It uses the same routing fields as
+// AccountRouting and overrides the key's default routing for matching
+// requests.
+type ModelAccountRouting struct {
+	Model string `json:"model"`
+	AccountRouting
+}
+
+// CleanModelAccountRouting validates model routing rules and returns a
+// normalized copy. An empty input is treated as no model-specific routing.
+func CleanModelAccountRouting(rules []ModelAccountRouting) ([]ModelAccountRouting, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(rules))
+	out := make([]ModelAccountRouting, 0, len(rules))
+	for i, rule := range rules {
+		model := strings.TrimSpace(rule.Model)
+		if model == "" {
+			return nil, fmt.Errorf("model_account_routing[%d].model must not be empty", i)
+		}
+		if _, err := path.Match(strings.ToLower(model), ""); err != nil {
+			return nil, fmt.Errorf("model_account_routing[%d].model %q is not a valid pattern", i, model)
+		}
+		key := strings.ToLower(model)
+		if seen[key] {
+			return nil, fmt.Errorf("model_account_routing lists model %q more than once", model)
+		}
+		seen[key] = true
+		routing, err := CleanAccountRouting(&rule.AccountRouting)
+		if err != nil {
+			return nil, fmt.Errorf("model_account_routing %q: %w", model, err)
+		}
+		out = append(out, ModelAccountRouting{Model: model, AccountRouting: *routing})
+	}
+	return out, nil
+}
+
+// ModelRoutingFor returns the account routing of the first model rule that
+// matches requested or canonical. Exact names take precedence over wildcard
+// patterns; within each group rules keep policy order. A nil result means
+// the key's default account routing (if any) applies.
+func ModelRoutingFor(rules []ModelAccountRouting, requested, canonical string) *AccountRouting {
+	if len(rules) == 0 {
+		return nil
+	}
+	names := make([]string, 0, 2)
+	for _, raw := range []string{requested, canonical} {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		dup := false
+		for _, n := range names {
+			if n == name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	for i := range rules {
+		pat := strings.ToLower(strings.TrimSpace(rules[i].Model))
+		for _, name := range names {
+			if pat == name {
+				return &rules[i].AccountRouting
+			}
+		}
+	}
+	for i := range rules {
+		pat := strings.ToLower(strings.TrimSpace(rules[i].Model))
+		for _, name := range names {
+			if ok, err := path.Match(pat, name); err == nil && ok {
+				return &rules[i].AccountRouting
+			}
+		}
+	}
+	return nil
+}
+
 // CleanAccountRouting validates r and returns a normalized copy, or nil for
 // nil. Account IDs are trimmed and deduplicated checks are done on the clean
 // values.
@@ -67,8 +153,8 @@ func CleanAccountRouting(r *AccountRouting) (*AccountRouting, error) {
 		seen[id] = true
 		accounts = append(accounts, id)
 	}
-	if mode == AccountRouteFixed && len(accounts) != 1 {
-		return nil, errors.New("fixed account routing needs exactly one account")
+	if mode == AccountRouteFixed && len(accounts) == 0 {
+		return nil, errors.New("fixed account routing needs at least one account")
 	}
 	if mode == AccountRouteWeighted && len(accounts) == 0 {
 		return nil, errors.New("weighted account routing needs at least one account")
@@ -126,6 +212,9 @@ type Policy struct {
 	// AccountRouting restricts and biases which accounts this key may use.
 	// Nil keeps the historical global pool.
 	AccountRouting *AccountRouting `json:"account_routing,omitempty"`
+	// ModelAccountRouting overrides AccountRouting for matching model names
+	// or patterns. Models without a matching rule use AccountRouting.
+	ModelAccountRouting []ModelAccountRouting `json:"model_account_routing,omitempty"`
 }
 
 // Usage is what a key has consumed.
@@ -535,6 +624,23 @@ func (s *Store) Lookup(key string) (*Policy, Usage) {
 		}
 		p.AccountRouting = &r
 	}
+	if len(e.Policy.ModelAccountRouting) > 0 {
+		rules := make([]ModelAccountRouting, 0, len(e.Policy.ModelAccountRouting))
+		for _, rule := range e.Policy.ModelAccountRouting {
+			routing := rule.AccountRouting
+			routing.Accounts = append([]string(nil), rule.AccountRouting.Accounts...)
+			if len(rule.AccountRouting.Weights) > 0 {
+				routing.Weights = make(map[string]int, len(rule.AccountRouting.Weights))
+				for id, w := range rule.AccountRouting.Weights {
+					routing.Weights[id] = w
+				}
+			} else {
+				routing.Weights = nil
+			}
+			rules = append(rules, ModelAccountRouting{Model: rule.Model, AccountRouting: routing})
+		}
+		p.ModelAccountRouting = rules
+	}
 	return &p, usage
 }
 
@@ -547,6 +653,9 @@ func (p Policy) Validate() error {
 		return err
 	}
 	if _, err := CleanAccountRouting(p.AccountRouting); err != nil {
+		return err
+	}
+	if _, err := CleanModelAccountRouting(p.ModelAccountRouting); err != nil {
 		return err
 	}
 	for _, m := range p.Models {
@@ -594,6 +703,7 @@ func (s *Store) SetPolicy(key string, p *Policy) error {
 		}
 		clean.BillingMode, _ = config.NormalizeBillingMode(p.BillingMode)
 		clean.AccountRouting, _ = CleanAccountRouting(p.AccountRouting)
+		clean.ModelAccountRouting, _ = CleanModelAccountRouting(p.ModelAccountRouting)
 		p = &clean
 	}
 	id := ID(key)

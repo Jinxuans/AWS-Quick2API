@@ -31,12 +31,11 @@ func TestAccountRoutingValidationAndCopy(t *testing.T) {
 	if p2.AccountRouting.Accounts[0] != "a" || p2.AccountRouting.Weights["a"] != 3 {
 		t.Fatalf("lookup exposed stored routing: %+v", p2.AccountRouting)
 	}
-	// Fixed needs exactly one account and no weights.
+	// Fixed allows a batch of accounts but no custom weights.
 	for name, routing := range map[string]*AccountRouting{
 		"unknown mode":      {Mode: "random", Accounts: []string{"a"}},
 		"empty mode":        {Accounts: []string{"a"}},
 		"fixed zero":        {Mode: "fixed"},
-		"fixed two":         {Mode: "fixed", Accounts: []string{"a", "b"}},
 		"fixed weights":     {Mode: "fixed", Accounts: []string{"a"}, Weights: map[string]int{"a": 2}},
 		"weighted empty":    {Mode: "weighted"},
 		"duplicate account": {Mode: "weighted", Accounts: []string{"a", " a "}},
@@ -47,9 +46,12 @@ func TestAccountRoutingValidationAndCopy(t *testing.T) {
 			t.Errorf("%s: invalid routing accepted", name)
 		}
 	}
-	// Shared fixed routing is valid.
-	if err := s.SetPolicy("k2", &Policy{AccountRouting: &AccountRouting{Mode: "fixed", Accounts: []string{"a"}, Shared: true}}); err != nil {
-		t.Fatalf("shared fixed routing: %v", err)
+	// A fixed account routing may hold a batch of accounts.
+	if err := s.SetPolicy("k2", &Policy{AccountRouting: &AccountRouting{Mode: "fixed", Accounts: []string{"a", "b"}, Shared: true}}); err != nil {
+		t.Fatalf("shared fixed batch routing: %v", err)
+	}
+	if err := s.SetPolicy("k3", &Policy{AccountRouting: &AccountRouting{Mode: "fixed", Accounts: []string{"a", "b"}}}); err != nil {
+		t.Fatalf("fixed batch routing: %v", err)
 	}
 }
 

@@ -724,7 +724,7 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	out := newSSEWriter(w)
 	// A downstream write that fails or times out (the client stopped reading)
 	// cancels the request: the turn stops and the slot and connection free up.
-	selector := s.keyAccountSelector(r.Context())
+	selector := s.keyAccountSelectorForModel(r.Context(), opts.target.RequestedModel, opts.target.CanonicalID)
 	reqCtx, reqCancel := context.WithCancel(withKeySelector(r.Context(), selector))
 	defer reqCancel()
 	out.onBroken = reqCancel

@@ -413,14 +413,26 @@ func (s *Server) handleAdminKeyPolicy(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", cleanErr.Error())
 			return
 		}
-		s.keyPolicyMu.Lock()
-		if routing != nil {
-			if verr := s.validateKeyRouting(key, routing); verr != nil {
-				s.keyPolicyMu.Unlock()
-				writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", verr.Error())
-				return
-			}
+		modelRouting, cleanErr := apikeys.CleanModelAccountRouting(req.Policy.ModelAccountRouting)
+		if cleanErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", cleanErr.Error())
+			return
 		}
+		pools := make([]*apikeys.AccountRouting, 0, 1+len(modelRouting))
+		if routing != nil {
+			pools = append(pools, routing)
+		}
+		for i := range modelRouting {
+			pools = append(pools, &modelRouting[i].AccountRouting)
+		}
+		s.keyPolicyMu.Lock()
+		if verr := s.validateKeyRouting(key, pools); verr != nil {
+			s.keyPolicyMu.Unlock()
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_policy", "invalid_request_error", verr.Error())
+			return
+		}
+		req.Policy.AccountRouting = routing
+		req.Policy.ModelAccountRouting = modelRouting
 		err = s.keys.SetPolicy(key, req.Policy)
 		s.keyPolicyMu.Unlock()
 	case "clear":

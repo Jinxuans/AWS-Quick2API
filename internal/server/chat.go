@@ -90,7 +90,7 @@ func writeBodyError(w http.ResponseWriter, err error) {
 // sticky/pending routes and off/observe always return false. commitHysteresis
 // is true only for a request's first selection attempt.
 func (s *Server) startTurn(ctx context.Context, target models.ResolvedTarget, request chat.Request, exclude, allowed map[string]bool, retryRefusal, simple, avoidDrain, commitHysteresis bool, onlyAccount string, rl *requestLog) (auth.Account, <-chan quick.StreamEvent, bool, error) {
-	selector := s.keyAccountSelectorFromContext(ctx)
+	selector := s.keyAccountSelectorFromContext(ctx, target.RequestedModel, target.CanonicalID)
 	prefix := request.Messages
 	if len(prefix) > 0 {
 		prefix = prefix[:len(prefix)-1]
