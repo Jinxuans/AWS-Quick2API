@@ -183,9 +183,25 @@ export function shortAccountId(id: string): string {
   return tail;
 }
 
-export function formatPlan(q: QuotaInfo | undefined): string {
+/** Plan name from an account's stored edition when profile/usage has no subscription_type (enterprise accounts). */
+export function formatEdition(edition: string | undefined): string {
+  const v = (edition || "").trim().replace(/^QUICK_/i, "");
+  if (!v) return "";
+  const known: Record<string, string> = {
+    ENTERPRISE: "Enterprise",
+    PROFESSIONAL: "Professional",
+    ESSENTIALS: "Essentials",
+    PLUS: "Plus",
+    MAX: "Max",
+    FREE: "Free",
+    STANDARD: "Standard",
+  };
+  return known[v.toUpperCase()] ?? v.toLowerCase().replace(/\b\w/g, (c: string) => c.toUpperCase());
+}
+
+export function formatPlanName(q: QuotaInfo | undefined): string {
   if (!q || !q.subscription_type) return "";
-  const plan = q.subscription_type
+  return q.subscription_type
     .replace(/^QUICK_/i, "")
     .replace(/_FREE$/i, "")
     .replace(/_TRIAL$/i, "")
@@ -193,7 +209,12 @@ export function formatPlan(q: QuotaInfo | undefined): string {
     .trim()
     .toLowerCase()
     .replace(/\b\w/g, (c: string) => c.toUpperCase());
-  const status = (q.trial_status || "").toUpperCase();
+}
+
+export function formatPlan(q: QuotaInfo | undefined): string {
+  const plan = formatPlanName(q);
+  if (!plan) return "";
+  const status = (q?.trial_status || "").toUpperCase();
   const trial = status === "ACTIVE" ? t("试用中") : status === "EXPIRED" ? t("试用已过期") : status === "ELIGIBLE" ? t("可试用") : "";
   return [plan, trial].filter(Boolean).join(" · ");
 }

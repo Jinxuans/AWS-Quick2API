@@ -6,6 +6,7 @@ table.accounts-table th.col-check { padding-top: 4px; padding-bottom: 4px; }
 @media (pointer: coarse) { .select-banner .link { min-height: 36px; } }
 .accounts-table .cell-sub { margin-top: 2px; }
 .accounts-table td .state-badge { margin-bottom: 1px; }
+.state-cell-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
 /* Cards stand in for table rows on a phone. */
 .acct-cards-head { display: flex; align-items: center; gap: 4px; padding: 2px 8px; background: var(--card-2); border-bottom: 1px solid var(--border); }

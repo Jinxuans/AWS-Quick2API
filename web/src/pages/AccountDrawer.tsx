@@ -3,7 +3,7 @@ import { api, errMessage } from "../api";
 import { useApp, usePoll } from "../store";
 import type { Account, AccountUseResponse, Metrics, ReconcileAccountRow, ReconcileResponse } from "../types";
 import {
-  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, fmtFullDateTime, fmtLatency, fmtMs, fmtNum, fmtUnit, formatPlan, pct, shortAccountId,
+  COOLDOWN_LABEL, STATE_HINT, accountName, fmtClock, fmtCompact, fmtDuration, formatEdition, fmtFullDateTime, fmtLatency, fmtMs, fmtNum, fmtUnit, formatPlan, pct, shortAccountId,
 } from "../format";
 import { Drawer } from "../components/Modal";
 import { Button, ErrorLine, IconButton, Meter, StateBadge, useNow } from "../components/ui";
@@ -88,7 +88,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
   const q = a.quota;
   const cooldown = Math.max(0, a.cooldown_remaining_sec - Math.floor((now - fetchedAt.current) / 1000));
   const mine = usage.data?.by_account.find((u) => u.account_id === a.id);
-  const plan = formatPlan(q);
+  const plan = formatPlan(q) || formatEdition(a.edition);
   const cs = a.cloud_skills;
   const op = a.outposts;
   const globalProxy = !!a.proxy?.endsWith("(global)");
@@ -148,7 +148,21 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
           <h3 className="section-title">{t("配额")}</h3>
           {q ? (
             <div className="quota-pair">
-              <QuotaRow label={t("月度配额")} used={q.monthly_used} limit={q.monthly_limit} foot={q.monthly_resets_at ? t("重置 {time}", { time: fmtFullDateTime(q.monthly_resets_at) }) : t("本月已用")} />
+              {(q.monthly_limit > 0 || q.monthly_soft || q.monthly_used > 0) ? (
+                <QuotaRow label={t("月度配额")} used={q.monthly_used} limit={q.monthly_limit} foot={q.monthly_resets_at ? t("重置 {time}", { time: fmtFullDateTime(q.monthly_resets_at) }) : t("本月已用")} />
+              ) : (
+                <p className="field-hint">{t("服务端未返回月度配额。")}</p>
+              )}
+              {q.monthly_soft && (
+                <p className="field-hint">
+                  {q.monthly_limit > 0
+                    ? t("企业账号超出月度额度后仍可继续使用（超额按量计费）。")
+                    : t("该账号没有月度上限，仅显示已用量。")}
+                </p>
+              )}
+              {((q.overage_limit ?? 0) > 0 || (q.overage_used ?? 0) > 0) ? (
+                <QuotaRow label={t("月度超额")} used={q.overage_used ?? 0} limit={q.overage_limit ?? 0} foot={q.overage_resets_at ? t("重置 {time}", { time: fmtFullDateTime(q.overage_resets_at) }) : t("本月已用")} />
+              ) : null}
               <QuotaRow label={t("会话配额")} used={q.session_used} limit={q.session_limit} foot={q.session_resume_in_minutes ? t("{n} 分钟后恢复", { n: q.session_resume_in_minutes }) : q.session_resets_at ? t("重置 {time}", { time: fmtClock(q.session_resets_at) }) : t("当前窗口")} />
               {q.trial_expires_at ? (
                 // .detail-line sets its own color, so the warning sits on a span.
@@ -174,6 +188,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
           <dl className="kv">
             <dt>{t("区域")}</dt><dd className="mono">{a.region || "us-east-1"}</dd>
             <dt>{t("类型")}</dt><dd>{a.provider === "gateway" ? t("企业 SSO") : t("个人账号")}</dd>
+            <dt>{t("套餐")}</dt><dd>{plan || "-"}</dd>
             <dt>{t("租户")}</dt><dd className="mono">{a.tenant_host || "-"}</dd>
             <dt>{t("出口代理")}</dt><dd className="mono">{a.proxy || t("直连（未配置代理）")}</dd>
             <dt>Access Token</dt><dd>{a.access_expires_in_sec > 0 ? t("{duration}后过期", { duration: fmtDuration(a.access_expires_in_sec) }) : t("待自动刷新")}</dd>
@@ -339,6 +354,17 @@ function MetaEditor({ account, busy, onSave }: { account: Account; busy: string;
 }
 
 function QuotaRow({ label, used, limit, foot }: { label: string; used: number; limit: number; foot: string }) {
+  if (limit <= 0) {
+    return (
+      <div className="quota-row">
+        <div className="row-between">
+          <span className="quota-label">{label}</span>
+          <span className="mono">{fmtNum(used)}<span className="t-muted"> · {t("无上限")}</span></span>
+        </div>
+        <div className="row-between t-caption"><span>{t("无上限")}</span><span>{foot}</span></div>
+      </div>
+    );
+  }
   const p = pct(used, limit);
   return (
     <div className="quota-row">

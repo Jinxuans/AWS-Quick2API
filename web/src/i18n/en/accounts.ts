@@ -315,6 +315,14 @@ const dict: Record<string, string> = {
   "第 1 步已完成，请打开上面的企业 SSO 链接完成身份验证，然后把浏览器停住的 {address} 地址粘贴到这里。": "Step 1 is done. Open the enterprise SSO link above to verify, then paste the address the browser stops at ({address}) here.",
   "第 1 步已经完成，这条是登录后的回调地址。现在需要第 2 步：完成企业 SSO 验证后浏览器停住的 {address} 地址。": "Step 1 is already done; this is the callback address after sign-in. Step 2 needs the address the browser stops at after enterprise SSO verification: {address}.",
   "类型": "Type",
+  "月度超额": "Monthly overage",
+  "服务端未返回月度配额。": "The server returned no monthly quota.",
+  "企业账号超出月度额度后仍可继续使用（超额按量计费）。": "Enterprise accounts can keep going past the monthly allowance (overage is billed).",
+  "该账号没有月度上限，仅显示已用量。": "This account has no monthly limit; only usage is shown.",
+  "无上限": "No limit",
+  "已用 {used} · 无上限": "{used} used · No limit",
+  "无月度配额": "No monthly quota",
+  "套餐": "Plan",
 };
 
 export default dict;

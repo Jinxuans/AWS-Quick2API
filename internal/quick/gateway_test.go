@@ -305,7 +305,8 @@ func TestGatewayConversationHandshakeAndTransport(t *testing.T) {
 		t.Fatalf("FetchIdentity: %v", err)
 	}
 	st := store.Statuses()
-	if len(st) != 1 || st[0].Email != "quick122002@example.com" || st[0].DisplayName != "Quick User" || st[0].Provider != auth.ProviderGateway {
+	if len(st) != 1 || st[0].Email != "quick122002@example.com" || st[0].DisplayName != "Quick User" ||
+		st[0].Provider != auth.ProviderGateway || st[0].Edition != "ENTERPRISE" {
 		t.Fatalf("gateway identity status %+v", st)
 	}
 	rawUsage, err := mgr.FetchUsage(ctx, acct)
@@ -313,7 +314,8 @@ func TestGatewayConversationHandshakeAndTransport(t *testing.T) {
 		t.Fatalf("FetchUsage: %v", err)
 	}
 	q := ParseQuota(rawUsage)
-	if q == nil || q.MonthlyUsed != 12 || q.MonthlyLimit != 600 || q.SessionUsed != 5 || q.SessionLimit != 100 {
+	if q == nil || q.MonthlyUsed != 12 || q.MonthlyLimit != 600 || q.SessionUsed != 5 || q.SessionLimit != 100 ||
+		q.SubscriptionType != "ENTERPRISE" {
 		t.Fatalf("gateway quota %+v raw=%v", q, rawUsage)
 	}
 	g.mu.Lock()

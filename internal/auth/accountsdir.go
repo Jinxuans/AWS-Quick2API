@@ -315,6 +315,9 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 			if a.Provider == "" {
 				a.Provider = ex.Provider
 			}
+			if a.Edition == "" {
+				a.Edition = ex.Edition
+			}
 			if a.AuthEndpoint == "" {
 				a.AuthEndpoint = ex.AuthEndpoint
 			}

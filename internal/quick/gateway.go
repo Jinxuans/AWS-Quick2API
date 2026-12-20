@@ -416,8 +416,13 @@ func (m *Manager) fetchGatewayIdentity(ctx context.Context, acct auth.Account) e
 	if err != nil {
 		return err
 	}
-	if m.store != nil && (user.Email != "" || user.DisplayName != "" || user.AWSAccountID != "") {
-		m.store.UpdateProfile(acct.ID, user.Email, user.DisplayName, user.AWSAccountID, "")
+	if m.store != nil {
+		if user.Email != "" || user.DisplayName != "" || user.AWSAccountID != "" {
+			m.store.UpdateProfile(acct.ID, user.Email, user.DisplayName, user.AWSAccountID, "")
+		}
+		if user.Edition != "" {
+			m.store.UpdateEdition(acct.ID, user.Edition)
+		}
 	}
 	return nil
 }

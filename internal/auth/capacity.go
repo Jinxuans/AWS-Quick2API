@@ -136,7 +136,19 @@ func (s *Store) Capacity(now time.Time) Capacity {
 }
 
 func monthlyExhausted(q *QuotaInfo) bool {
-	return q != nil && q.MonthlyLimit > 0 && (q.MonthlyUsed >= q.MonthlyLimit || q.MonthlyPercent >= 100)
+	if q == nil || q.MonthlySoft {
+		return false
+	}
+	if q.MonthlyLimit <= 0 || !(q.MonthlyUsed >= q.MonthlyLimit || q.MonthlyPercent >= 100) {
+		return false
+	}
+	return !overageHasRoom(q)
+}
+
+// overageHasRoom reports a separate overage_monthly window with room left.
+func overageHasRoom(q *QuotaInfo) bool {
+	return q != nil && q.OverageLimit > 0 &&
+		q.OverageUsed < q.OverageLimit && q.OveragePercent < 100
 }
 
 func (s *Store) capacityLocked(now time.Time) Capacity {
@@ -166,6 +178,10 @@ func (s *Store) capacityLocked(now time.Time) Capacity {
 		if !exhausted(rt) {
 			if left := int64(rt.quota.MonthlyLimit) - int64(rt.quota.MonthlyUsed); left > 0 {
 				out.MonthlyUnitsLeft += left
+			} else if !rt.quota.MonthlySoft && overageHasRoom(rt.quota) {
+				if left := int64(rt.quota.OverageLimit) - int64(rt.quota.OverageUsed); left > 0 {
+					out.MonthlyUnitsLeft += left
+				}
 			}
 		}
 		if restores(rt) && rt.quota.MonthlyResetsAt > now.Unix() {

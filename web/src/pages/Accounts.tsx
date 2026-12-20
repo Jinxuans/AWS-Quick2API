@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, errMessage } from "../api";
 import { useApp, usePoll } from "../store";
-import type { Account, AccountList, AccountState, BulkResult, PoolSummary } from "../types";
-import { STATE_LABEL, STATE_ORDER, accountName, fmtFullDateTime, fmtNum, fmtShortDuration, pct } from "../format";
+import type { Account, AccountList, AccountState, BulkResult, PoolSummary, QuotaInfo } from "../types";
+import { STATE_LABEL, STATE_ORDER, accountName, fmtFullDateTime, fmtNum, fmtShortDuration, formatEdition, formatPlanName, pct } from "../format";
 import { Alerts } from "../components/Alerts";
 import { Icon } from "../components/Icon";
 import { PoolBar } from "../components/PoolBar";
@@ -443,6 +443,7 @@ export function Accounts() {
                   const cd = Math.max(0, a.cooldown_remaining_sec - elapsed);
                   const on = selected.has(a.id) || allMatching;
                   const sub = stateSub(a, cd);
+                  const plan = formatPlanName(a.quota) || formatEdition(a.edition);
                   return (
                     <li key={a.id} className={`acct-card${on ? " is-selected" : ""}${a.state === "disabled" ? " is-dim" : ""}`}>
                       <Checkbox name="select-account" label={t("选择 {name}", { name: accountName(a) })} checked={on} disabled={allMatching} onChange={() => toggleRow(a.id)} />
@@ -450,11 +451,14 @@ export function Accounts() {
                         <div className="acct-card-name truncate" title={a.id}>{accountName(a)}</div>
                         <div className="acct-card-line">
                           <StateBadge state={a.state} />
+                          {plan && <span className="tag">{plan}</span>}
                           {a.quota?.monthly_limit ? (
                             <span className="acct-card-quota" title={t("月度配额 {used}/{limit}", { used: fmtNum(a.quota.monthly_used), limit: fmtNum(a.quota.monthly_limit) })}>
                               <Meter value={pct(a.quota.monthly_used ?? 0, a.quota.monthly_limit)} label={t("月度配额已用 {used}/{limit}", { used: fmtNum(a.quota.monthly_used), limit: fmtNum(a.quota.monthly_limit) })} />
                               <span className="mono t-muted">{pct(a.quota.monthly_used ?? 0, a.quota.monthly_limit)}%</span>
                             </span>
+                          ) : a.quota ? (
+                            <span className="cell-sub">{a.quota.monthly_soft ? t("已用 {used} · 无上限", { used: fmtNum(a.quota.monthly_used) }) : t("无月度配额")}</span>
                           ) : <span className="cell-sub">{t("配额未拉取")}</span>}
                         </div>
                         {sub && <div className="cell-sub">{sub}</div>}
@@ -494,6 +498,7 @@ export function Accounts() {
               {rows.map((a) => {
                 const cd = Math.max(0, a.cooldown_remaining_sec - elapsed);
                 const on = selected.has(a.id) || allMatching;
+                const plan = formatPlanName(a.quota) || formatEdition(a.edition);
                 return (
                   <tr key={a.id} className={`row-link${on ? " is-selected" : ""}${a.state === "disabled" ? " is-dim" : ""}`}
                     onClick={() => patchParams({ acct: a.id }, false)}>
@@ -513,10 +518,13 @@ export function Accounts() {
                       )}
                     </td>
                     <td>
-                      <StateBadge state={a.state} />
+                      <div className="state-cell-line">
+                        <StateBadge state={a.state} />
+                        {plan && <span className="tag">{plan}</span>}
+                      </div>
                       <div className="cell-sub">{stateSub(a, cd)}</div>
                     </td>
-                    <td><QuotaCell used={a.quota?.monthly_used} limit={a.quota?.monthly_limit} age={a.quota_age_sec} /></td>
+                    <td><QuotaCell quota={a.quota} age={a.quota_age_sec} /></td>
                     <td className="col-hide-md"><QuotaCell used={a.quota?.session_used} limit={a.quota?.session_limit} /></td>
                     {cols.proxy && <td><span className={`mono proxy-cell truncate${a.proxy ? "" : " t-muted"}`} title={a.proxy}>{a.proxy ? a.proxy.replace(/^[a-z0-9+]+:\/\//i, "") : t("直连")}</span></td>}
                     {cols.token && <td className="mono">{a.access_expires_in_sec > 0 ? fmtShortDuration(a.access_expires_in_sec) : <span className="t-muted">{t("待刷新")}</span>}</td>}
@@ -592,9 +600,17 @@ function stateSub(a: Account, cd: number): string {
   return "";
 }
 
-function QuotaCell({ used, limit, age }: { used?: number; limit?: number; age?: number }) {
-  if (used === undefined || !limit) return <span className="t-muted">{t("未拉取")}</span>;
-  const p = pct(used, limit);
+function QuotaCell({ quota, used, limit, age }: { quota?: QuotaInfo; used?: number; limit?: number; age?: number }) {
+  if (quota) {
+    used = quota.monthly_used ?? 0;
+    limit = quota.monthly_limit ?? 0;
+    if (!limit) {
+      return <span className="t-muted">{quota.monthly_soft ? t("已用 {used} · 无上限", { used: fmtNum(used) }) : t("无月度配额")}</span>;
+    }
+  } else if (used === undefined || !limit) {
+    return <span className="t-muted">{t("未拉取")}</span>;
+  }
+  const p = pct(used ?? 0, limit ?? 0);
   return (
     <div className="quota-cell">
       <div className="row-between"><span className="mono">{fmtNum(used)}<span className="t-muted">/{fmtNum(limit)}</span></span><span className="mono t-muted">{p}%</span></div>

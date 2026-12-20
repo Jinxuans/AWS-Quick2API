@@ -14,6 +14,13 @@ export interface QuotaInfo {
   monthly_limit: number;
   monthly_percent: number;
   monthly_resets_at?: number;
+  /** Monthly allowance is the enterprise plan entitlement; exceeding it is billable overage, not a hard stop. */
+  monthly_soft?: boolean;
+  /** Second monthly overage window, when Quick returns both monthly and overage_monthly. */
+  overage_used?: number;
+  overage_limit?: number;
+  overage_percent?: number;
+  overage_resets_at?: number;
   session_used: number;
   session_limit: number;
   session_percent: number;
@@ -61,6 +68,8 @@ export interface Account {
   region: string;
   /** "gateway" for an enterprise SSO account; absent or "social" otherwise. */
   provider?: string;
+  /** Plan edition discovered from Quick (for example ENTERPRISE). */
+  edition?: string;
   tenant_host?: string;
   proxy?: string;
   access_expires_in_sec: number;

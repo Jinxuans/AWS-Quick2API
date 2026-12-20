@@ -106,6 +106,7 @@ func (r Result) Account(id, proxyURL string, now time.Time) auth.Account {
 		AWSAccountID:          r.AWSAccountID,
 		ProxyURL:              proxyURL,
 		Provider:              r.Provider,
+		Edition:               r.Edition,
 		TenantURL:             r.TenantURL,
 		IssuerURL:             r.IssuerURL,
 		AuthEndpoint:          r.AuthEndpoint,

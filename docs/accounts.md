@@ -72,6 +72,8 @@
 
 官方桌面端的个人账号与企业 SSO 凭据使用不同的字段结构；`import-desktop` 会解析企业凭据里的 `region_urls`，生成 `provider: "gateway"` 的账号（含 `auth_endpoint`、`token_endpoint`、`namespace`、`account_name`、`user_arn` 等字段）。企业账号的 Token 刷新走自己的 `token_endpoint`（`grant_type=refresh_token`，表单参数含 `resource=<tenant_url>`），云端业务请求走 `/accounts/<account>/invocations/rpc`，对话 WebSocket 走 `/v1/discovery` 返回的 cell 主机与 `SpaceNeedleConversationService/operation/ChatBidirectionalStream`。企业账号目前不发送附件（上传接口仅个人账号支持）；配额、技能、历史导入、会话复用和设备清理沿用同一套逻辑。
 
+> **企业账号配额与套餐**：部分组织/企业账号的 `profile/usage` 不返回 `monthly` 与 `subscription`，而把计划内月度额度放在 `overage_monthly`（例如 Enterprise 含 18 个 agent hour = 1080 分钟，`percent` 为 `null`，`resets_at` 为下次重置时间）。quick2api 会把这种响应的 `overage_monthly` 作为月度配额展示（缺省百分比按 `used/limit` 向下取整补算），并标记为**软上限**：超出显示额度后仍可继续使用（按量计费；若管理员配置了 Limit Profile，以服务端实际返回的 `usage_blocked` 为准），不会在额度点提前冷却账号。若服务端同时返回 `monthly` 与 `overage_monthly`，控制台会分别显示「月度配额」和「月度超额」，基础月度用尽但超额窗口还有余量时账号仍可用。套餐类型优先取 `profile/usage.subscription.subscription_type`，缺失时取企业账号 `/identityservice/users/currentUser` 的 `Edition`（如 `ENTERPRISE`）并持久化到账号的 `edition` 字段，在控制台显示为「套餐」；拉取配额或身份时会自动补齐。
+
 导出后可把账号文件复制到服务器的账号目录再热重载，或在 Web 控制台「导入 JSON」中选择这些文件导入。
 
 ### 零停机热重载

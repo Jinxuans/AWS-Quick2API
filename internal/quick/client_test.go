@@ -60,6 +60,57 @@ func TestParseQuota(t *testing.T) {
 	}
 }
 
+func TestParseQuotaEnterpriseOverageMonthly(t *testing.T) {
+	// Live Enterprise profile/usage: monthly is null; the plan's 18 agent
+	// hours (1080 minutes) arrive under overage_monthly with percent null.
+	raw := map[string]any{
+		"monthly": nil,
+		"overage_monthly": map[string]any{
+			"used":      float64(1),
+			"limit":     float64(1080),
+			"percent":   nil,
+			"label":     "Monthly usage",
+			"resets_at": float64(1798761600),
+		},
+		"session": map[string]any{
+			"used":    float64(0),
+			"limit":   float64(100),
+			"percent": float64(0),
+		},
+	}
+	q := ParseQuota(raw)
+	if q == nil || !q.MonthlySoft || q.MonthlyUsed != 1 || q.MonthlyLimit != 1080 ||
+		q.MonthlyPercent != 0 || q.MonthlyResetsAt != 1798761600 ||
+		q.SessionLimit != 100 || q.OverageLimit != 0 {
+		t.Fatalf("enterprise overage-only quota: %+v", q)
+	}
+	raw["overage_monthly"].(map[string]any)["used"] = float64(540)
+	if q := ParseQuota(raw); q == nil || q.MonthlyPercent != 50 || !q.MonthlySoft {
+		t.Fatalf("derived overage percent: %+v", q)
+	}
+	// An overage bucket without a limit means no monthly cap; used still shows.
+	raw["overage_monthly"] = map[string]any{"used": float64(12), "limit": float64(0), "percent": nil}
+	if q := ParseQuota(raw); q == nil || !q.MonthlySoft || q.MonthlyUsed != 12 || q.MonthlyLimit != 0 || q.MonthlyPercent != 0 {
+		t.Fatalf("uncapped overage quota: %+v", q)
+	}
+
+	// When both buckets are present, keep them separate: the base monthly
+	// stays the primary window and overage is a second one.
+	dual := map[string]any{
+		"monthly": map[string]any{
+			"used": float64(600), "limit": float64(600), "percent": float64(100), "resets_at": float64(1798761600),
+		},
+		"overage_monthly": map[string]any{
+			"used": float64(5), "limit": float64(200), "percent": nil, "resets_at": float64(1798761600),
+		},
+	}
+	q = ParseQuota(dual)
+	if q == nil || q.MonthlySoft || q.MonthlyUsed != 600 || q.MonthlyLimit != 600 || q.MonthlyPercent != 100 ||
+		q.OverageUsed != 5 || q.OverageLimit != 200 || q.OveragePercent != 2 || q.OverageResetsAt != 1798761600 {
+		t.Fatalf("dual monthly/overage quota: %+v", q)
+	}
+}
+
 func TestProbeProxyAndSanitizeError(t *testing.T) {
 	dir := writeAccountFiles(t, `{"accounts":[{"id":"a1","tenant_url":"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev","access_token":"at","access_token_expiry":2000000000}]}`)
 	store, err := auth.NewStore(dir, 5*time.Minute, "")

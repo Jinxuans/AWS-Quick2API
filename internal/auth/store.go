@@ -68,6 +68,7 @@ type Account struct {
 	Disabled              bool    `json:"disabled,omitempty"`
 	ProxyURL              string  `json:"proxy_url,omitempty"`
 	Provider              string  `json:"provider,omitempty"`
+	Edition               string  `json:"edition,omitempty"`
 	TenantURL             string  `json:"tenant_url"`
 	IssuerURL             string  `json:"issuer_url,omitempty"`
 	AuthEndpoint          string  `json:"auth_endpoint,omitempty"`
@@ -216,10 +217,23 @@ type CloudSkills struct {
 
 // QuotaInfo holds the latest parsed profile/usage snapshot for an account.
 type QuotaInfo struct {
-	MonthlyUsed      int    `json:"monthly_used"`
-	MonthlyLimit     int    `json:"monthly_limit"`
-	MonthlyPercent   int    `json:"monthly_percent"`
-	MonthlyResetsAt  int64  `json:"monthly_resets_at,omitempty"`
+	MonthlyUsed     int   `json:"monthly_used"`
+	MonthlyLimit    int   `json:"monthly_limit"`
+	MonthlyPercent  int   `json:"monthly_percent"`
+	MonthlyResetsAt int64 `json:"monthly_resets_at,omitempty"`
+	// MonthlySoft is set when the monthly window is the enterprise plan
+	// entitlement delivered in profile/usage's overage_monthly bucket (for
+	// example Enterprise includes 18 agent hours = 1080 minutes). Usage past
+	// the displayed allowance is billable overage, not a hard block, so the
+	// pool must not cool the account down at the limit; Quick's own
+	// usage_blocked reply still does when an administrator sets a cap.
+	MonthlySoft bool `json:"monthly_soft,omitempty"`
+	// OverageMonthly is a second monthly window when Quick returns both
+	// monthly and overage_monthly: it only counts once the base window is full.
+	OverageUsed      int    `json:"overage_used,omitempty"`
+	OverageLimit     int    `json:"overage_limit,omitempty"`
+	OveragePercent   int    `json:"overage_percent,omitempty"`
+	OverageResetsAt  int64  `json:"overage_resets_at,omitempty"`
 	SessionUsed      int    `json:"session_used"`
 	SessionLimit     int    `json:"session_limit"`
 	SessionPercent   int    `json:"session_percent"`
@@ -248,6 +262,7 @@ type AccountStatus struct {
 	Note                 string     `json:"note,omitempty"`
 	Region               string     `json:"region"`
 	Provider             string     `json:"provider,omitempty"`
+	Edition              string     `json:"edition,omitempty"`
 	TenantHost           string     `json:"tenant_host"`
 	Proxy                string     `json:"proxy,omitempty"`
 	AccessExpiresInSec   int64      `json:"access_expires_in_sec"`
@@ -741,6 +756,9 @@ func (s *Store) Reload() (ReloadResult, error) {
 				if a.Provider == "" && old.Provider != "" {
 					a.Provider = old.Provider
 				}
+				if a.Edition == "" && old.Edition != "" {
+					a.Edition = old.Edition
+				}
 				if a.AuthEndpoint == "" && old.AuthEndpoint != "" {
 					a.AuthEndpoint = old.AuthEndpoint
 				}
@@ -990,6 +1008,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		AuthState:            a.AuthState,
 		Region:               a.Region,
 		Provider:             a.Provider,
+		Edition:              a.Edition,
 		TenantHost:           host,
 		Proxy:                proxyDisplay,
 		AccessExpiresInSec:   accessIn,
@@ -1087,8 +1106,14 @@ func (s *Store) weightLocked(id string, now time.Time) float64 {
 	}
 	weight := unknownQuotaWeight
 	if q := rt.quota; q != nil {
-		weight = quotaLeftAt(q.SessionUsed, q.SessionLimit, q.SessionPercent, q.SessionResetsAt, now) *
-			quotaLeftAt(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent, q.MonthlyResetsAt, now)
+		monthlyShare := 1.0
+		if !q.MonthlySoft {
+			monthlyShare = quotaLeftAt(q.MonthlyUsed, q.MonthlyLimit, q.MonthlyPercent, q.MonthlyResetsAt, now)
+			if monthlyShare <= 0 && overageHasRoom(q) {
+				monthlyShare = quotaLeftAt(q.OverageUsed, q.OverageLimit, q.OveragePercent, q.OverageResetsAt, now)
+			}
+		}
+		weight = quotaLeftAt(q.SessionUsed, q.SessionLimit, q.SessionPercent, q.SessionResetsAt, now) * monthlyShare
 	}
 	weight /= 1 + decayedFailures(rt.failures, rt.failedAt, now)
 	weight *= preloadFactor(decayedPreload(rt, time.Duration(s.preloadHalfLife.Load()), now))
@@ -1273,7 +1298,7 @@ func (s *Store) QuotaDue(now time.Time, maxAge time.Duration, maxTurns int) []st
 		q := rt.quota
 		updated := q.UpdatedAt
 		age := now.Sub(time.Unix(updated, 0))
-		monthlyFull := q.MonthlyLimit > 0 && (q.MonthlyUsed >= q.MonthlyLimit || q.MonthlyPercent >= 100)
+		monthlyFull := monthlyExhausted(q)
 		monthlyReset := q.MonthlyResetsAt > 0 && now.Unix() >= q.MonthlyResetsAt && updated < q.MonthlyResetsAt
 		if monthlyFull && !monthlyReset {
 			if updated == 0 || age >= monthlyReread {
@@ -1719,6 +1744,27 @@ func (s *Store) UpdateProfile(id, email, displayName, awsAccountID, externalID s
 	return true
 }
 
+// UpdateEdition records the account's plan edition discovered from
+// /identityservice/users/currentUser (for example ENTERPRISE). It only
+// fills or refreshes the stored value and persists the account file.
+func (s *Store) UpdateEdition(id, edition string) bool {
+	edition = strings.TrimSpace(edition)
+	if edition == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.findLocked(id)
+	if target == nil || target.Edition == edition {
+		return false
+	}
+	target.Edition = edition
+	if err := s.persistLocked(target); err != nil {
+		log.Printf("[auth] warning: failed to persist discovered edition for %s: %v", id, err)
+	}
+	return true
+}
+
 // SetCloudSkills records the latest read of an account's built-in skills.
 func (s *Store) SetCloudSkills(id string, info *CloudSkills) (AccountStatus, error) {
 	s.mu.Lock()
@@ -1849,7 +1895,7 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 		qc.UpdatedAt = now.Unix()
 	}
 
-	monthlyFull := qc.MonthlyLimit > 0 && (qc.MonthlyUsed >= qc.MonthlyLimit || qc.MonthlyPercent >= 100)
+	monthlyFull := monthlyExhausted(&qc)
 	sessionFull := qc.SessionLimit > 0 && (qc.SessionUsed >= qc.SessionLimit || qc.SessionPercent >= 100)
 	var reason string
 	switch {
@@ -1920,7 +1966,8 @@ func (s *Store) UpdateQuota(id string, q *QuotaInfo) (kind string, dur time.Dura
 			}
 			rt.lastError = reason
 		} else if (qc.MonthlyLimit > 0 || qc.SessionLimit > 0) &&
-			(rt.cooldownKind == CooldownSessionQuota || rt.cooldownKind == CooldownMonthlyQuota) {
+			(rt.cooldownKind == CooldownSessionQuota ||
+				(rt.cooldownKind == CooldownMonthlyQuota && !qc.MonthlySoft)) {
 			// Quota is left, so the quota cooldown was a guess (a usage
 			// notice whose window could not be classified, or a window that
 			// reset early). Recheck it soon instead of idling the account

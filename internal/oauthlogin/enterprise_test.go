@@ -178,7 +178,7 @@ func TestEnterprisePasteFlowSignsInThroughAIDPDiscovery(t *testing.T) {
 	}
 
 	acct := got.Account("enterprise-1", "direct", time.Unix(1000, 0))
-	if acct.Provider != auth.ProviderGateway || !acct.IsGateway() ||
+	if acct.Provider != auth.ProviderGateway || !acct.IsGateway() || acct.Edition != "ENTERPRISE" ||
 		acct.TenantURL != srv.URL || acct.AuthEndpoint != srv.URL+"/oauth2/authorize" ||
 		acct.TokenEndpoint != srv.URL+"/oauth2/token" || acct.Namespace != "default" ||
 		acct.AccountName != "martin" || acct.UserARN == "" ||

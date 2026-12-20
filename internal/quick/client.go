@@ -698,7 +698,58 @@ func (m *Manager) FetchUsage(ctx context.Context, acct auth.Account) (map[string
 	if err := json.Unmarshal(raw, &usage); err != nil {
 		return nil, fmt.Errorf("profile/usage returned no object: %w", err)
 	}
+	if acct.IsGateway() {
+		// Enterprise profile/usage returns subscription: null; the plan
+		// edition lives on currentUser. Carry it as subscription_type when
+		// Quick omits one, and persist it on the account after the first read.
+		edition := strings.TrimSpace(acct.Edition)
+		if edition == "" {
+			if user, uerr := m.gatewayCurrentUser(ctx, acct); uerr == nil {
+				edition = strings.TrimSpace(user.Edition)
+				if edition != "" && m.store != nil {
+					m.store.UpdateEdition(acct.ID, edition)
+				}
+			}
+		}
+		if edition != "" {
+			sub, ok := usage["subscription"].(map[string]any)
+			if !ok || sub == nil {
+				sub = map[string]any{}
+				usage["subscription"] = sub
+			}
+			if st, _ := sub["subscription_type"].(string); strings.TrimSpace(st) == "" {
+				sub["subscription_type"] = edition
+			}
+		}
+	}
 	return usage, nil
+}
+
+type parsedQuotaWindow struct {
+	used, limit, percent int
+	resetsAt             int64
+	resumeMin            int
+}
+
+// parseQuotaWindow reads one profile/usage bucket. percent is null in some
+// enterprise overage_monthly responses, so it is derived from used/limit when
+// absent (floor, so a nearly full window stays under 100%).
+func parseQuotaWindow(v any) (parsedQuotaWindow, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return parsedQuotaWindow{}, false
+	}
+	w := parsedQuotaWindow{
+		used:      toInt(m["used"]),
+		limit:     toInt(m["limit"]),
+		percent:   toInt(m["percent"]),
+		resetsAt:  toInt64(m["resets_at"]),
+		resumeMin: toInt(m["resume_in_minutes"]),
+	}
+	if m["percent"] == nil && w.limit > 0 {
+		w.percent = w.used * 100 / w.limit
+	}
+	return w, true
 }
 
 // ParseQuota converts a raw profile/usage response map into a structured auth.QuotaInfo.
@@ -708,19 +759,41 @@ func ParseQuota(raw map[string]any) *auth.QuotaInfo {
 	}
 	q := &auth.QuotaInfo{UpdatedAt: time.Now().Unix()}
 	hasAny := false
-	if m, ok := raw["monthly"].(map[string]any); ok {
-		q.MonthlyUsed = toInt(m["used"])
-		q.MonthlyLimit = toInt(m["limit"])
-		q.MonthlyPercent = toInt(m["percent"])
-		q.MonthlyResetsAt = toInt64(m["resets_at"])
+	monthly, hasMonthly := parseQuotaWindow(raw["monthly"])
+	overage, hasOverage := parseQuotaWindow(raw["overage_monthly"])
+	switch {
+	case hasMonthly:
+		q.MonthlyUsed = monthly.used
+		q.MonthlyLimit = monthly.limit
+		q.MonthlyPercent = monthly.percent
+		q.MonthlyResetsAt = monthly.resetsAt
+		hasAny = true
+		if hasOverage {
+			q.OverageUsed = overage.used
+			q.OverageLimit = overage.limit
+			q.OveragePercent = overage.percent
+			q.OverageResetsAt = overage.resetsAt
+			hasAny = true
+		}
+	case hasOverage:
+		// Organization/Enterprise accounts omit monthly and report the
+		// plan's monthly agent-hour entitlement under overage_monthly (for
+		// example Enterprise: 18 hours = 1080 minutes). Use it as the monthly
+		// window, but as a soft limit: usage beyond it is billable overage,
+		// not a hard quota stop.
+		q.MonthlyUsed = overage.used
+		q.MonthlyLimit = overage.limit
+		q.MonthlyPercent = overage.percent
+		q.MonthlyResetsAt = overage.resetsAt
+		q.MonthlySoft = true
 		hasAny = true
 	}
-	if s, ok := raw["session"].(map[string]any); ok {
-		q.SessionUsed = toInt(s["used"])
-		q.SessionLimit = toInt(s["limit"])
-		q.SessionPercent = toInt(s["percent"])
-		q.SessionResetsAt = toInt64(s["resets_at"])
-		q.SessionResumeMin = toInt(s["resume_in_minutes"])
+	if s, ok := parseQuotaWindow(raw["session"]); ok {
+		q.SessionUsed = s.used
+		q.SessionLimit = s.limit
+		q.SessionPercent = s.percent
+		q.SessionResetsAt = s.resetsAt
+		q.SessionResumeMin = s.resumeMin
 		hasAny = true
 	}
 	if sub, ok := raw["subscription"].(map[string]any); ok {
