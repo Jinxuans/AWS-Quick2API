@@ -17,6 +17,7 @@ import (
 
 	"quick2api/internal/auth"
 	"quick2api/internal/config"
+	"quick2api/internal/netguard"
 	"quick2api/internal/netproxy"
 	"quick2api/internal/oauthlogin"
 )
@@ -27,11 +28,27 @@ func RunLogin(args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir and the global proxy_url")
 	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (overrides config.yaml; default data/accounts)")
-	accountID := fs.String("id", "", "ID for a new account (default social-<random>; signing a stored account in again keeps its ID)")
+	accountID := fs.String("id", "", "ID for a new account (default social-<random> or enterprise-<random>; signing a stored account in again keeps its ID)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL (saved as proxy_url on the account)")
+	provider := fs.String("provider", "social", "Account type: social (default) or enterprise (Amazon Quick enterprise SSO)")
+	region := fs.String("region", "us-east-1", "AWS region for enterprise SSO sign-in")
 	noBrowser := fs.Bool("no-browser", false, "Print the sign-in link instead of opening a browser")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	providerVal := strings.ToLower(strings.TrimSpace(*provider))
+	if providerVal != "social" && providerVal != "enterprise" {
+		return fmt.Errorf("invalid -provider %q: use social or enterprise", *provider)
+	}
+	enterprise := providerVal == "enterprise"
+	regionVal := strings.TrimSpace(*region)
+	if enterprise {
+		if regionVal == "" {
+			regionVal = "us-east-1"
+		}
+		if err := netguard.Region(regionVal); err != nil {
+			return err
+		}
 	}
 
 	// Without -config, the defaults and environment overrides place it.
@@ -55,13 +72,19 @@ func RunLogin(args []string) error {
 	}
 	id := strings.TrimSpace(*accountID)
 	if id == "" {
-		id = "social-" + randomHex(6)
+		if enterprise {
+			id = "enterprise-" + randomHex(6)
+		} else {
+			id = "social-" + randomHex(6)
+		}
 	}
 
 	var saved string
 	flow, err := oauthlogin.Start(oauthlogin.Options{
 		HTTPClient: &http.Client{Transport: tr, Timeout: 30 * time.Second},
 		Proxy:      effProxy,
+		Enterprise: enterprise,
+		Region:     regionVal,
 		Complete: func(_ context.Context, r oauthlogin.Result) (string, error) {
 			added, updated, err := auth.UpsertAccounts(dir, []auth.Account{r.Account(id, acctProxy, time.Now())})
 			if err != nil {
@@ -86,13 +109,22 @@ func RunLogin(args []string) error {
 	}
 	defer flow.Close()
 
-	fmt.Println("Open this link and sign in to the Amazon Quick account to add:")
+	if enterprise {
+		fmt.Println("Open this link and sign in with the Amazon Quick enterprise SSO account to add:")
+	} else {
+		fmt.Println("Open this link and sign in to the Amazon Quick account to add:")
+	}
 	fmt.Println(flow.URL())
 	if !*noBrowser {
 		openBrowser(flow.URL())
 	}
-	fmt.Println("\nBrowser on another machine? It stops twice on a 127.0.0.1 address it cannot open:")
-	fmt.Println("after the sign-in and after allowing access. Paste each full address here and press Enter.")
+	if enterprise {
+		fmt.Println("\nBrowser on another machine? It stops twice on a localhost address it cannot open:")
+		fmt.Println("after the enterprise sign-in and after finishing SSO authorization. Paste each full address here and press Enter.")
+	} else {
+		fmt.Println("\nBrowser on another machine? It stops twice on a 127.0.0.1 address it cannot open:")
+		fmt.Println("after the sign-in and after allowing access. Paste each full address here and press Enter.")
+	}
 	go pasteLines(flow)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -127,7 +159,11 @@ func pasteLines(flow *oauthlogin.Flow) {
 		case err != nil:
 			return // the login failed; RunLogin reports it
 		case next != "":
-			fmt.Println("\nSigned in. Open this link and allow access, then paste the address it ends on:")
+			if flow.Enterprise() {
+				fmt.Println("\nContinue the enterprise SSO sign-in by opening this link, then paste the address it ends on:")
+			} else {
+				fmt.Println("\nSigned in. Open this link and allow access, then paste the address it ends on:")
+			}
 			fmt.Println(next)
 		}
 	}

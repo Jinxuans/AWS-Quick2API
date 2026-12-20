@@ -11,7 +11,7 @@ import (
 // exportColumns are the CSV columns, in order. Nothing here is a credential:
 // AccountStatus carries none, and the export adds none.
 var exportColumns = []string{
-	"email", "display_name", "state", "region", "proxy",
+	"email", "display_name", "state", "region", "provider", "proxy",
 	"monthly_used", "monthly_limit", "monthly_percent",
 	"session_used", "session_limit", "session_percent",
 	"subscription", "cooldown_kind", "cooldown_until", "last_error",
@@ -43,7 +43,7 @@ func exportRecord(row accountRow) []string {
 		miss = strconv.Itoa(row.Preload.MissPercent)
 	}
 	return []string{
-		csvText(row.Email), csvText(row.DisplayName), row.State, row.Region, csvText(row.Proxy),
+		csvText(row.Email), csvText(row.DisplayName), row.State, row.Region, csvText(row.Provider), csvText(row.Proxy),
 		mu, ml, mp, su, sl, sp,
 		csvText(sub), row.CooldownKind, row.CooldownUntil, csvText(row.LastError),
 		strconv.FormatInt(row.AccessExpiresInSec, 10), strconv.FormatInt(row.RefreshExpiresInSec, 10),

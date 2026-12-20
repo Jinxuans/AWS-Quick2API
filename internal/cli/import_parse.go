@@ -48,6 +48,11 @@ func reassembleDesktopCredentials(rawCreds map[string][]byte, proxyURL string) [
 
 	var out []auth.Account
 	for _, target := range targets {
+		// The desktop app also stores a session snapshot of each profile under
+		// session@<target>; importing it would duplicate the account.
+		if strings.HasPrefix(target, "session@") {
+			continue
+		}
 		txt := strings.TrimSpace(decoded[target])
 		if !strings.HasPrefix(txt, "{") {
 			continue
@@ -86,6 +91,85 @@ func reassembleDesktopCredentials(rawCreds map[string][]byte, proxyURL string) [
 	return out
 }
 
+// desktopGatewayBlob is the official Amazon Quick Desktop credential blob for
+// an enterprise SSO profile. It stores the tenant and identity endpoints
+// under region_urls instead of top-level account fields.
+type desktopGatewayBlob struct {
+	RefreshToken       string  `json:"refresh_token"`
+	RefreshTokenExpiry float64 `json:"refresh_token_expiry"`
+	AccessToken        string  `json:"access_token"`
+	AccessTokenExpiry  float64 `json:"access_token_expiry"`
+	ClientID           string  `json:"client_id"`
+	Namespace          string  `json:"namespace"`
+	Account            string  `json:"account"`
+	Region             string  `json:"region"`
+	RegionURLs         map[string]struct {
+		TenantURL     string `json:"tenant_url"`
+		AuthEndpoint  string `json:"auth_endpoint"`
+		TokenEndpoint string `json:"token_endpoint"`
+	} `json:"region_urls"`
+	DisplayName  string `json:"display_name"`
+	Email        string `json:"email"`
+	Role         string `json:"role"`
+	UserARN      string `json:"user_arn"`
+	AccountName  string `json:"account_name"`
+	AWSAccountID string `json:"aws_account_id"`
+}
+
+// parseDesktopGatewayBlob converts the official desktop enterprise credential
+// blob into an auth.Account, returning false when the JSON is not that shape.
+func parseDesktopGatewayBlob(txt string) (auth.Account, bool) {
+	var blob desktopGatewayBlob
+	if err := json.Unmarshal([]byte(txt), &blob); err != nil {
+		return auth.Account{}, false
+	}
+	if len(blob.RegionURLs) == 0 || blob.AccessToken == "" {
+		return auth.Account{}, false
+	}
+	region := strings.TrimSpace(blob.Region)
+	entry, ok := blob.RegionURLs[region]
+	if !ok {
+		// Prefer us-east-1, then the first key in sorted order, so the choice
+		// is deterministic when the blob has more than one region.
+		keys := make([]string, 0, len(blob.RegionURLs))
+		for key := range blob.RegionURLs {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if _, hasEast := blob.RegionURLs["us-east-1"]; hasEast {
+			region = "us-east-1"
+		} else {
+			region = keys[0]
+		}
+		entry = blob.RegionURLs[region]
+	}
+	if region == "" {
+		region = strings.TrimSpace(blob.Region)
+	}
+	accountID := strings.TrimSpace(blob.AWSAccountID)
+	if accountID == "" {
+		accountID = strings.TrimSpace(blob.Account)
+	}
+	return auth.Account{
+		Email:              strings.TrimSpace(blob.Email),
+		DisplayName:        strings.TrimSpace(blob.DisplayName),
+		Provider:           auth.ProviderGateway,
+		TenantURL:          strings.TrimSpace(entry.TenantURL),
+		AuthEndpoint:       strings.TrimSpace(entry.AuthEndpoint),
+		TokenEndpoint:      strings.TrimSpace(entry.TokenEndpoint),
+		Region:             region,
+		Namespace:          strings.TrimSpace(blob.Namespace),
+		AccountName:        strings.TrimSpace(blob.AccountName),
+		UserARN:            strings.TrimSpace(blob.UserARN),
+		ClientID:           strings.TrimSpace(blob.ClientID),
+		AccessToken:        blob.AccessToken,
+		AccessTokenExpiry:  blob.AccessTokenExpiry,
+		RefreshToken:       blob.RefreshToken,
+		RefreshTokenExpiry: blob.RefreshTokenExpiry,
+		AWSAccountID:       accountID,
+	}, true
+}
+
 func parseDesktopAccountJSON(target, txt, proxyURL string) (auth.Account, bool) {
 	if !strings.HasPrefix(txt, "{") {
 		return auth.Account{}, false
@@ -95,21 +179,48 @@ func parseDesktopAccountJSON(target, txt, proxyURL string) (auth.Account, bool) 
 		return auth.Account{}, false
 	}
 	if acct.TenantURL == "" || acct.AccessToken == "" {
+		gatewayAcct, ok := parseDesktopGatewayBlob(txt)
+		if !ok {
+			return auth.Account{}, false
+		}
+		acct = gatewayAcct
+	}
+	if acct.TenantURL == "" || acct.AccessToken == "" {
 		return auth.Account{}, false
 	}
 	// The credential store is writable by any process of the user; only an
 	// official endpoint may receive the imported tokens.
-	tenant, err := netguard.TenantURL(acct.TenantURL)
-	if err != nil {
-		return auth.Account{}, false
-	}
-	acct.TenantURL = tenant
-	if acct.IssuerURL != "" {
-		issuer, err := netguard.IssuerURL(acct.IssuerURL)
+	if acct.IsGateway() {
+		tenant, err := netguard.EnterpriseTenantURL(acct.TenantURL)
 		if err != nil {
 			return auth.Account{}, false
 		}
-		acct.IssuerURL = issuer
+		acct.TenantURL = tenant
+		if acct.AuthEndpoint == "" || acct.TokenEndpoint == "" {
+			return auth.Account{}, false
+		}
+		authEndpoint, err := netguard.EnterpriseEndpoint("auth_endpoint", acct.AuthEndpoint, "/oauth2/authorize")
+		if err != nil {
+			return auth.Account{}, false
+		}
+		tokenEndpoint, err := netguard.EnterpriseEndpoint("token_endpoint", acct.TokenEndpoint, "/oauth2/token")
+		if err != nil {
+			return auth.Account{}, false
+		}
+		acct.AuthEndpoint, acct.TokenEndpoint = authEndpoint, tokenEndpoint
+	} else {
+		tenant, err := netguard.TenantURL(acct.TenantURL)
+		if err != nil {
+			return auth.Account{}, false
+		}
+		acct.TenantURL = tenant
+		if acct.IssuerURL != "" {
+			issuer, err := netguard.IssuerURL(acct.IssuerURL)
+			if err != nil {
+				return auth.Account{}, false
+			}
+			acct.IssuerURL = issuer
+		}
 	}
 	if acct.Region != "" && netguard.Region(acct.Region) != nil {
 		return auth.Account{}, false
@@ -117,6 +228,7 @@ func parseDesktopAccountJSON(target, txt, proxyURL string) (auth.Account, bool) 
 	if acct.ID == "" {
 		id := strings.TrimPrefix(target, "quickwork-social-")
 		id = strings.TrimPrefix(id, "quickwork-")
+		id = strings.TrimPrefix(id, "gateway-")
 		acct.ID = strings.TrimSpace(id)
 	}
 	acct.ProxyURL = proxyURL

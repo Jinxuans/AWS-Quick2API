@@ -9,8 +9,38 @@ import (
 	"testing"
 	"time"
 
+	"quick2api/internal/auth"
 	"quick2api/internal/quick"
 )
+
+func TestGuardAccountEndpointsGateway(t *testing.T) {
+	acct := auth.Account{
+		ID:            "enterprise-1",
+		Provider:      auth.ProviderGateway,
+		TenantURL:     "https://d31yh6h2v.us-east-1.enterprise.quick.aws.com",
+		AuthEndpoint:  "https://auth-31yh6h2v.us-east-1.enterprise.quick.aws.com/oauth2/authorize",
+		TokenEndpoint: "https://auth-31yh6h2v.us-east-1.enterprise.quick.aws.com/oauth2/token",
+		Region:        "us-east-1",
+	}
+	if err := guardAccountEndpoints(&acct); err != nil {
+		t.Fatalf("valid gateway account rejected: %v", err)
+	}
+	bad := acct
+	bad.TokenEndpoint = "https://evil.example.com/oauth2/token"
+	if err := guardAccountEndpoints(&bad); err == nil {
+		t.Fatal("gateway token_endpoint outside enterprise zone accepted")
+	}
+	missing := acct
+	missing.TokenEndpoint = ""
+	if err := guardAccountEndpoints(&missing); err == nil {
+		t.Fatal("gateway account without token_endpoint accepted")
+	}
+	badTenant := acct
+	badTenant.TenantURL = "https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"
+	if err := guardAccountEndpoints(&badTenant); err == nil {
+		t.Fatal("gateway account with social tenant_url accepted")
+	}
+}
 
 // Pasting the consent page's own address is refused with a 400 the console
 // can explain, and the login stays in authorize so the next paste can finish

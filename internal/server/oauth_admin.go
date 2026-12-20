@@ -97,8 +97,10 @@ func randomOAuthHex(nBytes int) string {
 type webLoginView struct {
 	LoginID      string              `json:"login_id"`
 	Phase        oauthlogin.Phase    `json:"phase"`
+	Provider     string              `json:"provider,omitempty"`
 	URL          string              `json:"url"`
 	CallbackPort int                 `json:"callback_port"`
+	RedirectURI  string              `json:"redirect_uri,omitempty"`
 	AuthorizeURL string              `json:"authorize_url,omitempty"`
 	Error        string              `json:"error,omitempty"`
 	ExpiresInSec int                 `json:"expires_in_sec"`
@@ -109,7 +111,12 @@ type webLoginView struct {
 }
 
 func (s *Server) webLoginView(l *webLogin) webLoginView {
-	v := webLoginView{LoginID: l.id, Phase: l.flow.Phase(), URL: l.flow.URL(), CallbackPort: l.flow.Port(), AuthorizeURL: l.flow.AuthorizeURL()}
+	v := webLoginView{LoginID: l.id, Phase: l.flow.Phase(), URL: l.flow.URL(), CallbackPort: l.flow.Port(), RedirectURI: l.flow.RedirectURI(), AuthorizeURL: l.flow.AuthorizeURL()}
+	if l.flow.Enterprise() {
+		v.Provider = "enterprise"
+	} else {
+		v.Provider = auth.ProviderSocial
+	}
 	if err := l.flow.Err(); err != nil {
 		v.Error = err.Error()
 	}
@@ -154,10 +161,31 @@ func (s *Server) startWebLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID       string `json:"id"`
 		ProxyURL string `json:"proxy_url"`
+		Provider string `json:"provider"`
+		Region   string `json:"region"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeStrictJSON(r, 4096, &req); err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", err.Error())
+			return
+		}
+	}
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		provider = auth.ProviderSocial
+	}
+	enterprise := provider == "enterprise" || provider == auth.ProviderGateway
+	if !enterprise && provider != auth.ProviderSocial {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_provider", "invalid_request_error", "provider must be social or enterprise")
+		return
+	}
+	region := strings.TrimSpace(req.Region)
+	if enterprise {
+		if region == "" {
+			region = "us-east-1"
+		}
+		if err := netguard.Region(region); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_region", "invalid_request_error", err.Error())
 			return
 		}
 	}
@@ -174,13 +202,19 @@ func (s *Server) startWebLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	accountID := strings.TrimSpace(req.ID)
 	if accountID == "" {
-		accountID = "social-" + randomOAuthHex(6)
+		if enterprise {
+			accountID = "enterprise-" + randomOAuthHex(6)
+		} else {
+			accountID = "social-" + randomOAuthHex(6)
+		}
 	}
 	login := &webLogin{id: randomOAuthHex(12), started: time.Now()}
 	opts := oauthlogin.Options{
 		HTTPClient: &http.Client{Transport: tr, Timeout: 30 * time.Second},
 		Proxy:      effProxy,
 		Timeout:    webLoginTTL,
+		Enterprise: enterprise,
+		Region:     region,
 		Complete: func(ctx context.Context, res oauthlogin.Result) (string, error) {
 			return s.storeWebLogin(ctx, login, res, accountID, acctProxy)
 		},
@@ -196,7 +230,7 @@ func (s *Server) startWebLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.webLogins.add(login)
-	log.Printf("[admin] web login started login=%s proxy=%s", login.id, netproxy.Redact(effProxy))
+	log.Printf("[admin] web login started login=%s provider=%s region=%s proxy=%s", login.id, provider, region, netproxy.Redact(effProxy))
 	writeJSON(w, http.StatusOK, s.webLoginView(login))
 }
 
@@ -398,6 +432,29 @@ func (s *Server) handleAdminAccountImport(w http.ResponseWriter, r *http.Request
 // guardAccountEndpoints canonicalizes an imported account's endpoints and rejects any that
 // are not official: tokens are sent to tenant_url and region selects the sso-oidc host.
 func guardAccountEndpoints(a *auth.Account) error {
+	if a.IsGateway() {
+		tenant, err := netguard.EnterpriseTenantURL(a.TenantURL)
+		if err != nil {
+			return err
+		}
+		a.TenantURL = tenant
+		if a.AuthEndpoint == "" {
+			return fmt.Errorf("gateway account %s is missing auth_endpoint", a.Label())
+		}
+		if a.AuthEndpoint, err = netguard.EnterpriseEndpoint("auth_endpoint", a.AuthEndpoint, "/oauth2/authorize"); err != nil {
+			return err
+		}
+		if a.TokenEndpoint == "" {
+			return fmt.Errorf("gateway account %s is missing token_endpoint", a.Label())
+		}
+		if a.TokenEndpoint, err = netguard.EnterpriseEndpoint("token_endpoint", a.TokenEndpoint, "/oauth2/token"); err != nil {
+			return err
+		}
+		if a.Region != "" {
+			return netguard.Region(a.Region)
+		}
+		return nil
+	}
 	tenant, err := netguard.TenantURL(a.TenantURL)
 	if err != nil {
 		return err

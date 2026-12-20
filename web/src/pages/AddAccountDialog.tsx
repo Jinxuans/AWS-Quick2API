@@ -10,9 +10,11 @@ import { rich } from "./rich";
 interface LoginView {
   login_id: string;
   phase: "login" | "authorize" | "saving" | "done" | "failed";
+  provider?: "social" | "enterprise";
   url: string;
   authorize_url?: string;
   callback_port?: number;
+  redirect_uri?: string;
   expires_in_sec?: number;
   error?: string;
   account?: { id: string; email?: string };
@@ -31,6 +33,14 @@ const PHASE: Record<LoginView["phase"], [string, "ok" | "warn" | "err" | "info"]
 const HINT: Partial<Record<LoginView["phase"], string>> = {
   saving: t("正在换取 Token 并保存账号…"),
 };
+
+function phaseInfo(v: LoginView): [string, "ok" | "warn" | "err" | "info"] {
+  if (v.provider === "enterprise") {
+    if (v.phase === "login") return [t("等待企业 SSO 登录"), "warn"];
+    if (v.phase === "authorize") return [t("等待完成企业 SSO 验证"), "warn"];
+  }
+  return PHASE[v.phase];
+}
 
 export function AddAccountDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
   const [mode, setMode] = useState<"oauth" | "import">("oauth");
@@ -58,6 +68,8 @@ export function AddAccountDialog({ open, onClose, onDone }: { open: boolean; onC
 
 function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => void }) {
   const { toast } = useApp();
+  const [provider, setProvider] = useState<"social" | "enterprise">("social");
+  const [region, setRegion] = useState("us-east-1");
   const [id, setId] = useState("");
   const [proxy, setProxy] = useState("");
   const [view, setView] = useState<LoginView | null>(null);
@@ -113,7 +125,7 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
     // Opened inside the click so the popup blocker lets it through.
     const win = window.open("", "_blank");
     try {
-      const v = await api<LoginView>("/admin/oauth/login", { body: { id: id.trim(), proxy_url: proxy.trim() } });
+      const v = await api<LoginView>("/admin/oauth/login", { body: { id: id.trim(), proxy_url: proxy.trim(), provider, region: provider === "enterprise" ? region.trim() || "us-east-1" : "" } });
       if (win) {
         win.opener = null;
         win.location.href = v.url;
@@ -147,13 +159,23 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
         }
       }
       apply(v);
-      const nextAddress = `http://127.0.0.1:${v.callback_port || view.callback_port || "<port>"}/?code=…&state=…`;
+      const redirectBase = v.redirect_uri || view.redirect_uri || `http://127.0.0.1:${v.callback_port || view.callback_port || "<port>"}`;
+      const nextAddress = `${redirectBase}/?code=…&state=…`;
+      const enterpriseLogin = (v.provider || view.provider) === "enterprise";
       if (wasLogin && v.phase === "authorize") {
-        setMsg({ kind: "ok", text: win
-          ? t("第 1 步已完成，AWS 授权页已在新标签页打开。请点「允许」，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress })
-          : t("第 1 步已完成，请点上面的「打开 AWS 授权页」。请点「允许」，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress }) });
+        if (enterpriseLogin) {
+          setMsg({ kind: "ok", text: win
+            ? t("第 1 步已完成，企业 SSO 页面已在新标签页打开。请完成企业身份验证，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress })
+            : t("第 1 步已完成，请打开上面的企业 SSO 链接完成身份验证，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress }) });
+        } else {
+          setMsg({ kind: "ok", text: win
+            ? t("第 1 步已完成，AWS 授权页已在新标签页打开。请点「允许」，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress })
+            : t("第 1 步已完成，请点上面的「打开 AWS 授权页」。请点「允许」，然后把浏览器停住的 {address} 地址粘贴到这里。", { address: nextAddress }) });
+        }
       } else if (!wasLogin && v.phase === "authorize" && (/[?&]nonce=/.test(raw) || /\/callback(\?|$)/.test(raw))) {
-        setMsg({ kind: "warn", text: t("第 1 步已经完成，这条是登录后的回调地址。现在需要第 2 步：点「允许」后浏览器停住的 {address} 地址。", { address: nextAddress }) });
+        setMsg({ kind: "warn", text: enterpriseLogin
+          ? t("第 1 步已经完成，这条是登录后的回调地址。现在需要第 2 步：完成企业 SSO 验证后浏览器停住的 {address} 地址。", { address: nextAddress })
+          : t("第 1 步已经完成，这条是登录后的回调地址。现在需要第 2 步：点「允许」后浏览器停住的 {address} 地址。", { address: nextAddress }) });
       } else if (v.phase === "login" || v.phase === "authorize") {
         setMsg(null);
       }
@@ -177,12 +199,31 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
   const ended = view && (view.phase === "done" || view.phase === "failed");
   const port = view?.callback_port ? String(view.callback_port) : "<port>";
   const loginAddress = `http://localhost:${port}/callback?nonce=…`;
-  const consentAddress = `http://127.0.0.1:${port}/?code=…&state=…`;
+  const enterpriseMode = (view?.provider ?? provider) === "enterprise";
+  const redirectBase = view?.redirect_uri || `http://127.0.0.1:${port}`;
+  const consentAddress = `${redirectBase}/?code=…&state=…`;
   const consentPhase = view?.phase === "authorize";
+  const phase = view ? phaseInfo(view) : null;
 
   return (
     <>
-      <p>{t("在 quick.aws.com 登录要添加的账号，登录成功后账号会自动入库并拉取初始配额。")}</p>
+      <p>{enterpriseMode
+        ? t("使用企业 SSO 登录要添加的账号，登录成功后账号会自动入库并拉取初始配额。")
+        : t("在 quick.aws.com 登录要添加的账号，登录成功后账号会自动入库并拉取初始配额。")}</p>
+      <Segmented
+        label={t("账号类型")}
+        value={provider}
+        onChange={setProvider}
+        options={[
+          { value: "social", label: t("个人账号 (Social)") },
+          { value: "enterprise", label: t("企业 SSO") },
+        ]}
+      />
+      {provider === "enterprise" && (
+        <Field label={t("区域")} htmlFor="oauth-region" hint={t("企业 SSO 使用该区域的企业登录入口（通常为 us-east-1）。")}>
+          <input id="oauth-region" value={region} onChange={(e) => setRegion(e.target.value)} placeholder="us-east-1" />
+        </Field>
+      )}
       <div className="form-row">
         <Field label={t("账号 ID（可选）")} htmlFor="oauth-id"><input id="oauth-id" value={id} onChange={(e) => setId(e.target.value)} placeholder={t("留空自动生成")} /></Field>
         <Field label={t("出口代理（可选）")} htmlFor="oauth-proxy"><input id="oauth-proxy" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="http://user:pass@host:port" /></Field>
@@ -190,20 +231,22 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
       {view && (
         <div className="login-progress">
           <div className="row-between">
-            <Pill tone={PHASE[view.phase][1]}>{PHASE[view.phase][0]}</Pill>
+            <Pill tone={phase ? phase[1] : "info"}>{phase ? phase[0] : ""}</Pill>
             {view.expires_in_sec ? <span className="t-caption">{t("{n} 分钟内有效", { n: Math.ceil(view.expires_in_sec / 60) })}</span> : null}
           </div>
           {!ended && (
             <>
               <ol className="login-steps" aria-label={t("浏览器不在网关这台机器上时的两步")}>
                 <li className={`login-step${consentPhase ? " is-done" : " is-current"}`}>
-                  <div className="step-head"><span className="step-no">1</span>{t("登录 quick.aws.com")}</div>
-                  <p className="field-hint">{t("打开下面的登录链接，登录要添加的账号。浏览器会停在这个地址：")}</p>
+                  <div className="step-head"><span className="step-no">1</span>{enterpriseMode ? t("登录企业 SSO") : t("登录 quick.aws.com")}</div>
+                  <p className="field-hint">{enterpriseMode
+                    ? t("打开下面的登录链接，完成企业账号登录。浏览器会停在这个地址：")
+                    : t("打开下面的登录链接，登录要添加的账号。浏览器会停在这个地址：")}</p>
                   <code className="step-addr">{loginAddress}</code>
                 </li>
                 <li className={`login-step${consentPhase ? " is-current" : ""}`}>
-                  <div className="step-head"><span className="step-no">2</span>{t("在 AWS 授权页点「允许」")}</div>
-                  <p className="field-hint">{t("授权后浏览器会停在这个地址：")}</p>
+                  <div className="step-head"><span className="step-no">2</span>{enterpriseMode ? t("完成企业 SSO 身份验证") : t("在 AWS 授权页点「允许」")}</div>
+                  <p className="field-hint">{enterpriseMode ? t("完成企业 SSO 验证后浏览器会停在这个地址：") : t("授权后浏览器会停在这个地址：")}</p>
                   <code className="step-addr">{consentAddress}</code>
                 </li>
               </ol>
@@ -217,18 +260,24 @@ function OAuthPane({ onDone, onClose }: { onDone: () => void; onClose: () => voi
           </div>
           {consentPhase && view.authorize_url && (
             <>
-              <a className="btn btn-primary btn-md login-open" href={view.authorize_url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={16} />{t("打开 AWS 授权页")}</a>
+              <a className="btn btn-primary btn-md login-open" href={view.authorize_url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={16} />{enterpriseMode ? t("打开企业 SSO 验证页") : t("打开 AWS 授权页")}</a>
               <div className="copy-row">
-                <input className="mono-input" readOnly value={view.authorize_url} aria-label={t("AWS 授权链接")} onFocus={(e) => e.target.select()} />
-                <IconButton icon="copy" label={t("复制授权链接")} onClick={async () => toast((await copyText(view.authorize_url!)) ? t("已复制授权链接") : t("剪贴板不可用，请手动复制"), "ok")} />
+                <input className="mono-input" readOnly value={view.authorize_url} aria-label={enterpriseMode ? t("企业 SSO 验证链接") : t("AWS 授权链接")} onFocus={(e) => e.target.select()} />
+                <IconButton icon="copy" label={enterpriseMode ? t("复制企业 SSO 验证链接") : t("复制授权链接")} onClick={async () => toast((await copyText(view.authorize_url!)) ? t("已复制授权链接") : t("剪贴板不可用，请手动复制"), "ok")} />
               </div>
             </>
           )}
           {HINT[view.phase] && <p className="field-hint">{HINT[view.phase]}</p>}
           {!ended && (
             <Field
-              label={consentPhase ? t("第 2 步：点「允许」后浏览器停住的地址") : t("第 1 步：登录后浏览器停住的地址")}
-              hint={consentPhase ? t("点「允许」后浏览器会停在 127.0.0.1 地址；页面打不开是正常的，粘贴地址栏里的完整地址。") : t("登录后浏览器会停在 localhost 地址；页面打不开是正常的，粘贴地址栏里的完整地址。")}
+              label={consentPhase
+                ? (enterpriseMode ? t("第 2 步：完成企业 SSO 后浏览器停住的地址") : t("第 2 步：点「允许」后浏览器停住的地址"))
+                : t("第 1 步：登录后浏览器停住的地址")}
+              hint={consentPhase
+                ? (enterpriseMode
+                  ? t("完成企业 SSO 验证后浏览器会停在 localhost 地址；页面打不开是正常的，粘贴地址栏里的完整地址。")
+                  : t("点「允许」后浏览器会停在 127.0.0.1 地址；页面打不开是正常的，粘贴地址栏里的完整地址。"))
+                : t("登录后浏览器会停在 localhost 地址；页面打不开是正常的，粘贴地址栏里的完整地址。")}
             >
               <div className="copy-row">
                 <input className="mono-input" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder={consentPhase ? consentAddress : loginAddress} aria-label={t("跳转后的地址")} />

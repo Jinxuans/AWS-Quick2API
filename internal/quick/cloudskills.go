@@ -34,6 +34,9 @@ func (m *Manager) invokeAgentQuery(ctx context.Context, acct auth.Account, metho
 	if body == nil {
 		body = map[string]any{}
 	}
+	if acct.IsGateway() {
+		return m.gatewayInvokeAgentQuery(ctx, acct, method, path, query, body)
+	}
 	params := map[string]string{"_method": method, "surfaceType": surfaceType, "appVersion": clientversion.Version}
 	for key, value := range query {
 		params[key] = value

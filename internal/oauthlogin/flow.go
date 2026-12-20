@@ -19,11 +19,20 @@ import (
 
 // A Flow is one sign-in, from the quick.aws.com link to a stored account:
 //
-//	quick.aws.com/sn?qwSurface=desktop:<nonce>:<port>:<version>   (sign in)
+//	quick.aws.com/sn?qwSurface=desktop:<nonce>:<port>:<version>   (social sign-in)
 //	  → localhost:<port>/callback?nonce&tenantUrl&issuerUrl&idcRegion
 //	  → client/register, then 302 to oidc.<region>.amazonaws.com/authorize
 //	  → 127.0.0.1:<port>/?code&state                                (consent)
 //	  → token exchange, user-info, Options.Complete
+//
+// With Options.Enterprise the whole sign-in runs against Amazon Quick's
+// enterprise gateway instead:
+//
+//	<region>.quicksight.aws.amazon.com/sn/start/app-integrations/quickwork-enterprise-login
+//	  → localhost:18080/callback?nonce&clientId&tenantUrl&authEndpoint&tokenEndpoint&...
+//	  → 302 to authEndpoint (AIDP PKCE authorize, resource=<tenantUrl>)
+//	  → localhost:18080/?code&state
+//	  → enterprise token exchange, currentUser, Options.Complete
 //
 // A browser on the same machine reaches the loopback listener by itself, so
 // the user only opens the link. A browser elsewhere lands on an address it
@@ -61,6 +70,13 @@ type Options struct {
 	// OIDCBase and TenantBase point the AWS and tenant calls elsewhere in tests.
 	OIDCBase   func(region string) string
 	TenantBase func(tenantURL string) string
+	// Enterprise selects the Amazon Quick enterprise SSO (AIDP Gateway) flow.
+	Enterprise bool
+	// Region is the AWS region of the enterprise account (default us-east-1).
+	Region string
+	// AllowCustomEndpoints lets tests point the enterprise flow at stand-in
+	// servers; production callers leave it false.
+	AllowCustomEndpoints bool
 }
 
 // Result is a signed-in account.
@@ -71,6 +87,10 @@ type Result struct {
 	// Email, DisplayName and AWSAccountID come from user-info; they are empty
 	// when it failed, which does not fail the login.
 	Email, DisplayName, AWSAccountID string
+	// Enterprise fields. Provider is auth.ProviderGateway for an enterprise
+	// sign-in and empty for a social sign-in.
+	Provider                                                              string
+	AuthEndpoint, TokenEndpoint, Namespace, AccountName, UserARN, Edition string
 }
 
 // Account is r as a stored account.
@@ -79,15 +99,21 @@ func (r Result) Account(id, proxyURL string, now time.Time) auth.Account {
 	if expiresIn <= 0 {
 		expiresIn = 3600
 	}
-	return auth.Account{
+	acct := auth.Account{
 		ID:                    id,
 		Email:                 r.Email,
 		DisplayName:           r.DisplayName,
 		AWSAccountID:          r.AWSAccountID,
 		ProxyURL:              proxyURL,
+		Provider:              r.Provider,
 		TenantURL:             r.TenantURL,
 		IssuerURL:             r.IssuerURL,
+		AuthEndpoint:          r.AuthEndpoint,
+		TokenEndpoint:         r.TokenEndpoint,
 		Region:                r.Region,
+		Namespace:             r.Namespace,
+		AccountName:           r.AccountName,
+		UserARN:               r.UserARN,
 		ClientID:              r.Client.ClientID,
 		ClientSecret:          r.Client.ClientSecret,
 		ClientSecretExpiresAt: float64(r.Client.ClientSecretExpiresAt),
@@ -95,6 +121,7 @@ func (r Result) Account(id, proxyURL string, now time.Time) auth.Account {
 		AccessTokenExpiry:     float64(now.Unix() + expiresIn),
 		RefreshToken:          r.Tokens.RefreshToken,
 	}
+	return acct
 }
 
 // RejectedError is a callback that does not fit the login's current step: a
@@ -126,12 +153,16 @@ type Flow struct {
 	stopOnce                          sync.Once
 	done                              chan struct{}
 
+	enterprise bool
+	region     string
+
 	mu      sync.Mutex
 	phase   Phase
 	busy    bool // a client registration is running
 	authURL string
 	disc    discovery
 	reg     Registration
+	entDisc enterpriseDiscovery
 	result  Result
 	label   string
 	err     error
@@ -148,6 +179,14 @@ func Start(opts Options) (*Flow, error) {
 	if len(opts.Scopes) == 0 {
 		opts.Scopes = []string{DefaultScope}
 	}
+	if opts.Enterprise {
+		if opts.Region == "" {
+			opts.Region = "us-east-1"
+		}
+		if err := netguard.Region(opts.Region); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultTimeout
 	}
@@ -157,8 +196,17 @@ func Start(opts Options) (*Flow, error) {
 	if opts.TenantBase == nil {
 		opts.TenantBase = func(tenant string) string { return tenant }
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	bindPort := 0
+	if opts.Enterprise && !opts.AllowCustomEndpoints {
+		// The pre-registered enterprise desktop OAuth client only accepts
+		// http://localhost:18080 as its redirect URI.
+		bindPort = EnterpriseCallbackPort
+	}
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", bindPort))
 	if err != nil {
+		if bindPort != 0 {
+			return nil, fmt.Errorf("listen on enterprise callback port %d: %w", bindPort, err)
+		}
 		return nil, fmt.Errorf("listen on a loopback port: %w", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -168,17 +216,27 @@ func Start(opts Options) (*Flow, error) {
 	if ln6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err == nil {
 		listeners = append(listeners, ln6)
 	}
+	nonce, state := randomHex(16), randomHex(16)
+	redirectHost := "127.0.0.1"
+	signInURL := discoveryURL(nonce, port)
+	if opts.Enterprise {
+		nonce, state = randomURLSafe(32), randomURLSafe(32)
+		redirectHost = "localhost"
+		signInURL = enterpriseDiscoveryURL(opts.Region, nonce, port)
+	}
 	f := &Flow{
 		opts:        opts,
-		nonce:       randomHex(16),
-		state:       randomHex(16),
+		enterprise:  opts.Enterprise,
+		region:      opts.Region,
+		nonce:       nonce,
+		state:       state,
 		port:        port,
-		redirectURI: fmt.Sprintf("http://127.0.0.1:%d", port),
+		redirectURI: fmt.Sprintf("http://%s:%d", redirectHost, port),
 		phase:       PhaseLogin,
 		done:        make(chan struct{}),
 	}
 	f.verifier, f.challenge = pkce()
-	f.signInURL = discoveryURL(f.nonce, port)
+	f.signInURL = signInURL
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	f.srv = &http.Server{Handler: http.HandlerFunc(f.serve), ReadHeaderTimeout: 10 * time.Second}
 	// Armed before serving: a step that ends the login stops the timer. The
@@ -212,6 +270,13 @@ func (f *Flow) Phase() Phase {
 
 // Port is the loopback port the browser is redirected to.
 func (f *Flow) Port() int { return f.port }
+
+// RedirectURI is the OAuth redirect URI of this login: http://127.0.0.1:<port>
+// for social sign-in, http://localhost:<port> for enterprise sign-in.
+func (f *Flow) RedirectURI() string { return f.redirectURI }
+
+// Enterprise reports whether this is the enterprise SSO flow.
+func (f *Flow) Enterprise() bool { return f.enterprise }
 
 // AuthorizeURL is the AWS consent page, once the sign-in arrived.
 func (f *Flow) AuthorizeURL() string {
@@ -288,6 +353,9 @@ func (f *Flow) handle(q url.Values) (string, error) {
 	case q.Get("qwSurface") != "":
 		return "", rejected("this is the sign-in link itself; open it, sign in, then paste the localhost address the browser lands on")
 	case q.Get("client_id") != "" && q.Get("response_type") != "" && !q.Has("code"):
+		if f.opts.Enterprise {
+			return "", rejected(fmt.Sprintf("this is the enterprise sign-in page itself; open it, finish signing in, then paste the %s/?code=… address", f.redirectURI))
+		}
 		return "", rejected(fmt.Sprintf("this is the AWS consent page itself; open it, choose Allow, then paste the %s/?code=… address", f.redirectURI))
 	case q.Has("code") || q.Has("state") || q.Has("error"):
 		return "", f.authorized(q)
@@ -323,6 +391,20 @@ func (f *Flow) signedIn(q url.Values) (string, error) {
 
 	if q.Get("error") != "" {
 		return "", f.fail(fmt.Errorf("sign-in failed: %s", describeError(q)))
+	}
+	if f.opts.Enterprise {
+		ed, err := parseEnterpriseDiscovery(q, f.opts.AllowCustomEndpoints, f.opts.Region)
+		if err != nil {
+			return "", f.fail(err)
+		}
+		next := enterpriseAuthorizeURL(ed.authEndpoint, ed.clientID, f.redirectURI, f.state, f.challenge, ed.tenant)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.phase != PhaseLogin { // cancelled or timed out meanwhile
+			return "", f.err
+		}
+		f.entDisc, f.authURL, f.phase, f.busy = ed, next, PhaseAuthorize, false
+		return next, nil
 	}
 	d, err := parseDiscovery(q)
 	if err != nil {
@@ -417,6 +499,7 @@ func (f *Flow) authorized(q url.Values) error {
 	}
 	f.phase = PhaseSaving
 	d, reg := f.disc, f.reg
+	ed := f.entDisc
 	f.mu.Unlock()
 
 	if q.Get("error") != "" {
@@ -426,21 +509,51 @@ func (f *Flow) authorized(q url.Values) error {
 	if code == "" {
 		return f.fail(errors.New("the authorization callback carries no code"))
 	}
-	ctx, cancel := context.WithTimeout(f.ctx, callTimeout)
-	tok, err := exchangeCode(ctx, f.opts.HTTPClient, f.opts.OIDCBase(d.region), reg, f.redirectURI, code, f.verifier, f.opts.Proxy)
-	cancel()
-	if err != nil {
-		return f.fail(err)
+	var res Result
+	if f.opts.Enterprise {
+		ctx, cancel := context.WithTimeout(f.ctx, callTimeout)
+		tok, err := exchangeEnterpriseCode(ctx, f.opts.HTTPClient, ed.tokenEndpoint, ed.clientID, f.redirectURI, code, f.verifier, ed.tenant, f.opts.Proxy)
+		cancel()
+		if err != nil {
+			return f.fail(err)
+		}
+		res = Result{
+			Provider:      auth.ProviderGateway,
+			TenantURL:     ed.tenant,
+			AuthEndpoint:  ed.authEndpoint,
+			TokenEndpoint: ed.tokenEndpoint,
+			Region:        ed.region,
+			Namespace:     ed.namespace,
+			AWSAccountID:  ed.account,
+			Client:        Registration{ClientID: ed.clientID},
+			Tokens:        tok,
+		}
+		ctx, cancel = context.WithTimeout(f.ctx, 10*time.Second)
+		if info, err := fetchEnterpriseUserInfo(ctx, f.opts.HTTPClient, f.opts.TenantBase(ed.tenant), tok.AccessToken, f.opts.Proxy); err == nil {
+			res.Email, res.DisplayName, res.AWSAccountID, res.AccountName, res.UserARN, res.Edition =
+				info.Email, info.DisplayName, info.AWSAccountID, info.AccountName, info.UserARN, info.Edition
+			if res.AWSAccountID == "" {
+				res.AWSAccountID = ed.account
+			}
+		}
+		cancel()
+	} else {
+		ctx, cancel := context.WithTimeout(f.ctx, callTimeout)
+		tok, err := exchangeCode(ctx, f.opts.HTTPClient, f.opts.OIDCBase(d.region), reg, f.redirectURI, code, f.verifier, f.opts.Proxy)
+		cancel()
+		if err != nil {
+			return f.fail(err)
+		}
+		res = Result{TenantURL: d.tenant, IssuerURL: d.issuer, Region: d.region, Client: reg, Tokens: tok}
+		ctx, cancel = context.WithTimeout(f.ctx, 10*time.Second)
+		if info, err := fetchUserInfo(ctx, f.opts.HTTPClient, f.opts.TenantBase(d.tenant), tok.AccessToken, f.opts.Proxy); err == nil {
+			res.Email, res.DisplayName, res.AWSAccountID = info.Email, info.DisplayName, info.AWSAccountID
+		}
+		cancel()
 	}
-	res := Result{TenantURL: d.tenant, IssuerURL: d.issuer, Region: d.region, Client: reg, Tokens: tok}
-	ctx, cancel = context.WithTimeout(f.ctx, 10*time.Second)
-	if info, err := fetchUserInfo(ctx, f.opts.HTTPClient, f.opts.TenantBase(d.tenant), tok.AccessToken, f.opts.Proxy); err == nil {
-		res.Email, res.DisplayName, res.AWSAccountID = info.Email, info.DisplayName, info.AWSAccountID
-	}
-	cancel()
 	label := res.Email
 	if f.opts.Complete != nil {
-		ctx, cancel = context.WithTimeout(f.ctx, time.Minute)
+		ctx, cancel := context.WithTimeout(f.ctx, time.Minute)
 		named, err := f.opts.Complete(ctx, res)
 		cancel()
 		if err != nil {

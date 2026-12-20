@@ -206,6 +206,14 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// randomURLSafe returns n random bytes base64url-encoded, the 43-character
+// shape the enterprise desktop client uses for its nonce and state.
+func randomURLSafe(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
 // regionFromTenant is the AWS region in a DataPlane host such as
 // <cell>.dp.appintegrations.<region>.prod.plato.ai.aws.dev, or "".
 func regionFromTenant(tenantURL string) string {

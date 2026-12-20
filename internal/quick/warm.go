@@ -423,7 +423,7 @@ func (m *Manager) drawSpareAccount(ctx context.Context) (auth.Account, bool) {
 	}
 	p.mu.Unlock()
 	for _, status := range m.store.Statuses() {
-		if !exclude[status.ID] && m.freeSlots(status.ID) < 1 {
+		if status.Provider == auth.ProviderGateway || (!exclude[status.ID] && m.freeSlots(status.ID) < 1) {
 			exclude[status.ID] = true
 		}
 	}

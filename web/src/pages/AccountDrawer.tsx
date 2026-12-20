@@ -173,6 +173,7 @@ function Body({ id, onClose, onChanged }: { id: string; onClose: () => void; onC
           <h3 className="section-title">{t("连接")}</h3>
           <dl className="kv">
             <dt>{t("区域")}</dt><dd className="mono">{a.region || "us-east-1"}</dd>
+            <dt>{t("类型")}</dt><dd>{a.provider === "gateway" ? t("企业 SSO") : t("个人账号")}</dd>
             <dt>{t("租户")}</dt><dd className="mono">{a.tenant_host || "-"}</dd>
             <dt>{t("出口代理")}</dt><dd className="mono">{a.proxy || t("直连（未配置代理）")}</dd>
             <dt>Access Token</dt><dd>{a.access_expires_in_sec > 0 ? t("{duration}后过期", { duration: fmtDuration(a.access_expires_in_sec) }) : t("待自动刷新")}</dd>

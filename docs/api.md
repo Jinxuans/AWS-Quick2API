@@ -110,7 +110,7 @@ Codex 的工具会按 Quick 能接受的形式展开后注册：`namespace` 工�
 | `POST /admin/config/retired` | 从 `config.yaml` 删掉已停用的配置项和写在它们上面的注释（`{"hash"}`），其余内容原样保留，返回同上；已停用的环境变量不在文件里，不受影响 |
 | `POST /admin/config/keys` | 生成或吊销推理 / 管理 Key（`{"hash","kind":"api_keys" \| "admin_api_keys","action":"create" \| "revoke","id"}`）；新 Key 只在本次响应中返回（**仅管理员会话**） |
 | `POST /admin/config/password` | 修改管理员密码（`{"hash","current","new"}`，新密码至少 12 个字符），其他控制台会话退出（**仅管理员会话**） |
-| `POST /admin/oauth/login` | 发起一次登录（`{"id","proxy_url"}`，均可选），返回 `login_id` 与 `quick.aws.com` 登录链接 `url`；默认作用域 `quicksight:read_write` |
+| `POST /admin/oauth/login` | 发起一次登录（`{"id","proxy_url","provider","region"}`，均可选；`provider` 为 `social` 默认或 `enterprise`，企业 SSO 时 `region` 默认 `us-east-1`），返回 `login_id`、登录链接 `url`、`provider` 与 `redirect_uri`；个人账号默认作用域 `quicksight:read_write`，企业 SSO 使用 AIDP PKCE 发现流程 |
 | `GET /admin/oauth/login?login_id=` | 查询登录进度：`phase` 为 `login` / `authorize` / `saving` / `done` / `failed`，`callback_port` 为本次登录的回环端口，`authorize` 阶段附 `authorize_url`，`done` 时附入库的账号、`added` 与初始配额结果 |
 | `POST /admin/oauth/paste` | 浏览器不在网关机器上时提交它停住的本机地址（`{"login_id","url"}`），返回同上；不属于当前步骤的地址（另一个登录、顺序颠倒、授权页本身、登录链接本身、缺 `code`）返回 400 `oauth_paste_rejected`，登录继续 |
 | `POST /admin/oauth/cancel` | 取消一次登录（`{"login_id"}`） |

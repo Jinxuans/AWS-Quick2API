@@ -79,6 +79,7 @@ func windowsReserved(name string) bool {
 func normalizeAccount(a *Account) error {
 	a.ID = strings.TrimSpace(a.ID)
 	a.Email = strings.TrimSpace(a.Email)
+	a.Provider = strings.ToLower(strings.TrimSpace(a.Provider))
 	a.TenantURL = strings.TrimRight(strings.TrimSpace(a.TenantURL), "/")
 	if a.TenantURL == "" {
 		return errors.New("missing tenant_url")
@@ -310,6 +311,24 @@ func UpsertAccounts(dir string, incoming []Account) (added, updated []string, er
 			}
 			if a.ExternalID == "" {
 				a.ExternalID = ex.ExternalID
+			}
+			if a.Provider == "" {
+				a.Provider = ex.Provider
+			}
+			if a.AuthEndpoint == "" {
+				a.AuthEndpoint = ex.AuthEndpoint
+			}
+			if a.TokenEndpoint == "" {
+				a.TokenEndpoint = ex.TokenEndpoint
+			}
+			if a.Namespace == "" {
+				a.Namespace = ex.Namespace
+			}
+			if a.AccountName == "" {
+				a.AccountName = ex.AccountName
+			}
+			if a.UserARN == "" {
+				a.UserARN = ex.UserARN
 			}
 			// A fresh login carries no skill state; keep what the gateway recorded.
 			if a.CloudSkillsRestore.Empty() {

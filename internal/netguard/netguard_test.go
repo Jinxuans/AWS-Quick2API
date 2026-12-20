@@ -85,6 +85,54 @@ func TestIssuerURL(t *testing.T) {
 	}
 }
 
+func TestEnterpriseEndpoints(t *testing.T) {
+	tenant, err := EnterpriseTenantURL("https://D31YH6H2V.us-east-1.enterprise.quick.aws.com/")
+	if err != nil || tenant != "https://d31yh6h2v.us-east-1.enterprise.quick.aws.com" {
+		t.Fatalf("EnterpriseTenantURL = %q, %v", tenant, err)
+	}
+	for _, raw := range []string{
+		"https://d31yh6h2v.us-east-1.enterprise.quick.aws.dev",
+		"https://x.desktop.enterprise.quick.aws.dev",
+	} {
+		if _, err := EnterpriseTenantURL(raw); err != nil {
+			t.Errorf("EnterpriseTenantURL(%q) = %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://cell.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+		"https://quick.aws.com",
+		"https://acme.quick.aws.com",
+		"http://d31yh6h2v.us-east-1.enterprise.quick.aws.com",
+		"https://d31yh6h2v.us-east-1.enterprise.quick.aws.com/path",
+		"https://d31yh6h2v.us-east-1.enterprise.quick.aws.com:8443",
+		"https://d31yh6h2v.us-east-1.enterprise.quick.aws.com.evil.com",
+	} {
+		if got, err := EnterpriseTenantURL(raw); err == nil {
+			t.Errorf("EnterpriseTenantURL(%q) = %q, want error", raw, got)
+		}
+	}
+	authEndpoint, err := EnterpriseEndpoint("authEndpoint", "https://auth-31yh6h2v.us-east-1.enterprise.quick.aws.com/oauth2/authorize", "/oauth2/authorize")
+	if err != nil || authEndpoint != "https://auth-31yh6h2v.us-east-1.enterprise.quick.aws.com/oauth2/authorize" {
+		t.Fatalf("EnterpriseEndpoint = %q, %v", authEndpoint, err)
+	}
+	if _, err := EnterpriseEndpoint("tokenEndpoint", "https://auth-31yh6h2v.us-east-1.enterprise.quick.aws.com/oauth2/authorize", "/oauth2/token"); err == nil {
+		t.Fatal("wrong path accepted for tokenEndpoint")
+	}
+	if _, err := EnterpriseEndpoint("tokenEndpoint", "https://evil.example.com/oauth2/token", "/oauth2/token"); err == nil {
+		t.Fatal("non-enterprise token endpoint accepted")
+	}
+	host, err := EnterpriseGatewayHost("d31yh6h2v.000.us-east-1.enterprise.quick.aws.com")
+	if err != nil || host != "d31yh6h2v.000.us-east-1.enterprise.quick.aws.com" {
+		t.Fatalf("EnterpriseGatewayHost = %q, %v", host, err)
+	}
+	if _, err := EnterpriseGatewayHost("wss://d31yh6h2v.000.us-east-1.enterprise.quick.aws.com/ws"); err == nil {
+		t.Fatal("gateway host with a path accepted")
+	}
+	if _, err := EnterpriseGatewayHost("127.0.0.1:443"); err == nil {
+		t.Fatal("loopback gateway host accepted")
+	}
+}
+
 func TestRegion(t *testing.T) {
 	for _, r := range []string{"us-east-1", "eu-west-2", "ap-northeast-1", "us-gov-west-1", "ap-southeast-5"} {
 		if err := Region(r); err != nil {

@@ -59,6 +59,8 @@ export interface Account {
   display_name?: string;
   disabled: boolean;
   region: string;
+  /** "gateway" for an enterprise SSO account; absent or "social" otherwise. */
+  provider?: string;
   tenant_host?: string;
   proxy?: string;
   access_expires_in_sec: number;

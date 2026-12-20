@@ -337,18 +337,30 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 		// Local stand-ins and tests use plain HTTP.
 		scheme = "ws"
 	}
+	gateway := acct.IsGateway()
 	endpoint := url.URL{
 		Scheme: scheme,
 		Host:   tenant.Host,
 		Path:   "/streaming/quickwork-chat-bidirectional-stream",
 	}
-	query := endpoint.Query()
-	query.Set("surfaceType", surfaceType)
-	query.Set("token", acct.AccessToken)
-	query.Set("outpostId", outpost)
-	query.Set("workingSessionId", working)
-	query.Set("replayContext", newReplayContext())
-	query.Set("channel", channelName)
+	query := url.Values{}
+	if gateway {
+		endpoint.Path = gatewayWSPath
+		query.Set("replayContext", newReplayContext())
+		if host, path := m.gatewayWSHost(ctx, acct); host != "" {
+			endpoint.Host = host
+			if path != "" {
+				endpoint.Path = path
+			}
+		}
+	} else {
+		query.Set("surfaceType", surfaceType)
+		query.Set("token", acct.AccessToken)
+		query.Set("outpostId", outpost)
+		query.Set("workingSessionId", working)
+		query.Set("replayContext", newReplayContext())
+		query.Set("channel", channelName)
+	}
 	endpoint.RawQuery = query.Encode()
 
 	dialer := websocket.Dialer{
@@ -363,6 +375,9 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	}
 	headers := http.Header{}
 	setQuickWSHeaders(headers, acct, outpost, working)
+	if gateway {
+		headers.Set("Origin", "file://")
+	}
 	// The connection comes before any REST call: on a full account the dial
 	// fails at once, without a user-info round trip.
 	slot, err := m.reserveSlot(ctx, acct.ID, req.RequestID, !opts.noEvict, opts.onSlot)
@@ -420,19 +435,29 @@ func (m *Manager) dialConversation(ctx context.Context, acct auth.Account, req T
 	go conv.pingLoop(m.heartbeat)
 	// Nothing is attached to the thread yet, and a reattach dial must keep the
 	// dormant session: setup failures close without deleting.
-	connectPayload := map[string]any{
-		"actor_id":    actor,
-		"surfaceType": surfaceType,
-		"outpostId":   outpost,
-		"appVersion":  clientversion.Version,
-	}
-	addDesktopCapabilities(connectPayload)
-	if err := conv.write(map[string]any{
-		"type":    "session_connect",
-		"payload": connectPayload,
-	}); err != nil {
-		conv.closeKeep("session_connect_send_failed")
-		return nil, err
+	if gateway {
+		if err := conv.write(map[string]any{
+			"type":       "session_connect",
+			"session_id": outpost,
+		}); err != nil {
+			conv.closeKeep("session_connect_send_failed")
+			return nil, err
+		}
+	} else {
+		connectPayload := map[string]any{
+			"actor_id":    actor,
+			"surfaceType": surfaceType,
+			"outpostId":   outpost,
+			"appVersion":  clientversion.Version,
+		}
+		addDesktopCapabilities(connectPayload)
+		if err := conv.write(map[string]any{
+			"type":    "session_connect",
+			"payload": connectPayload,
+		}); err != nil {
+			conv.closeKeep("session_connect_send_failed")
+			return nil, err
+		}
 	}
 	if err := conv.write(map[string]any{
 		"type":    "federate_status",
@@ -489,6 +514,9 @@ func (m *Manager) forgetActor(accountID string) {
 }
 
 func (m *Manager) fetchActor(ctx context.Context, acct auth.Account) (string, error) {
+	if acct.IsGateway() {
+		return m.fetchGatewayActor(ctx, acct)
+	}
 	client, err := m.httpClientForProxy(m.effectiveProxy(acct))
 	if err != nil {
 		return "", err
@@ -535,7 +563,7 @@ func (c *conversation) waitConnected(ctx context.Context) error {
 			}
 			for _, event := range batch {
 				switch event.kind {
-				case "connected":
+				case "connected", "session_established":
 					return nil
 				case "error":
 					return event.failure()
@@ -584,7 +612,12 @@ func (c *conversation) readLoop() {
 		msgs, decodeErr := decoder.Feed(data)
 		batch := make([]inbound, 0, 4)
 		for _, raw := range msgs {
-			frame := DecodeAIDPEvent(raw)
+			var frame *DecodedAIDPFrame
+			if c.acct.IsGateway() {
+				frame = DecodeGatewayEvent(raw)
+			} else {
+				frame = DecodeAIDPEvent(raw)
+			}
 			if frame == nil {
 				continue
 			}
@@ -887,7 +920,13 @@ func isJSONObject(text string) bool {
 }
 
 func (c *conversation) write(frame map[string]any) error {
-	payload, err := EncodeAIDPFrame(frame)
+	var payload []byte
+	var err error
+	if c.acct.IsGateway() {
+		payload, err = EncodeGatewayFrame(frame)
+	} else {
+		payload, err = EncodeAIDPFrame(frame)
+	}
 	if err != nil {
 		return err
 	}
@@ -1023,10 +1062,17 @@ func (c *conversation) shutdown(reason string, deleteSession bool) {
 
 // writeDelete sends a session_delete for thread over this socket.
 func (c *conversation) writeDelete(thread string) error {
-	payload, err := EncodeAIDPFrame(map[string]any{
+	frame := map[string]any{
 		"type":    "session_delete",
 		"payload": map[string]any{"session_id": thread},
-	})
+	}
+	var payload []byte
+	var err error
+	if c.acct.IsGateway() {
+		payload, err = EncodeGatewayFrame(frame)
+	} else {
+		payload, err = EncodeAIDPFrame(frame)
+	}
 	if err != nil {
 		return err
 	}

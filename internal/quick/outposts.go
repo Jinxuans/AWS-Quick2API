@@ -132,6 +132,9 @@ func removableOutpost(o outpostRecord, now time.Time) string {
 
 // qbsEvent calls one Quick operation over the REST event gateway.
 func (m *Manager) qbsEvent(ctx context.Context, acct auth.Account, kind string, body any) (json.RawMessage, error) {
+	if acct.IsGateway() {
+		return m.gatewayQbsEvent(ctx, acct, kind, body)
+	}
 	proxy := m.effectiveProxy(acct)
 	client, err := m.httpClientForProxy(proxy)
 	if err != nil {

@@ -286,6 +286,9 @@ type Manager struct {
 
 	clientMu    sync.Mutex
 	httpClients map[string]*http.Client // keyed by effective resolved proxy URL
+	// gwMu guards gwHosts, the enterprise gateway discovery cache.
+	gwMu    sync.Mutex
+	gwHosts map[string]gatewayHostEntry
 
 	mu          sync.Mutex
 	sessionTTL  time.Duration
@@ -412,6 +415,7 @@ func NewManager(store *auth.Store, proxyURL string, debug bool) (*Manager, error
 		idleTimeout:    120 * time.Second,
 		baseTr:         baseTr,
 		httpClients:    make(map[string]*http.Client),
+		gwHosts:        make(map[string]gatewayHostEntry),
 		sessionTTL:     10 * time.Minute,
 		maxSessions:    4,
 		heartbeat:      defaultHeartbeat,
@@ -566,6 +570,9 @@ func (m *Manager) ReconcileReload(res auth.ReloadResult) {
 // and display name from Quick's `connected` frame and closes it again. No
 // socket is kept per account: conversations open their own.
 func (m *Manager) FetchIdentity(ctx context.Context, acct auth.Account) error {
+	if acct.IsGateway() {
+		return m.fetchGatewayIdentity(ctx, acct)
+	}
 	tenant, err := url.Parse(acct.TenantURL)
 	if err != nil || tenant.Host == "" {
 		return fmt.Errorf("invalid tenant_url for %s", acct.ID)
@@ -806,6 +813,9 @@ func (m *Manager) ProbeProxy(ctx context.Context, acct auth.Account, targetURL s
 
 // UploadAttachment uploads binary bytes (e.g. an image) to AIDP upload-attachment and returns an Attachment.
 func (m *Manager) UploadAttachment(ctx context.Context, acct auth.Account, name, mimeType string, data []byte) (Attachment, error) {
+	if acct.IsGateway() {
+		return Attachment{}, &AttachmentRejectedError{Msg: "attachments are not supported on enterprise SSO (Gateway) accounts"}
+	}
 	if name == "" {
 		name = "image.png"
 	}

@@ -50,16 +50,32 @@ const (
 // excluded by the caller, so no account can take the turn right now.
 var ErrAllCoolingDown = errors.New("all quick accounts are currently in cooldown")
 
-// Account stores one Amazon Quick social (AWS sso-oidc) account credential.
+// Account provider values. ProviderSocial is the default AWS sso-oidc
+// sign-in; ProviderGateway is an Amazon Quick enterprise SSO (AIDP Gateway)
+// account, whose tokens are refreshed at its own enterprise token endpoint
+// and whose cloud routes are addressed through the enterprise gateway RPC.
+const (
+	ProviderSocial  = "social"
+	ProviderGateway = "gateway"
+)
+
+// Account stores one Amazon Quick account credential: a social (AWS sso-oidc)
+// account, or an enterprise SSO account (Provider == ProviderGateway).
 type Account struct {
 	ID                    string  `json:"id"`
 	Email                 string  `json:"email,omitempty"`
 	DisplayName           string  `json:"display_name,omitempty"`
 	Disabled              bool    `json:"disabled,omitempty"`
 	ProxyURL              string  `json:"proxy_url,omitempty"`
+	Provider              string  `json:"provider,omitempty"`
 	TenantURL             string  `json:"tenant_url"`
 	IssuerURL             string  `json:"issuer_url,omitempty"`
+	AuthEndpoint          string  `json:"auth_endpoint,omitempty"`
+	TokenEndpoint         string  `json:"token_endpoint,omitempty"`
 	Region                string  `json:"region,omitempty"`
+	Namespace             string  `json:"namespace,omitempty"`
+	AccountName           string  `json:"account_name,omitempty"`
+	UserARN               string  `json:"user_arn,omitempty"`
 	ClientID              string  `json:"client_id"`
 	ClientSecret          string  `json:"client_secret"`
 	ClientSecretExpiresAt float64 `json:"client_secret_expires_at,omitempty"`
@@ -83,6 +99,12 @@ type Account struct {
 	// Note is the administrator's free text. Neither changes routing.
 	Tags []string `json:"tags,omitempty"`
 	Note string   `json:"note,omitempty"`
+}
+
+// IsGateway reports whether the account is an enterprise SSO (AIDP Gateway)
+// account rather than a social AWS sso-oidc account.
+func (a Account) IsGateway() bool {
+	return strings.EqualFold(strings.TrimSpace(a.Provider), ProviderGateway)
 }
 
 // Limits of an account's tags and note.
@@ -225,6 +247,7 @@ type AccountStatus struct {
 	Tags                 []string   `json:"tags,omitempty"`
 	Note                 string     `json:"note,omitempty"`
 	Region               string     `json:"region"`
+	Provider             string     `json:"provider,omitempty"`
 	TenantHost           string     `json:"tenant_host"`
 	Proxy                string     `json:"proxy,omitempty"`
 	AccessExpiresInSec   int64      `json:"access_expires_in_sec"`
@@ -715,6 +738,24 @@ func (s *Store) Reload() (ReloadResult, error) {
 				if a.ExternalID == "" && old.ExternalID != "" {
 					a.ExternalID = old.ExternalID
 				}
+				if a.Provider == "" && old.Provider != "" {
+					a.Provider = old.Provider
+				}
+				if a.AuthEndpoint == "" && old.AuthEndpoint != "" {
+					a.AuthEndpoint = old.AuthEndpoint
+				}
+				if a.TokenEndpoint == "" && old.TokenEndpoint != "" {
+					a.TokenEndpoint = old.TokenEndpoint
+				}
+				if a.Namespace == "" && old.Namespace != "" {
+					a.Namespace = old.Namespace
+				}
+				if a.AccountName == "" && old.AccountName != "" {
+					a.AccountName = old.AccountName
+				}
+				if a.UserARN == "" && old.UserARN != "" {
+					a.UserARN = old.UserARN
+				}
 			}
 			oldEffProxy := netproxy.Resolve(old.ProxyURL, s.globalProxyURL())
 			newEffProxy := netproxy.Resolve(a.ProxyURL, s.globalProxyURL())
@@ -725,7 +766,7 @@ func (s *Store) Reload() (ReloadResult, error) {
 				res.Disabled = append(res.Disabled, a.ID)
 			}
 			if old.TenantURL != a.TenantURL || old.Disabled != a.Disabled || oldEffProxy != newEffProxy ||
-				old.ClientID != a.ClientID || old.RefreshToken != a.RefreshToken {
+				old.ClientID != a.ClientID || old.RefreshToken != a.RefreshToken || old.Provider != a.Provider {
 				res.Updated = append(res.Updated, a.ID)
 			}
 		}
@@ -948,6 +989,7 @@ func (s *Store) statusLocked(a *Account, now time.Time) AccountStatus {
 		Note:                 a.Note,
 		AuthState:            a.AuthState,
 		Region:               a.Region,
+		Provider:             a.Provider,
 		TenantHost:           host,
 		Proxy:                proxyDisplay,
 		AccessExpiresInSec:   accessIn,
@@ -1377,9 +1419,12 @@ func (s *Store) ensureFresh(ctx context.Context, id string, force bool, rejected
 		return snap, nil
 	}
 
-	if snap.RefreshToken == "" || snap.ClientID == "" || snap.ClientSecret == "" {
+	if snap.RefreshToken == "" || snap.ClientID == "" || (!snap.IsGateway() && snap.ClientSecret == "") || (snap.IsGateway() && snap.TokenEndpoint == "") {
 		if snap.AccessToken != "" && time.Unix(int64(snap.AccessTokenExpiry), 0).After(time.Now()) {
 			return snap, nil
+		}
+		if snap.IsGateway() {
+			return Account{}, fmt.Errorf("account %s cannot refresh: missing client_id/token_endpoint/refresh_token", id)
 		}
 		return Account{}, fmt.Errorf("account %s cannot refresh: missing client_id/client_secret/refresh_token", id)
 	}
@@ -1488,7 +1533,8 @@ func (s *Store) accountLocked(id string) *Account {
 // sameCredentials reports whether a still holds the credentials that b was
 // read with, that is, no import replaced them since.
 func sameCredentials(a *Account, b Account) bool {
-	return a.ClientID == b.ClientID && a.ClientSecret == b.ClientSecret && a.RefreshToken == b.RefreshToken
+	return a.Provider == b.Provider && a.TokenEndpoint == b.TokenEndpoint &&
+		a.ClientID == b.ClientID && a.ClientSecret == b.ClientSecret && a.RefreshToken == b.RefreshToken
 }
 
 // usable reports whether the pool may route to the account: it is enabled and
@@ -1944,6 +1990,9 @@ func (s *Store) doOIDCRefresh(ctx context.Context, acct Account) (Account, error
 	if err != nil {
 		return Account{}, err
 	}
+	if acct.IsGateway() {
+		return s.doGatewayRefresh(ctx, acct, effProxy, client)
+	}
 
 	base := s.oidcBaseURL
 	if base == "" {
@@ -2050,7 +2099,7 @@ type RefreshError struct {
 }
 
 func (e *RefreshError) Error() string {
-	return fmt.Sprintf("sso-oidc token refresh failed (%d): %s", e.Status, e.Msg)
+	return fmt.Sprintf("token refresh failed (%d): %s", e.Status, e.Msg)
 }
 
 // maxRefreshBody bounds the response text a RefreshError keeps.

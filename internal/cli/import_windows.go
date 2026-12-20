@@ -37,14 +37,15 @@ type winCredential struct {
 	UserName           *uint16
 }
 
-// RunImportDesktop reads logged-in Amazon Quick social credentials from Windows Credential Manager
-// and stores them (0600) in the accounts directory without printing secrets.
+// RunImportDesktop reads logged-in Amazon Quick credentials (social and
+// enterprise SSO profiles) from Windows Credential Manager and stores them
+// (0600) in the accounts directory without printing secrets.
 func RunImportDesktop(args []string) error {
 	fs := flag.NewFlagSet("import-desktop", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Optional config.yaml path to resolve data_dir")
 	accountsDir := fs.String("accounts-dir", "", "Accounts directory, one JSON file per account (default data/accounts)")
 	proxyURL := fs.String("proxy", "", "Optional per-account outbound proxy URL to assign to imported accounts")
-	filter := fs.String("filter", "quickwork-social-*", "Windows Credential Manager target filter")
+	filter := fs.String("filter", "quickwork-*", "Windows Credential Manager target filter")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

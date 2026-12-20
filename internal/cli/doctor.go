@@ -156,6 +156,7 @@ func accountSummary(acct auth.Account, globalProxy string, now time.Time) map[st
 	entry := map[string]any{
 		"id":             maskEmails(acct.ID),
 		"disabled":       acct.Disabled,
+		"provider":       acct.Provider,
 		"tenant":         endpointSummary(acct.TenantURL),
 		"region":         acct.Region,
 		"identity_known": acct.Email != "" || acct.DisplayName != "",
@@ -165,6 +166,14 @@ func accountSummary(acct auth.Account, globalProxy string, now time.Time) map[st
 	}
 	if acct.IssuerURL != "" {
 		entry["issuer"] = endpointSummary(acct.IssuerURL)
+	}
+	if acct.IsGateway() {
+		entry["provider"] = auth.ProviderGateway
+		entry["auth_endpoint"] = endpointSummary(acct.AuthEndpoint)
+		entry["token_endpoint"] = endpointSummary(acct.TokenEndpoint)
+		entry["has_user_arn"] = strings.TrimSpace(acct.UserARN) != ""
+	} else if entry["provider"] == "" {
+		entry["provider"] = auth.ProviderSocial
 	}
 	switch {
 	case strings.TrimSpace(acct.ProxyURL) != "":

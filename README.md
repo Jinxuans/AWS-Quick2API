@@ -89,7 +89,7 @@ tar xzf quick2api_<版本>_linux_amd64.tar.gz && cd quick2api_<版本>_linux_amd
 
 **管理密码与 API Key**：首次启动生成，**只打印到标准错误 `stderr`**（终端、`journalctl -u quick2api` 或 `docker compose logs`）。管理员用户名固定为 `root`，密码是 `generated random admin password -> …` 那一行，不落盘；想固定就设环境变量 `QUICK2API_ADMIN_PASSWORD`。推理 Key 以 `sk-q2a-` 开头，同时写入 `data/api_key.txt`，之后每次启动复用（Docker 方式下该文件属于容器用户，用 `sudo cat`）。
 
-**添加第一个账号**：打开 `http://127.0.0.1:18082/admin/`，用 `root` 登录 → **账号池** → **「添加账号」** → 「OAuth 登录」→ **「登录新账号」**，在打开的 `quick.aws.com` 页面登录，并在 AWS 授权页点 **「允许」**。浏览器不在网关所在的机器上（例如远程 VPS）时，把浏览器停住的 `localhost` 地址粘贴回控制台即可。其他方式（命令行登录、JSON 导入、Windows 桌面端导入）见[账号接入](docs/accounts.md)。
+**添加第一个账号**：打开 `http://127.0.0.1:18082/admin/`，用 `root` 登录 → **账号池** → **「添加账号」** → 「OAuth 登录」→ 选择 **个人账号 (Social)** 或 **企业 SSO**（企业 SSO 可填区域，默认 `us-east-1`）→ **「登录新账号」**，按页面提示完成登录（个人账号在 `quick.aws.com` 登录并在 AWS 授权页点 **「允许」**；企业 SSO 完成企业身份验证）。浏览器不在网关所在的机器上（例如远程 VPS）时，把浏览器停住的 `localhost` 地址粘贴回控制台即可。其他方式（命令行登录、JSON 导入、Windows 桌面端导入）见[账号接入](docs/accounts.md)。
 
 > 池里只放网关专用的账号：网关会关掉账号的内置技能、定期清理它的 Agent Files 与记忆，不要放进自己日常使用的账号，见[固定行为](docs/configuration.md#固定行为)。
 
