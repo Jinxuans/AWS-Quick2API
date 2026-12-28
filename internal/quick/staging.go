@@ -241,6 +241,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	if maxInnerBytes <= 0 {
 		maxInnerBytes = MaxInnerUserMessageBytes
 	}
+	active := prompts.Current()
 	// stagedByteLimit is the frame budget a request may fill across every
 	// staging turn; overflowing it is the context-length failure clients see.
 	stagedByteLimit := maxInnerBytes * MaxStagedTurns
@@ -280,12 +281,12 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	headroomText := jsonEscapedLen(finalPrefixSample + strings.Repeat("a", MinFinalTextHeadroom))
 
 	// When staging across multiple turns, place Attachments on the first staging turn
-	// (which uses the tiny prompts.StagingDirective) instead of the final turn. Quick retains
+	// (which uses the tiny staging directive) instead of the final turn. Quick retains
 	// Turn 0 attachments across the thread, so images never steal bytes from the final turn's
 	// custom_prompt budget.
 	stageAttachmentsOnFirst := len(req.Attachments) > 0
 	if stageAttachmentsOnFirst {
-		attOverhead, aerr := sizer.size("low", true, promptLen(prompts.StagingDirective), jsonEscapedLen(attPrefixSample+prompts.AttachmentsPartBody))
+		attOverhead, aerr := sizer.size("low", true, promptLen(active.StagingDirective), jsonEscapedLen(attPrefixSample+prompts.AttachmentsPartBody))
 		if aerr != nil {
 			return nil, singleSize, aerr
 		}
@@ -296,7 +297,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	keepCustomPromptInline := false
 	finalCP := strings.TrimSpace(req.CompactCustomPrompt)
 	if finalCP == "" {
-		finalCP = prompts.StagingFallback
+		finalCP = active.StagingFallback
 	}
 	stageBody := ""
 	if req.CustomPrompt == "" {
@@ -337,7 +338,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 	}
 	if finalOverhead+MinFinalTextHeadroom > maxInnerBytes {
 		keepCustomPromptInline = false
-		finalCP = prompts.StagingFallback
+		finalCP = active.StagingFallback
 		stageBody = strings.TrimSpace(req.StageableCustomBody)
 		if stageBody == "" {
 			stageBody = req.CustomPrompt
@@ -421,7 +422,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 
 	// Stage only the overflow prefix when full CustomPrompt exceeds final-turn capacity.
 	if !keepCustomPromptInline && stageBody != "" {
-		if cerr := sliceForFrame(stageBody, "reference", prompts.StagingDirective, "low", refPrefixSample, maxInnerBytes); cerr != nil {
+		if cerr := sliceForFrame(stageBody, "reference", active.StagingDirective, "low", refPrefixSample, maxInnerBytes); cerr != nil {
 			return nil, singleSize, cerr
 		}
 	}
@@ -440,7 +441,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 		}
 		parts = append(parts, rawPart{kind: "conversation", body: req.Text})
 	} else {
-		stagingPrompt, convHead := promptLen(prompts.StagingDirective), jsonEscapedLen(convPrefixSample)
+		stagingPrompt, convHead := promptLen(active.StagingDirective), jsonEscapedLen(convPrefixSample)
 		rem := req.Text
 		for len(rem) > 0 {
 			if len(parts) > 0 || !stageAttachmentsOnFirst {
@@ -540,7 +541,7 @@ func PlanTurnFrames(req TurnRequest, surface string, maxInnerBytes int) ([]stage
 			txt := prompts.StagedPartHeader(partNum, total, prompts.PartLabel(p.kind)) + p.body
 			turns = append(turns, stagedTurn{
 				Text:           txt,
-				CustomPrompt:   prompts.StagingDirective,
+				CustomPrompt:   active.StagingDirective,
 				ThinkingEffort: "low",
 				Attachments:    turnAtts,
 				IsStaging:      true,

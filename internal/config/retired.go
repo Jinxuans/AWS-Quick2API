@@ -55,7 +55,7 @@ var retiredNotes = map[string]string{
 	"outpost_cleanup_parallel":       "同时清理 4 个账号的设备记录。",
 	"isolation_sweep_sec":            "每 30 分钟删除各账号的 Agent Files、重置对话留下的记忆：池里只能放网关专用的账号。",
 	"cloud_skills_auto_disable":      "总是自动关闭各账号的 Quick 内置技能。",
-	"claude_identity":                "总是附加 Claude 身份说明。",
+	"claude_identity":                "已不再附加身份说明；模型按自身默认身份与客户端提示回答。",
 	"redact_account_identity":        "总是隐去回复里的账号身份。",
 	"enforce_max_tokens":             "总是按请求的 max_tokens 截断回复正文。",
 	"reply_cache_sec":                replyCacheNote,

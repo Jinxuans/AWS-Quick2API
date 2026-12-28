@@ -110,9 +110,6 @@ type TurnRequest struct {
 
 	// Directive is appended to this turn only; it never enters the key.
 	Directive string
-	// ClaudeIdentity adds the identity instruction (prompts.ClaudeIdentity) to this
-	// turn's prompt only; it never enters the key.
-	ClaudeIdentity bool
 	// RedactIdentity replaces the serving account's identity in everything
 	// the turn sends the client (redact.go).
 	RedactIdentity bool

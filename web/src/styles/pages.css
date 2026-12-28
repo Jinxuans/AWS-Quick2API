@@ -201,6 +201,26 @@ table.data td.subcell { padding: 0; background: var(--muted-bg); border-bottom: 
 .think summary { padding: 8px 12px; font-size: 12px; font-weight: 600; color: var(--text-2); cursor: pointer; }
 .think pre { margin: 0; padding: 0 12px 12px; max-height: 220px; overflow: auto; font-size: 12px; color: var(--text-3); white-space: pre-wrap; }
 
+/* ───── prompts ───── */
+.prompt-list { display: flex; flex-direction: column; }
+.prompt-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px 16px 16px; border-bottom: 1px solid var(--border); }
+.prompt-card:last-child { border-bottom: 0; }
+.prompt-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
+.prompt-card-info { min-width: 0; flex: 1 1 320px; }
+.prompt-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; font-weight: 600; }
+.prompt-id { padding: 1px 6px; border-radius: 4px; background: var(--muted-bg); color: var(--text-3); font-family: var(--mono); font-size: 11.5px; font-weight: 500; }
+.prompt-desc { margin-top: 4px; max-width: 82ch; font-size: 12.5px; line-height: 1.55; color: var(--text-3); }
+.prompt-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+.prompt-pre { margin: 0; padding: 10px 12px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-2); color: var(--text-2); font-family: var(--mono); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.prompt-update-banner { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent); border-radius: var(--radius); background: var(--warning-bg); color: var(--warning-text); font-size: 12.5px; line-height: 1.55; }
+.prompt-update-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.prompt-default-diff { display: flex; flex-direction: column; gap: 6px; }
+.prompt-default-pre { max-height: 200px; background: var(--card); color: var(--text-2); }
+.prompt-editor-textarea { min-height: 220px; line-height: 1.55; resize: vertical; }
+.prompt-editor-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; font-size: 12px; color: var(--text-3); }
+.prompt-editor-foot { justify-content: space-between; flex-wrap: wrap; }
+@media (max-width: 640px) { .prompt-card { padding: 12px; } .prompt-actions { width: 100%; } }
+
 /* ───── settings ───── */
 .cfg-rows { display: flex; flex-direction: column; }
 /* Each row is its own grid, so the badge column is a fixed width (two pills) to keep the controls aligned. */

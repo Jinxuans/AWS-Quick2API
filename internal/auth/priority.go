@@ -465,7 +465,7 @@ func (s *Store) PickAccountPolicy(ctx context.Context, opts PickOptions) (PickRe
 		if opts.Selector.Restricted() {
 			return PickResult{}, ErrNoRoutedAccount
 		}
-		return PickResult{}, errors.New("no enabled quick accounts")
+		return PickResult{}, errors.New("no enabled accounts")
 	}
 	if len(ready) == 0 {
 		return PickResult{}, ErrAllCoolingDown

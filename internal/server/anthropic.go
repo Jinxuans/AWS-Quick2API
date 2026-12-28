@@ -203,9 +203,9 @@ func parseAnthropicRequest(request anthropicRequest) (chat.Request, error) {
 // latest user turn plus tools announced inside it.
 //
 // Claude Code sends mid-conversation `system` turns. They become
-// <system-reminder> text in the adjacent user turn, the form Claude Code used
-// before system turns existed (folding follows QuickWay, MIT). Folding them
-// into the system prompt instead would change it every turn and defeat
+// [Client system note] text in the adjacent user turn, the form Claude Code
+// used before system turns existed (folding follows QuickWay, MIT). Folding
+// them into the system prompt instead would change it every turn and defeat
 // session reuse.
 func anthropicMessages(source []anthropicMessage, p *anthropicParse) ([]chat.Message, []anthropicTool, []chat.Image, error) {
 	// laterUser[i]: a user turn follows message i.

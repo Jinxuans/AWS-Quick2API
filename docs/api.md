@@ -74,7 +74,7 @@ Quick 拒绝登记请求里的工具时（`putOutpost` 返回 401、403、429 �
 
 Claude Code 与 Codex 的接入配置见[快速开始](getting-started.md#接入-claude-code-与-codex)。下面是网关为这两类客户端做的兼容处理。
 
-**Claude Code**（新版本）：对话中的 `role: "system"` 消息会以 `<system-reminder>` 文本并入相邻的 user 轮（位于 `tool_result` 之后），不改动系统提示词以保持会话复用；带 `clear_at: "next_user_message"` 且之后已有 user 轮的会被丢弃，剩余运行预算（`<total_tokens>…`）提示被忽略，`tool_addition` 声明的工具会追加注册。`cache_control`、`context_management`、`mcp_servers`、`container` 等第一方字段被忽略；纯文本 `document` 转为正文，PDF 等无法读取的文档保留占位提示；`thinking` / `redacted_thinking` 与服务端工具块（`server_tool_use`、`web_search_tool_result` 等）不回放。
+**Claude Code**（新版本）：对话中的 `role: "system"` 消息会以 `[Client system note]` 文本并入相邻的 user 轮（位于 `tool_result` 之后），不改动系统提示词以保持会话复用；带 `clear_at: "next_user_message"` 且之后已有 user 轮的会被丢弃，剩余运行预算（`<total_tokens>…`）提示被忽略，`tool_addition` 声明的工具会追加注册。`cache_control`、`context_management`、`mcp_servers`、`container` 等第一方字段被忽略；纯文本 `document` 转为正文，PDF 等无法读取的文档保留占位提示；`thinking` / `redacted_thinking` 与服务端工具块（`server_tool_use`、`web_search_tool_result` 等）不回放。
 
 **Codex**：`previous_response_id` 现在可用：网关在内存里保留响应，只记录本轮新增的输入并指向上一轮，按需回溯整条链；保留期是最后一次使用后 1 小时，每次回溯或 GET 都把整条链重新计时，所以进行中的 agent 不会丢掉根响应。总量 64 MB，单个 Key 最多 16 MB；超出时先丢该 Key 最旧的条目，仍超出再按全局最旧丢。单个响应超过一个 Key 的份额（16 MB）时不存储，它的 id 当作不存在：`previous_response_id` 返回 400 `previous_response_not_found`，GET 返回 404，该 Key 的其他条目不受影响。回溯没有固定的跳数上限，只受存储的条目数限制。条目只对创建它的 Key 可见，过期、被淘汰或祖先已被淘汰时同样返回 400 `previous_response_not_found`，此时请重发完整输入。`conversation` / `prompt` 这类需要服务端状态的字段仍返回 400。
 

@@ -32,7 +32,7 @@
 - **Every request is traceable.** One JSONL log per conversation records routing, session reuse path, usage and latency. The request drawer shows which account served a request and how long each stage took. For debugging you can switch on conversation recording in the config file; the console never shows it, so it is read from the files or through the admin API.
 - **Updates without downtime.** One-click update from GitHub Releases with `SHA256SUMS` verification. On Linux / macOS the new process takes over from the old one, requests are not rejected, and the process ID stays the same.
 - **One file to run.** Static binaries for 6 platforms (Linux / macOS / Windows × amd64 / arm64) and Docker images for `linux/amd64` and `linux/arm64`. The console is compiled in; the first start needs no config file, and the admin password and API key are generated for you.
-- **A console included.** Pool status bar, first-run guide, a dedicated API Key page, a request drawer, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
+- **A console included.** Pool status bar, first-run guide, a dedicated API Key page, a request drawer, a prompt editor, online config editing, light / dark theme, Chinese / English UI, usable on a phone.
 - **Conservative defaults.** Listens on loopback only; `/v1/*` is never open without a key.
 
 ## Works with
@@ -136,7 +136,7 @@ The detailed documentation is in Chinese; the [docs index](docs/README.md) lists
 
 - [Configuration](docs/configuration.md): `config.yaml`, fixed behavior, reverse proxy, request logs, environment variables
 - [Accounts](docs/accounts.md): login methods, hot reload, `doctor` / `smoke` / `calibrate`
-- [Console guide](docs/console.md): pages, first-run guide, API Key page, theme and language
+- [Console guide](docs/console.md): pages, first-run guide, API Key page, prompt page, theme and language
 - [Deployment and updates](docs/deployment.md): build from source, one-click and seamless update, systemd / Nginx / Docker
 - [Client usage and HTTP reference](docs/api.md), [billing, gateways and metrics](docs/billing-and-gateways.md), [features and models](docs/models.md)
 

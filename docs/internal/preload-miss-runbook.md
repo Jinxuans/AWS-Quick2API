@@ -24,8 +24,8 @@
 | 502，消息 `... gave up after 3 retries`（`skill_preload_missing`） | §2 统计失败率；失败率很高就转 §4 看账号的设备记录 |
 | 200，内容是“工具不可用”或模型说调用不了工具 | 日志里有没有 `enforced=false`（旧版本）；有就是停用逻辑，升级到 `b5ce65a` 之后。没有就按 §3 看会话有没有被复用 |
 | 第一轮成功，之后每轮都慢、都 `import` | §3 会话键对不上 |
-| 一串 `connection_limit`、`all N Quick connections ... are in use` | 不是装载问题：账号的连接名额被别的客户端占了（默认上限 5）。别拿这类请求算失败率 |
-| 429 `all quick accounts are currently in cooldown` | 账号额度冷却，用 `profile/usage` 看额度（§5） |
+| 一串 `connection_limit`、`all connections ... are in use` | 不是装载问题：账号的连接名额被别的客户端占了（默认上限 5）。别拿这类请求算失败率 |
+| 429 `no upstream capacity is available right now`（日志里记录账号冷却） | 账号额度冷却，用 `profile/usage` 看额度（§5） |
 | 新账号一切正常、老账号几乎全失败 | §4 |
 
 ## 2. 统计首轮装载失败率

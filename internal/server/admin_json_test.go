@@ -92,6 +92,7 @@ func TestEmptyPoolAdminJSONKeepsArrayShapes(t *testing.T) {
 		{"/admin/config", [][]string{
 			{"fields"}, {"api_keys", "keys"}, {"admin_api_keys", "keys"},
 		}, [][]string{{"api_keys"}}},
+		{"/admin/prompts", [][]string{{"items"}}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.path, func(t *testing.T) {

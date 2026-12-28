@@ -47,8 +47,10 @@ const (
 )
 
 // ErrAllCoolingDown reports that every enabled account is cooling down or was
-// excluded by the caller, so no account can take the turn right now.
-var ErrAllCoolingDown = errors.New("all quick accounts are currently in cooldown")
+// excluded by the caller, so no account can take the turn right now. The text
+// is deliberately generic: it is an internal sentinel, and even if it reaches
+// a log or a client it must not name the upstream provider or its pool state.
+var ErrAllCoolingDown = errors.New("no upstream capacity is available right now")
 
 // Account provider values. ProviderSocial is the default AWS sso-oidc
 // sign-in; ProviderGateway is an Amazon Quick enterprise SSO (AIDP Gateway)

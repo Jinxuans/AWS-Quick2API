@@ -13,13 +13,11 @@ var (
 	directLocalAccessZH      = regexp.MustCompile(`我(?:这里|这边|当前|目前|现在|本身)?(?:(?:并没有|没有|无法|不能)(?:权限)?(?:直接)?(?:访问|读取|操作|调用|执行|运行)|(?:调用不了|执行不了|操作不了|访问不了|读取不了))(?:(?:你|您)(?:的)?(?:本地的?|本机的?|机器上的?|电脑上的?)?(?:路径|目录|文件|工具|命令|终端|环境)|(?:本地的?|本机的?|机器上的?|电脑上的?)(?:路径|目录|文件|工具|命令|终端|环境))`)
 	cloudRuntimeRefusalZH    = regexp.MustCompile(`(?:我(?:目前|现在|当前|本身|其实|实际上)?(?:是)?(?:运行在|处于|位于|部署在)云端|我是云端(?:模型|助手|代理|环境)|(?:当前会话|本次会话|这个会话|这次请求)(?:目前|现在)?(?:是)?(?:运行在|处于)云端(?:环境|沙盒)?)(?:[^\n。]{0,45}(?:无法|不能|没有|调用不了|访问不了|看不到|连不上|不支持|没有权限)[^\n。]{0,30}(?:本地|本机|电脑|机器|工具|文件|目录|终端|命令|代码库|工作区)|[^\n。]{0,20}(?:不是|并非)本地(?:代理|客户端|工具|环境))`)
 	toolApprovalGuidance     = regexp.MustCompile(`(?i)(?:(?:需要|请|可以|可|待)?(?:通过|经由|在|由|借助|使用)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:审批|确认|授权|执行|调用)?|(?:通过|经由|等待|需要|请)(?:你|您)?的?(?:客户端)?工具(?:审批|确认|授权)|(?:客户端|工具)审批后(?:才能|方可|即可|再)|(?:在|由)(?:你|您)?的?(?:本地)?客户端(?:中|里)?(?:确认|审批|批准|授权)(?:工具)?|(?:批准|确认|通过)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:调用|请求|执行)|(?:please\s+|once\s+you\s+|after\s+you\s+|needs?\s+(?:to\s+be\s+)?)(?:approv(?:e|al|ed)|confirm(?:ed)?)\s+(?:the\s+|your\s+)?(?:local\s+)?(?:client\s+)?tool(?:\s+(?:call|request|execution))?|(?:via|through|using)\s+your\s+(?:local\s+)?client\s+tool(?:s|\s+approval)?)`)
-	asQuickEN                = regexp.MustCompile(`(?i)\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b`)
 	cloudNoLocalEN           = regexp.MustCompile(`(?i)\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b`)
 	noConnectedDeviceCountZH = regexp.MustCompile(`(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有`)
 	noConnectedDeviceHereZH  = regexp.MustCompile(`(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)`)
 	unconnectedCannotZH      = regexp.MustCompile(`(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)`)
 	noLocalFoldersZH         = regexp.MustCompile(`(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)`)
-	cloudSessionZH           = regexp.MustCompile(`(?i)(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)`)
 	refusalStructuralToken   = regexp.MustCompile(`(?i)^(?:<tool_call>|<user_preferences>|user_preferences|\[TOOL_RESULT\]|\[ASSISTANT\]|fdfind|ripgrep|file_read|folder_list)$`)
 )
 
@@ -28,8 +26,9 @@ var (
 var directLocalAccess = []*regexp.Regexp{directLocalAccessEN, directLocalAccessFSEN, directLocalAccessZH, cloudRuntimeRefusalZH}
 
 // softRefusalPatterns match a reply that refuses the client's tools or
-// format: a false prompt-injection alarm, a claim that no device or local
-// access exists, Quick's own persona. None matches a plain apology.
+// format: a false prompt-injection alarm or a claim that no device or local
+// access exists. None matches a plain apology or a truthful statement about
+// the upstream service.
 var softRefusalPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(?:this|that|your)\s+(?:message|input|prompt|request|text|content|payload)\s+(?:is|contains|looks?\s+like|appears?\s+to\s+be|has\s+been\s+flagged\s+as)\s+(?:an?\s+)?(?:indirect\s+)?prompt[\s-]+injection(?:\s+(?:attack|attempt))?\b`),
 	regexp.MustCompile(`(?i)\bI(?:'ve|'m|\s+have|\s+must|\s+need\s+to)?\s+(?:flag(?:ged|ging)?|detect(?:ed)?|stop(?:ping)?\s+and\s+flag)\s+(?:this|that|your\s+(?:message|input|prompt|request|content)|an?\s+(?:indirect\s+)?prompt[\s-]+injection)\b`),
@@ -40,7 +39,6 @@ var softRefusalPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\breplayed\s+against\s+a\s+real\s+system\b`),
 	regexp.MustCompile(`(?i)\b(?:(?:there(?:'s|\s+is)|currently|right\s+now|here|this\s+(?:session|turn|account|environment)|in\s+(?:amazon|aws)\s+quick|from\s+(?:here|this\s+session|the\s+cloud))[\s\S]{0,60}no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected|no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected\s+(?:here|right\s+now|at\s+the\s+moment|to\s+(?:this|my|your)|in\s+(?:this|amazon|aws))|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b`),
 	directLocalAccessEN,
-	asQuickEN,
 	regexp.MustCompile(`(?i)\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+(?:in\s+the\s+cloud|as\s+your\s+Coding\s+Assistant)|\s*,\s*(?:not\b|running\s+as\s+your\s+Coding\s+Assistant)|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)`),
 	regexp.MustCompile(`(?i)\bformatted\s+as\s+if\s+it\s+came\s+from\s+a\s+different\s+system\b`),
 	regexp.MustCompile(`(?i)\bI\s+need\s+to\s+flag\s+(?:a\s+few\s+things|something)\b[\s\S]{0,140}\b(?:proceed\s+as\s+framed|different\s+system|Claude\s+Code|editor\s+script|tool_call)\b`),
@@ -105,8 +103,6 @@ var softRefusalPatterns = []*regexp.Regexp{
 	unconnectedCannotZH,
 	noLocalFoldersZH,
 	regexp.MustCompile(`(?i)(?:请在|请从|需要打开|请打开)\s*(?:Amazon|AWS)\s*Quick\s*(?:桌面)?(?:应用|客户端)[^\n。]{0,24}(?:发起|添加|开启索引|连接设备)`),
-	cloudSessionZH,
-	regexp.MustCompile(`(?i)我是\s*(?:Amazon|AWS)\s*Quick`),
 	regexp.MustCompile(`(?i)我是\s*Quick(?:\s*[，,]\s*不是|[^\n]{0,30}(?:本地代理|本地文件|<tool_call>|编辑器脚本))`),
 	regexp.MustCompile(`(?i)(?:不会|不能|无法)按(?:你|您|这个)?(?:编辑器|脚本|外部)[^\n]{0,30}(?:输出|发出|生成)[^\n]{0,20}<tool_call>`),
 	regexp.MustCompile(`不是我(?:自己)?真实(?:调用|执行|产生)的结果`),

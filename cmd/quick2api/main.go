@@ -309,6 +309,11 @@ func main() {
 	handler.SetLogBuffer(logBuf)
 	handler.SetResponseStoreDebug(cfg.Debug)
 	handler.SetConfigFile(path)
+	promptOverridesPath := filepath.Join(cfg.DataDir, "prompts.json")
+	if err := handler.EnablePromptStore(promptOverridesPath); err != nil {
+		log.Fatalf("[quick2api] %v", err)
+	}
+	log.Printf("[quick2api] prompt overrides: %s", promptOverridesPath)
 	// Read before any update renames the file: afterwards the operating system
 	// reports the new name for the old file.
 	if exe, err := update.ExecutablePath(); err != nil {

@@ -44,4 +44,14 @@ func TestEveryAccountCoolingStaysARateLimit(t *testing.T) {
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("got %d %s, want 429", w.Code, w.Body.String())
 	}
+	// The client must not learn the provider or the pool's cooldown state.
+	body := strings.ToLower(w.Body.String())
+	for _, word := range []string{"quick", "aws", "amazon", "cooldown", "account"} {
+		if strings.Contains(body, word) {
+			t.Fatalf("all-cooling-down response names %q: %s", word, w.Body.String())
+		}
+	}
+	if !strings.Contains(w.Body.String(), "(request id: ") {
+		t.Fatalf("all-cooling-down response lacks the request id: %s", w.Body.String())
+	}
 }

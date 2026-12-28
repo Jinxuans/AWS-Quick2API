@@ -618,6 +618,69 @@ function liveDetail(id, session) {
   return { sid, file: `2026-12-18/${sid}.jsonl`, req: id, session: { protocol: "openai", client: "claude-code/2.0" }, earlier_turns: 0, turns: [turn], events };
 }
 
+// Prompt inspector mock: the same shape as GET/PUT /admin/prompts.
+const promptItems = [
+  {
+    id: "client_presentation", category: "editable", max_len: 4000, customized: false, has_default_update: false,
+    text: "# Client interface\nThis conversation is displayed by a text/API client, not the desktop app UI. Use ordinary text or Markdown.\nReply language: reply in the language of the latest message the user wrote themselves.",
+    default: "# Client interface\nThis conversation is displayed by a text/API client, not the desktop app UI. Use ordinary text or Markdown.\nReply language: reply in the language of the latest message the user wrote themselves.",
+  },
+  {
+    id: "extra_note", category: "editable", max_len: 1000, customized: false, has_default_update: false,
+    text: "", default: "",
+  },
+  {
+    id: "staging_directive", category: "editable", max_len: 2000, customized: false, has_default_update: false,
+    text: "[Direct API Mode] Do NOT invoke any AWS Quick built-in tools. Acknowledge each incoming part briefly with 'OK' and wait for the final part.",
+    default: "[Direct API Mode] Do NOT invoke any AWS Quick built-in tools. Acknowledge each incoming part briefly with 'OK' and wait for the final part.",
+  },
+  {
+    id: "staging_fallback", category: "editable", max_len: 2000, customized: true, has_default_update: true,
+    text: "[Direct API Mode] Use the reference notes and context from earlier parts. Do NOT invoke any built-in AWS Quick workspace tools.",
+    default: "[Direct API Mode] Use the reference notes and context from earlier parts of this conversation. Do NOT invoke any built-in AWS Quick workspace, file, code, browser, memory, search, or connector tools.",
+  },
+  {
+    id: "staging_compact", category: "editable", max_len: 2000, customized: false, has_default_update: false,
+    text: "[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools.",
+    default: "[Direct API Mode] Use the reference notes and registered client tools from earlier parts of this conversation. Never invoke Quick's built-in workspace tools.",
+  },
+  {
+    id: "tool_routing", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "# Client tool routing\nThis request's client executes its own tools on device outpost-demo (device-demo). Use these registered tools for client actions and return their results to the user. Tool name mapping:\n- read_file: mcp__client_tools__device-demo__read_file (wire name mcp__client_tools__read_file)\n- bash: mcp__client_tools__device-demo__bash (wire name mcp__client_tools__bash)\n\nDescription of read_file (mcp__client_tools__device-demo__read_file), continued from its tool definition:\n<the rest of an over-long description>",
+    default: "",
+  },
+  {
+    id: "tool_choice", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "[Tool Choice = REQUIRED] You MUST call at least one of the declared caller tools in this turn.\n\n[Tool Choice = FORCED] You MUST call the declared tool named \"get_weather\" in this turn.",
+    default: "",
+  },
+  {
+    id: "output_format", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "[Output Format] Respond with a single valid JSON object only, with no surrounding markdown code fences or extra commentary.\n\n[Output Format] Respond with a single valid JSON value strictly conforming to this JSON Schema:\n{\"type\":\"object\"}",
+    default: "",
+  },
+  {
+    id: "staging_headers", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "Part 1 of 3 (reference notes). Please reply with 'OK' and wait for the next part.\n\n<reference notes body>\n\nPart 3 of 3 (final part). Please respond now based on all parts above.\n\n<final part body>",
+    default: "",
+  },
+  {
+    id: "reminder", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "[Client system note]\nA system or developer message that arrives in the middle of a conversation.",
+    default: "",
+  },
+  {
+    id: "placeholders", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "ImageEarlier: [image attached earlier in this conversation]\nContinue: Continue.\nUnreadableImage: [unreadable image omitted]\nNonTextToolOutput: [non-text tool output omitted]",
+    default: "",
+  },
+  {
+    id: "notes", category: "protocol", max_len: 0, customized: false, has_default_update: false,
+    text: "[client user update]\nPlease also check the tests.\n[/client user update]\n\n[Summary of the earlier conversation]\nSummary of the earlier conversation.",
+    default: "",
+  },
+].map((item) => ({ ...item, bytes: Buffer.byteLength(item.text) }));
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
@@ -762,6 +825,31 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { entries, latest_seq: logs.at(-1).seq, total_buffered: logs.length, tags });
   }
   if (p === "/admin/logs/clear") return json(res, 200, { status: "ok" });
+  if (p === "/admin/prompts") {
+    if (req.method === "PUT") {
+      const b = await readBody(req);
+      for (const [id, raw] of Object.entries(b.overrides || {})) {
+        const item = promptItems.find((x) => x.id === id);
+        if (!item || item.category !== "editable") return fail(res, 400, "invalid_request", "not an editable prompt: " + id);
+        const text = String(raw).trim();
+        if (text && text !== item.default) {
+          item.text = text;
+          item.customized = true;
+          item.has_default_update = false;
+        } else {
+          item.text = item.default;
+          item.customized = false;
+          item.has_default_update = false;
+        }
+        item.bytes = Buffer.byteLength(item.text);
+      }
+      for (const id of b.acknowledge || []) {
+        const item = promptItems.find((x) => x.id === id);
+        if (item) item.has_default_update = false;
+      }
+    }
+    return json(res, 200, { items: promptItems });
+  }
   if (p === "/admin/config") {
     if (req.method === "PUT") return json(res, 200, { status: "ok", applied: ["debug"], restart: [] });
     return json(res, 200, { path: "config.yaml", hash: "h1", fields: configFields, retired: [{ key: "warm_spare_sec", note: "备用连接总是开启，闲置 5 分钟关闭。" }], api_keys: { keys: keyList() }, admin_api_keys: { keys: [{ id: "a1", masked: "adm-…77cd" }] }, admin_password: {}, model_routes: modelRoutes });

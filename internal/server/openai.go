@@ -23,6 +23,7 @@ import (
 	"quick2api/internal/convlog"
 	"quick2api/internal/models"
 	"quick2api/internal/netproxy"
+	"quick2api/internal/promptstore"
 	"quick2api/internal/quick"
 	"quick2api/internal/replycache"
 	"quick2api/internal/reqhistory"
@@ -35,14 +36,15 @@ import (
 type Server struct {
 	// cfg is the running configuration; the console swaps it whole
 	// (config_admin.go), so a request reads one snapshot via conf().
-	cfg       atomic.Pointer[config.Config]
-	store     *auth.Store
-	manager   *quick.Manager
-	metrics   *telemetry.Metrics
-	health    *telemetry.HealthWindow // upstream health from recent requests
-	keys      *apikeys.Store          // inference key limits and usage
-	logs      *telemetry.LogBuffer
-	adminAuth *adminAuthManager
+	cfg         atomic.Pointer[config.Config]
+	store       *auth.Store
+	manager     *quick.Manager
+	metrics     *telemetry.Metrics
+	health      *telemetry.HealthWindow // upstream health from recent requests
+	keys        *apikeys.Store          // inference key limits and usage
+	promptStore *promptstore.Store
+	logs        *telemetry.LogBuffer
+	adminAuth   *adminAuthManager
 	// keyFails locks out addresses that keep presenting invalid /v1 keys.
 	keyFails  *keyAuthThrottle
 	webLogins *webLogins                    // console sign-ins (oauth_admin.go)
@@ -134,6 +136,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 		metrics:     telemetry.NewMetrics(),
 		health:      telemetry.NewHealthWindow(),
 		keys:        apikeys.NewMemory(),
+		promptStore: promptstore.NewMemory(),
 		logs:        telemetry.NewLogBuffer(1000),
 		adminAuth:   newAdminAuthManager(config.AdminUsername, adminPass),
 		keyFails:    newKeyAuthThrottle(),
@@ -241,6 +244,7 @@ func New(cfg config.Config, store *auth.Store, manager *quick.Manager) *Server {
 	s.mux.HandleFunc("/admin/config", s.withAdminAuth(s.handleAdminConfig))
 	s.mux.HandleFunc("/admin/config/reload", s.withAdminAuth(s.handleAdminConfigReload))
 	s.mux.HandleFunc("/admin/config/retired", s.withAdminAuth(s.handleAdminConfigRetired))
+	s.mux.HandleFunc("/admin/prompts", s.withAdminAuth(s.handleAdminPrompts))
 	s.mux.HandleFunc("/admin/config/keys", s.withAdminSession(s.handleAdminConfigKeys))
 	s.mux.HandleFunc("/admin/config/key-policy", s.withAdminSession(s.handleAdminKeyPolicy))
 	s.mux.HandleFunc("/admin/config/key-routing-options", s.withAdminSession(s.handleAdminKeyRoutingOptions))

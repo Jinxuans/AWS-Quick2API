@@ -120,8 +120,8 @@ func TestBuildHistoryUsesStructuredBlocks(t *testing.T) {
 		t.Fatalf("unexpected tool_result block: %+v", result)
 	}
 	reminder := converted.Messages[2]
-	if reminder.Role != "user" || len(reminder.Blocks) != 3 || !strings.Contains(reminder.Blocks[1].Text, "<system-reminder>") {
-		t.Fatalf("mid-conversation system message must become a reminder: %+v", reminder)
+	if reminder.Role != "user" || len(reminder.Blocks) != 3 || !strings.Contains(reminder.Blocks[1].Text, "[Client system note]") {
+		t.Fatalf("mid-conversation system message must become a client system note: %+v", reminder)
 	}
 }
 

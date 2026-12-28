@@ -26,6 +26,7 @@ const TITLES: Record<string, string> = {
   "/usage": t("用量统计"),
   "/logs": t("运行日志"),
   "/playground": t("调试"),
+  "/prompts": t("提示词"),
   "/settings": t("设置"),
 };
 
@@ -86,6 +87,7 @@ export function Layout() {
     { to: "/usage", label: t("用量统计"), icon: "chart" },
     { to: "/logs", label: t("运行日志"), icon: "terminal" },
     { to: "/playground", label: t("调试"), icon: "flask" },
+    { to: "/prompts", label: t("提示词"), icon: "message" },
     { to: "/settings", label: t("设置"), icon: "sliders" },
   ];
 

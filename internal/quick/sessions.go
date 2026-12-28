@@ -1383,9 +1383,12 @@ type promptSet struct {
 }
 
 func (c *conversation) promptSet(req TurnRequest) promptSet {
-	presentation := prompts.ClientPresentation
-	if req.ClaudeIdentity {
-		presentation += prompts.ClaudeIdentity
+	active := prompts.Current()
+	presentation := active.ClientPresentation
+	if active.ExtraNote != "" {
+		// The optional note sits after the gateway's own blocks and before the
+		// client's system text, so it reads as a gateway instruction too.
+		presentation += "\n" + active.ExtraNote + "\n"
 	}
 	custom := presentation + req.System
 	if req.Directive != "" {
@@ -1396,7 +1399,7 @@ func (c *conversation) promptSet(req TurnRequest) promptSet {
 	if routing := c.registry.routingInstructions(c.outpost, c.deviceName); routing != "" {
 		custom += routing
 	}
-	compact := presentation + prompts.StagingCompact
+	compact := presentation + active.StagingCompact
 	return promptSet{custom: strings.TrimSpace(custom), compact: compact}
 }
 

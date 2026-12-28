@@ -829,9 +829,9 @@ func TestAnthropicSystemTurnsFoldIntoUserTurns(t *testing.T) {
 	}
 	want := []string{
 		"result:t1",
-		"<system-reminder>\nnote\n</system-reminder>",
+		"[Client system note]\nnote",
 		"go on[document: spec]\nbe exact",
-		"<system-reminder>\nafter\n</system-reminder>",
+		"[Client system note]\nafter",
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("unexpected folded user turn:\n got %q\nwant %q", got, want)

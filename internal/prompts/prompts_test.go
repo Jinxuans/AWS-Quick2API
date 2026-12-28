@@ -123,12 +123,15 @@ func TestPromptsImportsNothingFromTheModule(t *testing.T) {
 	}
 }
 
-// A system or developer message in the middle of a conversation is wrapped in
-// the tags a client's own reminders use, which is how the side-channel check
-// recognises them.
-func TestReminderUsesTheDelimitersTheServerMatches(t *testing.T) {
+// A system or developer message in the middle of a conversation is marked
+// with a plain label; the gateway must never write the client's
+// <system-reminder> tags into what the model reads.
+func TestReminderUsesAPlainLabelNotTheClientTag(t *testing.T) {
 	got := Reminder("be brief")
-	if !strings.HasPrefix(got, ReminderOpen+"\n") || !strings.HasSuffix(got, "\n"+ReminderClose) || !strings.Contains(got, "be brief") {
+	if strings.Contains(got, ReminderOpen) || strings.Contains(got, ReminderClose) {
+		t.Fatalf("Reminder = %q writes the client's reminder tags", got)
+	}
+	if !strings.HasPrefix(got, "[Client system note]\n") || !strings.Contains(got, "be brief") {
 		t.Fatalf("Reminder = %q", got)
 	}
 }

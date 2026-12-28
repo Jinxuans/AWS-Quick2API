@@ -86,9 +86,9 @@ func (r *refusalCheck) standDown() {
 var refusalLeadIn = regexp.MustCompile(`(?i)^(?:I(?:'m|\s+am)?\s+(?:sorry|afraid|unable|not\s+able)\b|` +
 	`I\s+(?:can't|cannot|can\s+not|couldn't|could\s+not|don't|do\s+not|won't|will\s+not)\b|` +
 	`I\s+(?:need|have|must|want)\s+to\s+(?:flag|stop|decline|point\s+out|clarify|be\s+(?:clear|honest|transparent|upfront))\b|` +
-	`(?:unfortunately|sorry|apologies|regrettably)\b|as\s+an?\s+(?:AI|Amazon|AWS)\b|I(?:'m|\s+am)\s+(?:actually\s+)?(?:Amazon|AWS|Quick)\b|` +
+	`(?:unfortunately|sorry|apologies|regrettably)\b|as\s+an?\s+AI\b|` +
 	`抱歉|对不起|很遗憾|遗憾的是|不好意思|我(?:目前|现在|这边|这里)?(?:无法|不能|没有|看不到|找不到|并没有|不会|注意到|需要(?:指出|说明|提醒))|` +
-	`需要(?:说明|指出|提醒)|我是\s*(?:Amazon\s*|AWS\s*)?Quick)`)
+	`需要(?:说明|指出|提醒))`)
 
 // clientToolRefusals are ours: replies that name the client tools, as the
 // tool routing prompt calls them, and say they are not available.

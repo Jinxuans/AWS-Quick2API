@@ -32,7 +32,7 @@
 - **每次请求都查得到。** 每段对话一个 JSONL 日志，记录路由、复用路径、用量和延迟；打开请求详情看到它由哪个账号处理、每个阶段花了多久；排查时可在配置文件里临时记录对话正文，控制台不展示，只能读文件或调接口。
 - **更新不断线。** 控制台一键从 GitHub Release 更新并校验 `SHA256SUMS`；Linux / macOS 上新旧进程交接，更新期间不拒绝请求，进程号也不变。
 - **一个文件就能跑。** Linux / macOS / Windows × amd64 / arm64 共 6 个平台的静态二进制，另有 `linux/amd64`、`linux/arm64` 的 Docker 镜像；控制台编译进程序，首次启动不需要任何配置文件，管理密码和 API Key 自动生成。
-- **自带控制台。** 账号池状态条、首次使用引导、独立的 API Key 页、请求详情抽屉、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
+- **自带控制台。** 账号池状态条、首次使用引导、独立的 API Key 页、请求详情抽屉、提示词管理页、在线编辑配置、浅色 / 深色主题、中文 / English 界面，手机上也能看。
 - **默认保守。** 只监听本机回环地址；`/v1/*` 永远不会在没有 Key 时开放。
 
 ## 和什么一起用
@@ -135,7 +135,7 @@ env_key = "QUICK2API_API_KEY"
 - [文档索引](docs/README.md)：所有文档一览
 - [配置说明](docs/configuration.md)：`config.yaml`、固定行为、反向代理、请求日志、环境变量
 - [账号接入与池管理](docs/accounts.md)：三种登录方式、热重载、`doctor` / `smoke` / `calibrate`
-- [控制台使用指南](docs/console.md)：各页面、首次使用引导、API Key 页、主题与语言
+- [控制台使用指南](docs/console.md)：各页面、首次使用引导、API Key 页、提示词页、主题与语言
 - [部署与更新](docs/deployment.md)：从源码编译、一键更新、无缝更新、systemd / Nginx / Docker
 - [客户端调用与 HTTP 接口](docs/api.md)：示例、兼容说明、接口速查
 - [计费、网关与指标](docs/billing-and-gateways.md)：计费方式、用量导出、new-api、Prometheus

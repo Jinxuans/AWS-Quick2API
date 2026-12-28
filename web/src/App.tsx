@@ -14,6 +14,7 @@ import { t } from "./i18n";
 const Keys = lazy(() => import("./pages/Keys").then((m) => ({ default: m.Keys })));
 const Usage = lazy(() => import("./pages/Usage").then((m) => ({ default: m.Usage })));
 const Playground = lazy(() => import("./pages/Playground").then((m) => ({ default: m.Playground })));
+const Prompts = lazy(() => import("./pages/Prompts").then((m) => ({ default: m.Prompts })));
 const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
 
 /** One route: a render failure or a failed chunk load stays inside the page, the shell stays up. */
@@ -40,6 +41,7 @@ export function App() {
           <Route path="usage" element={<Page title={t("用量统计")}><Usage /></Page>} />
           <Route path="logs" element={<ErrorBoundary title={t("运行日志")}><Logs /></ErrorBoundary>} />
           <Route path="playground" element={<Page title={t("调试")}><Playground /></Page>} />
+          <Route path="prompts" element={<Page title={t("提示词")}><Prompts /></Page>} />
           <Route path="settings" element={<Page title={t("设置")}><Settings /></Page>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>

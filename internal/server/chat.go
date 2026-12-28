@@ -195,7 +195,6 @@ func (s *Server) turnWithRefresh(ctx context.Context, acct auth.Account, target 
 			UserTimezone:    s.conf().UserTimezone,
 			System:          request.System,
 			Directive:       request.Directive,
-			ClaudeIdentity:  true,
 			RedactIdentity:  true,
 			RetryRefusal:    retryRefusal,
 			NoSticky:        noSticky,
