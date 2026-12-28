@@ -1032,9 +1032,9 @@ func (r *responsesStreamSink) Text(delta string) {
 
 // Thinking streams reasoning as a summary_text part: Quick's thinking is
 // plain text, which is what Codex renders from reasoning summaries.
-func (r *responsesStreamSink) Thinking(delta string) {
+func (r *responsesStreamSink) Thinking(delta string) bool {
 	if !r.reasoning {
-		return
+		return false
 	}
 	r.ensure()
 	r.closeMessage()
@@ -1056,6 +1056,7 @@ func (r *responsesStreamSink) Thinking(delta string) {
 	r.emit("response.reasoning_summary_text.delta", map[string]any{
 		"item_id": r.thinkID, "output_index": r.thinkAt, "summary_index": 0, "delta": delta,
 	})
+	return true
 }
 
 func (r *responsesStreamSink) closeReasoning() {
@@ -1242,10 +1243,12 @@ func (r *responsesJSONSink) Usage(usage *quick.TurnUsage) {
 	}
 }
 
-func (r *responsesJSONSink) Thinking(delta string) {
-	if r.reasoning {
-		r.parts.text("thinking", delta)
+func (r *responsesJSONSink) Thinking(delta string) bool {
+	if !r.reasoning {
+		return false
 	}
+	r.parts.text("thinking", delta)
+	return true
 }
 
 func (r *responsesJSONSink) Tool(tool *quick.ToolUse) {

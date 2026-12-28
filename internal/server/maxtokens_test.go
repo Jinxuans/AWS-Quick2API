@@ -170,9 +170,9 @@ func waitStopped(t *testing.T, stub *gatewayStub) {
 }
 
 // Every protocol cuts a reply where its text reaches the request's limit,
-// asks Quick to stop as for a stop sequence, says the
-// limit ended it, and reports what Quick reported plus the estimate of the cut
-// call's output (here 12 bytes received, 3 tokens).
+// asks Quick to stop as for a stop sequence, says the limit ended it, and
+// reports what Quick reported plus the estimate of the cut call's delivered
+// output (here 8 bytes, 2 tokens).
 func TestMaxTokensCutsTheReplyInEveryProtocol(t *testing.T) {
 	count := `"messages":[{"role":"user","content":"count"}]`
 	for _, c := range []struct {
@@ -194,8 +194,8 @@ func TestMaxTokensCutsTheReplyInEveryProtocol(t *testing.T) {
 				t.Fatalf("%d %s", response.Code, response.Body.String())
 			}
 			text, finish, output := replyEnd(t, c.path, c.stream, response.Body.String())
-			if text != "1, 2, 3," || finish != c.finish || !c.stream && output != float64(estimateOutputTokens(12)) {
-				t.Fatalf("text %q, finish %q, output %v: want the text cut at 2 tokens, %q and 3 output tokens", text, finish, output, c.finish)
+			if text != "1, 2, 3," || finish != c.finish || !c.stream && output != float64(estimateOutputTokens(len("1, 2, 3,"))) {
+				t.Fatalf("text %q, finish %q, output %v: want the text cut at 2 tokens, %q and 2 output tokens", text, finish, output, c.finish)
 			}
 			waitStopped(t, stub)
 		})

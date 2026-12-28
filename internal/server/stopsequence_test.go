@@ -59,8 +59,9 @@ func TestMessagesJSONStopSequenceReportsSequenceAndUsage(t *testing.T) {
 
 // A reply cut before Quick reported any usage, at a stop sequence or at the
 // request's output limit, bills its prompt too, estimated the way
-// count_tokens estimates it, next to the output estimated from the text
-// received: neither half of a cut reply is free.
+// count_tokens estimates it, next to the output estimated from the text that
+// reached the client: neither half of a cut reply is free, but text the
+// gateway cut or held back is not billed.
 func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
 	request := chat.Request{System: "You count.", Messages: []chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "Count to six, please."}}}}}
 	input := estimateRequestTokens(request)
@@ -69,10 +70,10 @@ func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
 		stops     []string
 		maxTokens int
 		finish    string
-		received  string // the reply text read before the cut
+		delivered string // the reply text that reached the client before the cut
 	}{
-		{"stop sequence", []string{"5"}, 0, "stop_sequence", "1, 2, 3, 4, 5, 6"},
-		{"max_tokens", nil, 2, "length", "1, 2, 3, 4, "},
+		{"stop sequence", []string{"5"}, 0, "stop_sequence", "1, 2, 3, 4, "},
+		{"max_tokens", nil, 2, "length", "1, 2, 3,"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := newTestServer(t)
@@ -81,12 +82,15 @@ func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
 			w := httptest.NewRecorder()
 			dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_4", auth.Account{ID: "t1"}, request, c.stops, c.maxTokens, stopSequenceEvents(), false, false, false, false,
 				newMessagesJSONSink(w, "msg_4", "quick-fast", false), nil, nil)
-			output := estimateOutputTokens(len(c.received))
+			output := estimateOutputTokens(len(c.delivered))
 			want := quick.TurnUsage{InputTokens: input, OutputTokens: output, TotalTokens: input + output}
 			if dir.finish != c.finish || dir.usage == nil || *dir.usage != want {
 				t.Fatalf("usage = %+v (finish %q), want %+v (finish %q)", dir.usage, dir.finish, want, c.finish)
 			}
 			var body struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
 				Usage struct {
 					InputTokens  int `json:"input_tokens"`
 					OutputTokens int `json:"output_tokens"`
@@ -94,6 +98,9 @@ func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
+			}
+			if len(body.Content) != 1 || body.Content[0].Text != c.delivered {
+				t.Fatalf("client content = %q, want the delivered prefix %q: %s", body.Content, c.delivered, w.Body.String())
 			}
 			if body.Usage.InputTokens != input || body.Usage.OutputTokens != output {
 				t.Fatalf("the client was told %+v, want input %d and output %d: %s", body.Usage, input, output, w.Body.String())
@@ -104,7 +111,7 @@ func TestCutReplyWithoutReportedUsageBillsTheEstimatedPrompt(t *testing.T) {
 
 // Quick reported a model call before the one the stop sequence cut short (it
 // ran one of its own tools in between): that usage stays, and only the cut
-// call's output is estimated, from the text since the last report.
+// call's delivered output is estimated, from the text since the last report.
 func TestStopSequenceAddsAnEstimateToReportedUsage(t *testing.T) {
 	srv := newTestServer(t)
 	_, cancel := context.WithCancel(context.Background())
@@ -117,10 +124,44 @@ func TestStopSequenceAddsAnEstimateToReportedUsage(t *testing.T) {
 	w := httptest.NewRecorder()
 	dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_3", auth.Account{ID: "t1"}, chat.Request{}, []string{"5"}, 0, events, false, false, false, false,
 		newMessagesJSONSink(w, "msg_3", "quick-fast", false), nil, nil)
-	estimate := estimateOutputTokens(len("1, 2, 3, 4, 5, 6"))
+	estimate := estimateOutputTokens(len("1, 2, 3, 4, "))
 	want := quick.TurnUsage{InputTokens: 2, CacheReadTokens: 100, CacheWriteTokens: 40, OutputTokens: 3 + estimate, TotalTokens: 145 + estimate}
 	if dir.finish != "stop_sequence" || dir.usage == nil || *dir.usage != want {
 		t.Fatalf("usage = %+v (finish %q), want %+v", dir.usage, dir.finish, want)
+	}
+}
+
+// Reasoning a protocol sink drops (the client did not ask for thinking) is not
+// delivered and is not billed by a cut reply's output estimate; when the sink
+// renders it, it is.
+func TestCutReplyDoesNotBillDroppedThinking(t *testing.T) {
+	request := chat.Request{System: "You count.", Messages: []chat.Message{{Role: "user", Blocks: []chat.Block{{Type: "text", Text: "Count to six, please."}}}}}
+	const thinking = "internal reasoning the client did not ask to see"
+	const delivered = "1, 2, 3, 4, "
+	for _, tc := range []struct {
+		name     string
+		thinking bool
+		want     int
+	}{
+		{"thinking dropped", false, estimateOutputTokens(len(delivered))},
+		{"thinking delivered", true, estimateOutputTokens(len(thinking) + len(delivered))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			_, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			events := make(chan quick.StreamEvent, 4)
+			events <- quick.StreamEvent{Kind: "thinking_delta", Text: thinking}
+			events <- quick.StreamEvent{Kind: "text_delta", Text: delivered}
+			events <- quick.StreamEvent{Kind: "text_delta", Text: "5, 6"}
+			close(events)
+			w := httptest.NewRecorder()
+			dir := srv.pumpTurn(context.Background(), cancel, "anthropic", "msg_think", auth.Account{ID: "t1"}, request, []string{"5"}, 0, events, false, false, false, false,
+				newMessagesJSONSink(w, "msg_think", "quick-fast", tc.thinking), nil, nil)
+			if dir.finish != "stop_sequence" || dir.usage == nil || dir.usage.OutputTokens != tc.want {
+				t.Fatalf("usage = %+v (finish %q), want output %d", dir.usage, dir.finish, tc.want)
+			}
+		})
 	}
 }
 

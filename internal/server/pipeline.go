@@ -25,7 +25,10 @@ type turnSink interface {
 	// Emitted reports that reply content reached the client.
 	Emitted() bool
 	Text(delta string)
-	Thinking(delta string)
+	// Thinking renders reasoning to the client and reports whether it did:
+	// a sink whose protocol did not ask for reasoning drops it, and the
+	// dropped text is not billed.
+	Thinking(delta string) bool
 	Tool(tool *quick.ToolUse)
 	Usage(usage *quick.TurnUsage)
 	KeepAlive()
@@ -53,7 +56,7 @@ func estimateOutputTokens(bytes int) int {
 
 // withUnreportedOutput bills output that reached the client but that Quick's
 // last usage report does not cover: what it reported plus an estimate of the
-// bytes since.
+// delivered bytes since.
 func withUnreportedOutput(lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
 	if unreported <= 0 {
 		return lastUsage
@@ -71,9 +74,9 @@ func withUnreportedOutput(lastUsage *quick.TurnUsage, unreported int) *quick.Tur
 // stoppedUsage is what a reply stopped before Quick reported all of its usage
 // is billed: one cut at a stop sequence or at the request's output limit, or
 // one the client left. What Quick reported stays, plus an estimate of the
-// reply text it did not cover. When it reported nothing at all the prompt is
-// estimated too: the input was sent and part of the reply reached the client,
-// so neither is free.
+// reply text that reached the client since; text the gateway cut, held back
+// or dropped is not billed. When it reported nothing at all the prompt is
+// estimated too: the input was sent, so it is not free.
 func stoppedUsage(request chat.Request, lastUsage *quick.TurnUsage, unreported int) *quick.TurnUsage {
 	if lastUsage != nil {
 		return withUnreportedOutput(lastUsage, unreported)
@@ -168,9 +171,11 @@ func (s *Server) pumpTurn(
 	hitStop := false
 	hitLimit := false
 	reason := "stop"
-	// unreported counts the bytes of reply text and reasoning received
-	// since Quick last reported usage: the output of a model call it has
-	// not reported yet.
+	// unreported counts the bytes of reply text and reasoning delivered to
+	// the client since Quick last reported usage: the output of a model call
+	// it has not reported yet. Text the gateway truncates or holds back
+	// (output limit, stop sequence) and reasoning a sink drops are not
+	// delivered, so they are not counted or billed.
 	unreported := 0
 	var firstOut, firstText time.Time
 	output := func() {
@@ -201,13 +206,13 @@ func (s *Server) pumpTurn(
 			rl.observe(event)
 			switch event.Kind {
 			case "thinking_delta":
-				unreported += len(event.Text)
 				if event.Text != "" {
 					output()
-					sink.Thinking(event.Text)
+					if sink.Thinking(event.Text) {
+						unreported += len(event.Text)
+					}
 				}
 			case "text_delta":
-				unreported += len(event.Text)
 				if firstText.IsZero() && event.Text != "" {
 					firstText = time.Now()
 				}
@@ -222,6 +227,7 @@ func (s *Server) pumpTurn(
 					output()
 					textOut = true
 					sink.Text(safe)
+					unreported += len(safe)
 				}
 				if hit {
 					hitStop = true
@@ -369,6 +375,7 @@ finalize:
 	if tail := filter.Flush(); tail != "" && !hitStop {
 		output()
 		sink.Text(tail)
+		unreported += len(tail)
 	}
 	cut := hitStop || hitLimit
 	if cut {
@@ -377,10 +384,11 @@ finalize:
 			reason = "length"
 		}
 		// The turn was cancelled before Quick reported the usage of the
-		// model call the stop cut short: without an estimate its output, and
-		// its prompt when Quick reported nothing at all, would count as zero
-		// tokens in the response, the request log and the key's charge. What
-		// Quick did report, a staged prompt's parts included, stays.
+		// model call the stop cut short: without an estimate the output that
+		// reached the client, and the prompt when Quick reported nothing at
+		// all, would count as zero tokens in the response, the request log
+		// and the key's charge. What Quick did report, a staged prompt's
+		// parts included, stays.
 		if unreported > 0 {
 			lastUsage = stoppedUsage(request, lastUsage, unreported)
 			sink.Usage(bill.usage(lastUsage))

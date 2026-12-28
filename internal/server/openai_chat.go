@@ -240,8 +240,9 @@ func (c *chatStreamSink) Text(delta string) {
 	c.chunk(map[string]any{"content": delta}, nil, nil)
 }
 
-func (c *chatStreamSink) Thinking(delta string) {
+func (c *chatStreamSink) Thinking(delta string) bool {
 	c.chunk(map[string]any{"reasoning_content": delta}, nil, nil)
+	return true
 }
 
 func (c *chatStreamSink) Tool(tool *quick.ToolUse) {
@@ -310,8 +311,11 @@ func newChatJSONSink(w http.ResponseWriter, id string, created int64, model stri
 
 func (c *chatJSONSink) Emitted() bool { return false }
 
-func (c *chatJSONSink) Text(delta string)     { c.text.WriteString(delta) }
-func (c *chatJSONSink) Thinking(delta string) { c.think.WriteString(delta) }
+func (c *chatJSONSink) Text(delta string) { c.text.WriteString(delta) }
+func (c *chatJSONSink) Thinking(delta string) bool {
+	c.think.WriteString(delta)
+	return true
+}
 func (c *chatJSONSink) Tool(tool *quick.ToolUse) {
 	if tool != nil {
 		c.tools = append(c.tools, *tool)

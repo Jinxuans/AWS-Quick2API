@@ -214,6 +214,7 @@ func TestStopSequenceKeepsStagedUsage(t *testing.T) {
 	stub := newGatewayStub(t)
 	srv := newGatewayServer(t, stub.srv.URL)
 	const reply = "1, 2, 3, 4, 5, 6"
+	const delivered = "1, 2, 3, 4, "
 	parts := 0
 	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
 		if payload["custom_prompt"] != prompts.StagingDirective {
@@ -240,7 +241,7 @@ func TestStopSequenceKeepsStagedUsage(t *testing.T) {
 		t.Fatalf("expected a staged prompt ended by the stop sequence: parts=%d %s", n, response.Body.String())
 	}
 	got := clientUsage(t, "anthropic", false, response.Body.String())
-	if want := [4]int{2 * n, 100 * n * (n + 1) / 2, 40 * n, 3*n + estimateOutputTokens(len(reply))}; got != want {
+	if want := [4]int{2 * n, 100 * n * (n + 1) / 2, 40 * n, 3*n + estimateOutputTokens(len(delivered))}; got != want {
 		t.Fatalf("usage (input, cache read, cache write, output) = %v, want %v", got, want)
 	}
 }

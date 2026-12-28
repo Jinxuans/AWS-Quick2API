@@ -882,9 +882,9 @@ func (m *messagesStreamSink) Text(delta string) {
 	})
 }
 
-func (m *messagesStreamSink) Thinking(delta string) {
+func (m *messagesStreamSink) Thinking(delta string) bool {
 	if !m.thinking {
-		return
+		return false
 	}
 	m.startMessage()
 	m.closeText()
@@ -896,9 +896,11 @@ func (m *messagesStreamSink) Thinking(delta string) {
 		})
 	}
 	m.out.event("content_block_delta", map[string]any{
-		"type": "content_block_delta", "index": m.index,
+		"type":  "content_block_delta",
+		"index": m.index,
 		"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
 	})
+	return true
 }
 
 // closeThinking ends the open thinking block. Anthropic delivers a block's
@@ -1004,10 +1006,12 @@ func (m *messagesJSONSink) Usage(usage *quick.TurnUsage) {
 
 func (m *messagesJSONSink) StopSequence(sequence string) { m.stopSequence = sequence }
 
-func (m *messagesJSONSink) Thinking(delta string) {
-	if m.thinking {
-		m.parts.text("thinking", delta)
+func (m *messagesJSONSink) Thinking(delta string) bool {
+	if !m.thinking {
+		return false
 	}
+	m.parts.text("thinking", delta)
+	return true
 }
 
 func (m *messagesJSONSink) Tool(tool *quick.ToolUse) {
