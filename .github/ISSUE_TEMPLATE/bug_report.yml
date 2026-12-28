@@ -1,0 +1,114 @@
+name: Bug 报告
+description: 报告一个可复现的问题或线上异常
+title: "[Bug] "
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简要说明发生了什么。
+      placeholder: 例如：长输出请求在流式中途返回 502 upstream_error。
+    validations:
+      required: true
+
+  - type: input
+    id: occurred_at
+    attributes:
+      label: 发生时间与时区
+      description: 最好精确到分钟，并注明时区。
+      placeholder: "2026-12-23 23:18:16 UTC+8"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 线上版本
+      description: 版本号或 commit；可在管理台关于页、`quick2api -version` 或镜像标签中查看。
+      placeholder: "v1.12.7 / dca3ba3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式
+      options:
+        - Docker
+        - systemd
+        - 二进制直接运行
+        - 其他
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: 涉及接口或页面
+      options:
+        - /v1/chat/completions
+        - /v1/messages
+        - /v1/responses
+        - 管理台 /admin
+        - 账号登录/导入
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: 涉及模型
+      description: 请求的模型或实际 served 模型（如已知）。
+      placeholder: "quick-fast → claude-haiku-5-5"
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 尽可能给出最小请求、配置或操作步骤；线上偶发问题请说明触发频率。
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      placeholder: 例如：请求正常结束并返回 finish_reason=length。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 包括错误码、报错文本、请求 ID 或管理台记录时间范围。
+      placeholder: |
+        错误码：
+        请求 ID：
+        时间范围：
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志、请求记录或截图
+      description: 请先脱敏 API key、账号、cookie、密码和敏感内容。
+      render: text
+      placeholder: 粘贴管理台日志、请求详情或相关配置片段。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 已搜索现有 issue，未发现重复问题。
+          required: true
+        - label: 日志与配置中的密钥、账号等敏感信息已脱敏。
+          required: true
