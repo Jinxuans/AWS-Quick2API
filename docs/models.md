@@ -52,9 +52,11 @@
 
 | 模型 ID | 上游 `agent_mode` | `thinking_effort` 上限（默认 `off`） | 上下文窗口 | 最大输出 |
 | :--- | :--- | :--- | :---: | :---: |
-| `quick-fast` | `fast` | `high` | 900,000 | 64,000 |
-| `quick-balanced` | `balanced` | `high` | 900,000 | 64,000 |
-| `quick-smart` | `smart` | `max` | 900,000 | 64,000 |
+| `quick-fast` | `fast` | `high` | 900,000 | 60,000 |
+| `quick-balanced` | `balanced` | `high` | 900,000 | 60,000 |
+| `quick-smart` | `smart` | `max` | 900,000 | 60,000 |
+
+网关对外报告并执行的最大输出是 60,000：Quick 在单轮输出达到 64,000 token 时会用 `turn_fatal` 错误结束而不是正常按 `max_tokens` 停止，60,000 留出估算余量；真的撞到 64,000 时网关也按到达上限结束（`length`），不报 502。
 
 三个档位都支持图像、工具调用和思考。`/v1/models` 的每一项用 `max_reasoning_effort` 标出这个上限，超过的 `reasoning_effort` 按上限运行。
 

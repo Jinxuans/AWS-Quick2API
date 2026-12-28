@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"quick2api/internal/models"
 )
 
 // Every CJK rune is a token of its own, punctuation and full-width forms
@@ -271,5 +273,101 @@ func TestMaxTokensNeverCutsAToolCall(t *testing.T) {
 	defer stub.mu.Unlock()
 	if stub.stops != 0 {
 		t.Fatal("a reply that ended with its tool call was stopped")
+	}
+}
+
+// Every request's output limit is clamped below Quick's own output ceiling,
+// including one that set none: Quick fails a turn at its ceiling instead of
+// ending it with a length stop.
+func TestEffectiveOutputLimitClampsBelowQuickCeiling(t *testing.T) {
+	for _, c := range []struct {
+		in, want int
+	}{
+		{0, models.SafeMaxOutputTokens},
+		{2, 2},
+		{models.SafeMaxOutputTokens, models.SafeMaxOutputTokens},
+		{models.SafeMaxOutputTokens + 1, models.SafeMaxOutputTokens},
+		{models.MaxOutputTokens, models.SafeMaxOutputTokens},
+		{200000, models.SafeMaxOutputTokens},
+	} {
+		if got := effectiveOutputLimit(c.in); got != c.want {
+			t.Errorf("effectiveOutputLimit(%d)=%d, want %d", c.in, got, c.want)
+		}
+	}
+}
+
+// Reasoning counts toward the request's output limit, as it does in Quick's
+// output budget: a reply is cut in its thinking block once the limit is
+// reached, and no later text is sent.
+func TestMaxTokensCountsThinking(t *testing.T) {
+	stub := newGatewayStub(t)
+	srv := newGatewayServer(t, stub.srv.URL)
+	stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+		gatewayFrame(ws, "thinking_delta", map[string]any{"delta": "你好吗？"})
+		gatewayFrame(ws, "thinking_delta", map[string]any{"delta": "我很好"})
+		gatewayFrame(ws, "text_delta", map[string]any{"delta": "answer"})
+	}
+	response := postJSONTo(t, srv, "/v1/chat/completions", `{"model":"quick-fast","max_tokens":3,"messages":[{"role":"user","content":"hi"}]}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("%d %s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || len(body.Choices) != 1 {
+		t.Fatalf("%v: %s", err, response.Body.String())
+	}
+	choice := body.Choices[0]
+	if choice.FinishReason != "length" || choice.Message.ReasoningContent != "你好吗" || choice.Message.Content != "" {
+		t.Fatalf("thinking must be cut at the limit: %s", response.Body.String())
+	}
+	waitStopped(t, stub)
+}
+
+// Quick fails a turn whose output reached its ceiling with a turn_fatal
+// error frame after reporting the usage. The reply already reached the
+// client, so it ends as a length cut in every protocol instead of a 502.
+func TestUpstreamOutputCeilingEndsAsLength(t *testing.T) {
+	count := `"messages":[{"role":"user","content":"count"}]`
+	for _, c := range []struct {
+		name, path, body string
+		stream           bool
+		finish           string
+	}{
+		{"chat", "/v1/chat/completions", `{"model":"quick-fast",` + count + `}`, false, "length"},
+		{"chat stream", "/v1/chat/completions", `{"model":"quick-fast","stream":true,` + count + `}`, true, "length"},
+		{"messages", "/v1/messages", `{"model":"quick-fast","max_tokens":100,` + count + `}`, false, "max_tokens"},
+		{"messages stream", "/v1/messages", `{"model":"quick-fast","max_tokens":100,"stream":true,` + count + `}`, true, "max_tokens"},
+		{"responses", "/v1/responses", `{"model":"quick-fast","input":"count"}`, false, "incomplete:max_output_tokens"},
+		{"responses stream", "/v1/responses", `{"model":"quick-fast","stream":true,"input":"count"}`, true, "incomplete:max_output_tokens"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stub := newGatewayStub(t)
+			srv := newGatewayServer(t, stub.srv.URL)
+			stub.onUser = func(ws *websocket.Conn, payload map[string]any) {
+				gatewayFrame(ws, "text_delta", map[string]any{"delta": "partial answer"})
+				gatewayFrame(ws, "turn_usage", map[string]any{"input_tokens": 10, "output_tokens": models.MaxOutputTokens})
+				_ = emitGatewayFrame(ws, map[string]any{"type": "error", "payload": map[string]any{
+					"error": "Something went wrong — please try again.", "turn_fatal": true,
+				}})
+			}
+			response := postJSONTo(t, srv, c.path, c.body)
+			if response.Code != http.StatusOK {
+				t.Fatalf("%d %s", response.Code, response.Body.String())
+			}
+			text, finish, output := replyEnd(t, c.path, c.stream, response.Body.String())
+			if text != "partial answer" || finish != c.finish {
+				t.Fatalf("text %q, finish %q: want %q and %q", text, finish, "partial answer", c.finish)
+			}
+			if !c.stream && output != float64(models.MaxOutputTokens) {
+				t.Fatalf("output %v: want the usage Quick reported (%d)", output, models.MaxOutputTokens)
+			}
+		})
 	}
 }

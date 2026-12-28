@@ -27,6 +27,9 @@ type UpstreamError struct {
 	Retryable bool
 	// FailedFrame names the client frame Quick rejected, when it says so.
 	FailedFrame string
+	// TurnFatal marks a frame Quick sent with turn_fatal=true: the cloud
+	// turn failed and its conversation cannot continue.
+	TurnFatal bool
 	// Raw is the frame Quick sent, cut to maxRawError bytes, for the
 	// conversation log's diagnostics.
 	Raw string
@@ -169,6 +172,7 @@ func errorEvent(err error) StreamEvent {
 			ErrorMsg:    upstream.Msg,
 			Retryable:   upstream.Retryable,
 			FailedFrame: upstream.FailedFrame,
+			TurnFatal:   upstream.TurnFatal,
 		}
 	case errors.As(err, &authErr):
 		return StreamEvent{Kind: "error", ErrorCode: "auth_error", ErrorMsg: err.Error()}
@@ -220,6 +224,10 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 	if !hasRetryable {
 		retryableValue, hasRetryable = boolField(raw, "retryable")
 	}
+	turnFatal, _ := boolField(payload, "turn_fatal")
+	if !turnFatal {
+		turnFatal, _ = boolField(raw, "turn_fatal")
+	}
 
 	if operation == "session_delete" || failedFrame == "session_delete" || strings.HasPrefix(strings.ToLower(message), "error deleting session:") {
 		return nil, true
@@ -232,7 +240,7 @@ func classifyErrorFrame(rawJSON []byte, payload map[string]any) (failure *Upstre
 		}
 	}
 
-	failure = &UpstreamError{Kind: "error", Code: code, Msg: message, FailedFrame: failedFrame, Raw: rawErrorText(rawJSON, payload)}
+	failure = &UpstreamError{Kind: "error", Code: code, Msg: message, FailedFrame: failedFrame, TurnFatal: turnFatal, Raw: rawErrorText(rawJSON, payload)}
 	lowerCode := strings.ToLower(code)
 	lowerAll := strings.ToLower(code + " " + message)
 	switch {

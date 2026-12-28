@@ -140,9 +140,9 @@ func queuedToolCallUsage() *quick.TurnUsage {
 // client saw rather than text the stop filter still holds back. canRetryStall
 // moves a reply that stalled before any output to another account instead
 // of failing it with 504. A reply ends early, the way a stop sequence ends it,
-// at maxTokens tokens of text (replyCap; 0 is no limit). The client is told
-// the usage bill gives it (nil bills what Quick reports); the directive
-// carries what Quick reported.
+// at maxTokens tokens of output (replyCap; thinking and reply text both
+// count). The client is told the usage bill gives it (nil bills what Quick
+// reports); the directive carries what Quick reported.
 func (s *Server) pumpTurn(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -208,8 +208,17 @@ func (s *Server) pumpTurn(
 			case "thinking_delta":
 				if event.Text != "" {
 					output()
-					if sink.Thinking(event.Text) {
-						unreported += len(event.Text)
+					thinking, capped := event.Text, false
+					if tools == 0 {
+						thinking, capped = limit.take(thinking)
+					}
+					if thinking != "" && sink.Thinking(thinking) {
+						unreported += len(thinking)
+					}
+					if capped {
+						hitLimit = true
+						cancel()
+						goto finalize
 					}
 				}
 			case "text_delta":
@@ -307,6 +316,18 @@ func (s *Server) pumpTurn(
 				}
 				if code == "context_overflow" {
 					code = "context_length_exceeded"
+				}
+				if code == "upstream_error" && event.TurnFatal && !event.Retryable &&
+					lastUsage != nil && lastUsage.OutputTokens >= models.MaxOutputTokens {
+					// Quick's kernel ends a turn whose output reached the model's
+					// ceiling with a turn_fatal error frame instead of a normal
+					// length stop. The usage it just reported is the whole reply:
+					// end the reply as the length cut it, not as a failed request.
+					log.Printf("[chat] upstream output ceiling reached account=%s req=%s output=%d; ending reply as length",
+						acct.ID, req, lastUsage.OutputTokens)
+					hitLimit = true
+					cancel()
+					goto finalize
 				}
 				// A staged request that does not fit is a client mistake in
 				// every protocol, but each names it differently: Anthropic's
@@ -871,8 +892,9 @@ func (s *Server) serveCompletion(w http.ResponseWriter, r *http.Request, opts co
 	defer s.manager.LeaveConnectionQueue(id)
 	keepAlive := func() { opts.newSink(out, id, created, opts.modelEcho).KeepAlive() }
 	// Quick ignores the output limit the request set, so the reply is cut
-	// there by an estimate of its tokens.
-	maxTokens := opts.request.MaxTokens
+	// there by an estimate of its tokens, clamped below Quick's own output
+	// ceiling.
+	maxTokens := effectiveOutputLimit(opts.request.MaxTokens)
 	lastAccount := ""
 
 	// loads is what each attempt that reached Quick asked of its account's

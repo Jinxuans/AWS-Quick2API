@@ -29,6 +29,16 @@ var effortRank = map[string]int{"off": 0, "low": 1, "medium": 2, "high": 3, "max
 // compacts before Quick summarizes.
 const ContextWindow = 900000
 
+// MaxOutputTokens is the most output tokens one Quick turn can produce.
+// Quick fails the turn with a turn_fatal error frame once a model call
+// reaches this ceiling instead of ending it with a length stop.
+const MaxOutputTokens = 64000
+
+// SafeMaxOutputTokens is the output ceiling the gateway enforces and
+// advertises. It sits below MaxOutputTokens so the gateway's estimated cut
+// lands before Quick fails the turn.
+const SafeMaxOutputTokens = 60000
+
 // Catalog lists the Quick tiers. IDs name the tier, not the Claude model
 // behind it, so they stay correct when Quick swaps the underlying model.
 // These three are not configurable: a tier's ID always resolves to itself
@@ -47,7 +57,7 @@ func tier(id, mode, maxEffort string) ModelSpec {
 		MaxEffort:         maxEffort,
 		OwnedBy:           "amazon-quick",
 		ContextWindow:     ContextWindow,
-		MaxOutputTokens:   64000,
+		MaxOutputTokens:   SafeMaxOutputTokens,
 		SupportsImages:    true,
 		SupportsToolCall:  true,
 		SupportsReasoning: true,

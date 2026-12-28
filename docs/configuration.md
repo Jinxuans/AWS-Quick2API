@@ -66,7 +66,7 @@
 - 流式等待期间每 15 秒发一次 SSE 心跳注释。
 - 请求体上限 64 MB（含 Base64 图片），反向代理的上限要同步调大。
 - 所有账号的连接都在用时，请求按到达顺序排队等待空闲连接（流式请求期间发心跳），最多 60 秒后返回 429。
-- Quick 不理会请求里的输出上限，网关替它执行：Chat Completions 的 `max_tokens` / `max_completion_tokens`、Messages 的 `max_tokens`、Responses 的 `max_output_tokens`。网关估算回复正文的 token 数（每个中日韩字符算 1 个，其余约 4 字节 1 个；思考过程和工具调用不算），到了上限就截断正文、像停止序列一样让 Quick 停止生成并保留会话，按各协议报告到达上限（`finish_reason: "length"`、`stop_reason: "max_tokens"`、`status: "incomplete"`）。工具调用总是完整送出；没设上限的请求不受影响。被截断未发送的尾部不计费；Quick 还没报用量的部分，输出按实际交付给客户端的文本（含已交付的思考）估算，未交付的思考和截断部分不计。
+- Quick 不理会请求里的输出上限，网关替它执行：Chat Completions 的 `max_tokens` / `max_completion_tokens`、Messages 的 `max_tokens`、Responses 的 `max_output_tokens`。网关估算回复输出的 token 数（每个中日韩字符算 1 个，其余约 4 字节 1 个；回复正文和思考过程都算，工具调用不算），到了上限就截断输出、像停止序列一样让 Quick 停止生成并保留会话，按各协议报告到达上限（`finish_reason: "length"`、`stop_reason: "max_tokens"`、`status: "incomplete"`）。工具调用总是完整送出；没设上限的请求按安全上限 60,000 截断。Quick 在单轮输出达到 64,000 token 时会返回 `turn_fatal` 错误而不是正常结束，网关把有效上限限制在 60,000 留出估算余量；如果 Quick 仍在其 64,000 上限处返回 `turn_fatal` 错误，网关也按到达上限正常结束（`length`），不返回 502。被截断未发送的尾部不计费；Quick 还没报用量的部分，输出按实际交付给客户端的文本（含已交付的思考）估算，未交付的思考和截断部分不计。
 - 重复的简短请求（问候、一行算术探测）直接用内存里的回复应答，不占用 Quick 会话：只缓存单条纯文本消息、无工具、无图片、无逐轮指令的请求，且回复须正常结束；含时间、天气、随机、价格等随时变化内容的请求不缓存。回复保留 1 小时，距上次确认超过 10 分钟后，下一个相同请求重新发给 Quick 确认，失败则丢弃缓存；没有可用账号时不命中，照常返回真实错误。纯内存，重启后清空。
 - `/v1/*` 接受任何浏览器来源（`Access-Control-Allow-Origin: *`），鉴权靠 API Key。
 - 收到 SIGTERM / SIGINT 后，最多等 60 秒让处理中的 `/v1` 请求结束，期间新请求返回 `503 server_restarting`（带 `Retry-After`），之后取消剩余请求。等待前后都写一次全部状态文件，第二次信号立即退出。systemd 的 `TimeoutStopSec` 与 Compose 的 `stop_grace_period` 要大于 60 秒，推荐 90 秒。

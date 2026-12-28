@@ -243,7 +243,10 @@ type StreamEvent struct {
 	ErrorMsg     string
 	Retryable    bool
 	FailedFrame  string
-	ToolName     string
+	// TurnFatal marks a terminal error frame Quick sent with turn_fatal=true:
+	// the cloud turn failed and cannot continue.
+	TurnFatal bool
+	ToolName  string
 	// Frames is the number of frames that carried the turn upstream ("sent").
 	Frames int
 	// Reply is the assistant message the turn produced ("complete"); nil for a
