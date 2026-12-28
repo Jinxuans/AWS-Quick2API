@@ -4,6 +4,7 @@
 # Local configs and secrets
 config.yaml
 config.yml
+!.github/ISSUE_TEMPLATE/config.yml
 config.json
 *.local.json
 .env
